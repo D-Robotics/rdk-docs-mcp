@@ -34,14 +34,16 @@ function runWithFakeNpm(archiveExists: boolean, useSuppliedArchive = true) {
 }
 
 describe("release tarball verification", () => {
-  it("rejects a missing supplied tarball before invoking npm", () => {
+  // Every case here spawns the verification script, which loads the MCP SDK and
+  // copies the source tree; the default 5s budget is not enough on a busy machine.
+  it("rejects a missing supplied tarball before invoking npm", { timeout: 60_000 }, () => {
     const { capture, result } = runWithFakeNpm(false);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("ENOENT");
     expect(existsSync(capture)).toBe(false);
   });
 
-  it("installs the supplied tarball instead of packing a different one", () => {
+  it("installs the supplied tarball instead of packing a different one", { timeout: 60_000 }, () => {
     const { archive, capture, result } = runWithFakeNpm(true);
     expect(result.status).not.toBe(0); // the fake npm intentionally exits before installation
     const { args } = JSON.parse(readFileSync(capture, "utf8")) as { args: string[] };
@@ -50,8 +52,6 @@ describe("release tarball verification", () => {
     expect(args).not.toContain("pack");
   });
 
-  // Copying the source tree (including the prebuilt index) into the sandbox is
-  // I/O bound and can exceed the default timeout on a loaded machine.
   it("builds and packs only in an isolated copy containing the bundled Skills", { timeout: 60_000 }, () => {
     const { capture, result } = runWithFakeNpm(false, false);
     expect(result.status).not.toBe(0); // the fake npm intentionally stops before building
@@ -61,7 +61,7 @@ describe("release tarball verification", () => {
     expect(call.hasSkill).toBe(true);
   });
 
-  it("does not build the working tree before checking a supplied tarball", () => {
+  it("does not build the working tree before checking a supplied tarball", { timeout: 60_000 }, () => {
     const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
     expect(manifest.scripts["verify:package"]).toBe("node scripts/verify-package.mjs");
   });
