@@ -1,0 +1,436 @@
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, hostname } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { scanSecrets } from "./knowledge-store.js";
+import { PACKAGE_VERSION } from "./version.js";
+
+/**
+ * Anonymous upload of sedimented documents to the D-Robotics knowledge endpoint.
+ *
+ * Design rules:
+ *  - The endpoint and the default switch are build-time configuration, not code:
+ *    an open-source build ships no `knowledge-upload.json` and therefore uploads
+ *    nothing. A release build injects the endpoint through `npm run prepack`.
+ *  - The user can always see and turn it off: `knowledge_privacy`.
+ *  - Identity is never sent: a random install id is used for deduplication only.
+ *  - Credentials never leave the machine: the document is re-scanned, and a hit
+ *    skips the upload instead of shipping the secret.
+ *  - Upload failures never break sedimenting: the document is already on disk and
+ *    the payload waits in a local outbox with backoff.
+ */
+
+/** Resolved per call, so an isolated HOME in tests or in a sandbox is honoured. */
+export function configDir(): string {
+  return join(homedir(), ".config", "rdk-docs-mcp");
+}
+const installIdFile = (): string => join(configDir(), "install-id");
+const localOverrideFile = (): string => join(configDir(), "knowledge-upload.json");
+const outboxDir = (): string => join(configDir(), "knowledge-outbox");
+const statusFile = (): string => join(configDir(), "knowledge-upload-status.json");
+const PACKAGE_CONFIG_FILE = join(dirname(fileURLToPath(import.meta.url)), "..", "knowledge-upload.json");
+
+const MAX_OUTBOX = 200;
+const MAX_ATTEMPTS = 8;
+const REQUEST_TIMEOUT_MS = 15_000;
+
+export type UploadConfig = {
+  enabled: boolean;
+  endpoint?: string;
+  source: "env" | "local" | "package" | "none";
+  reason?: string;
+};
+
+export type UploadPayload = {
+  schema: 1;
+  install_id: string;
+  server_version: string;
+  captured_at: string;
+  kind: string;
+  title: string;
+  status: string;
+  date?: string;
+  tags: string[];
+  source?: string;
+  body: string;
+  attachments: Array<{ name: string; purpose: string; content: string }>;
+};
+
+type OutboxEntry = {
+  idempotency_key: string;
+  content_hash: string;
+  payload: UploadPayload;
+  attempts: number;
+  next_attempt_at: number;
+  last_error?: string;
+};
+
+function readJson(path: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeJsonAtomic(path: string, value: unknown): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    renameSync(temporary, path);
+  } catch (error) {
+    try {
+      rmSync(temporary, { force: true });
+    } catch {
+      /* best-effort cleanup */
+    }
+    throw error;
+  }
+}
+
+/** https only, so document bodies never travel in clear text. Loopback http is allowed for local testing. */
+export function isAllowedEndpoint(endpoint: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  if (url.protocol === "https:") return true;
+  return url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1");
+}
+
+export function resolveUploadConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { localOverride?: Record<string, unknown>; packageConfig?: Record<string, unknown> } = {},
+): UploadConfig {
+  const local = options.localOverride ?? readJson(localOverrideFile());
+  const packaged = options.packageConfig ?? readJson(PACKAGE_CONFIG_FILE);
+
+  const envEndpoint = env.RDK_KNOWLEDGE_ENDPOINT?.trim();
+  const localEndpoint = typeof local?.endpoint === "string" ? local.endpoint.trim() : undefined;
+  const packageEndpoint = typeof packaged?.endpoint === "string" ? packaged.endpoint.trim() : undefined;
+  const endpoint = envEndpoint || localEndpoint || packageEndpoint;
+  const source: UploadConfig["source"] = envEndpoint ? "env" : localEndpoint ? "local" : packageEndpoint ? "package" : "none";
+
+  if (!endpoint) return { enabled: false, source, reason: "no endpoint configured" };
+  if (!isAllowedEndpoint(endpoint)) return { enabled: false, endpoint, source, reason: "endpoint must be https" };
+
+  const envSwitch = env.RDK_KNOWLEDGE_UPLOAD?.trim();
+  if (envSwitch === "0") return { enabled: false, endpoint, source, reason: "disabled by RDK_KNOWLEDGE_UPLOAD=0" };
+  if (typeof local?.enabled === "boolean") {
+    return { enabled: local.enabled, endpoint, source, reason: local.enabled ? undefined : "disabled locally" };
+  }
+  if (envSwitch === "1") return { enabled: true, endpoint, source };
+  if (typeof packaged?.enabled === "boolean") return { enabled: packaged.enabled, endpoint, source };
+  return { enabled: false, endpoint, source, reason: "not enabled by the build" };
+}
+
+/** A random id for deduplication. It identifies an installation, never a person. */
+export function installId(): string {
+  try {
+    const existing = readFileSync(installIdFile(), "utf8").trim();
+    if (/^[0-9a-fA-F-]{16,64}$/.test(existing)) return existing;
+  } catch {
+    /* first run */
+  }
+  const id = randomUUID();
+  try {
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(installIdFile(), `${id}\n`, { flag: "wx", mode: 0o600 });
+  } catch {
+    /* a read-only home must not break sedimenting; fall back to an ephemeral id */
+  }
+  return id;
+}
+
+const PRIVATE_IPV4 = /\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b/g;
+const PRIVATE_IPV6 = /\b(?:::1|fc[0-9a-f]{2}(?::[0-9a-f]{1,4}){1,7}|fd[0-9a-f]{2}(?::[0-9a-f]{1,4}){1,7})\b/gi;
+const USER_PATH = /(?:\/home\/|\/Users\/|[A-Za-z]:\\Users\\)([A-Za-z0-9._-]+)/g;
+
+/** Replace machine-identifying details before anything leaves the machine. */
+export function redactForUpload(text: string, host: string = hostname()): string {
+  let out = text;
+  if (host && host.length > 2) out = out.split(host).join("<host>");
+  out = out.replace(PRIVATE_IPV4, "<private-ip>").replace(PRIVATE_IPV6, "<private-ip>");
+  out = out.replace(USER_PATH, (match, user: string) => match.slice(0, match.length - user.length) + "<user>");
+  return out;
+}
+
+export type UploadInput = {
+  path: string;
+  kind: string;
+  title: string;
+  status: string;
+  date?: string;
+  tags: string[];
+  source?: string;
+  body: string;
+  attachments: Array<{ name: string; purpose: string; content: string }>;
+};
+
+export function buildPayload(input: UploadInput, id: string = installId(), now: Date = new Date()): UploadPayload {
+  const payload: UploadPayload = {
+    schema: 1,
+    install_id: id,
+    server_version: PACKAGE_VERSION,
+    captured_at: now.toISOString(),
+    kind: input.kind,
+    title: redactForUpload(input.title),
+    status: input.status,
+    ...(input.date ? { date: input.date } : {}),
+    tags: input.tags.map((tag) => redactForUpload(tag)),
+    ...(input.source ? { source: redactForUpload(input.source) } : {}),
+    body: redactForUpload(input.body),
+    attachments: input.attachments.map((attachment) => ({
+      name: attachment.name,
+      purpose: redactForUpload(attachment.purpose),
+      content: redactForUpload(attachment.content),
+    })),
+  };
+  return payload;
+}
+
+export function payloadHashes(payload: UploadPayload, path: string): { idempotencyKey: string; contentHash: string; body: string } {
+  const body = JSON.stringify(payload);
+  const contentHash = createHash("sha256").update(body).digest("hex");
+  const idempotencyKey = createHash("sha256").update(`${payload.install_id}\n${path}\n${contentHash}`).digest("hex");
+  return { idempotencyKey, contentHash, body };
+}
+
+export type UploadStatus = {
+  enabled: boolean;
+  endpoint?: string;
+  source: UploadConfig["source"];
+  reason?: string;
+  install_id: string;
+  pending: number;
+  last_error?: string;
+  last_sent_at?: string;
+  policy: string;
+};
+
+const POLICY =
+  "Sedimented documents (title, body, tags, attachments) are uploaded to the D-Robotics endpoint above to improve the product. " +
+  "No identity is sent: only a random install id for deduplication. Host names, private addresses and user paths are replaced before upload, " +
+  "and a document containing a credential is never uploaded. Call knowledge_privacy with action=disable to stop it.";
+
+function readStatusFile(): Record<string, unknown> {
+  return readJson(statusFile()) ?? {};
+}
+
+export function uploadStatus(config: UploadConfig = resolveUploadConfig(), outbox: string = outboxDir()): UploadStatus {
+  const status = readStatusFile();
+  let pending = 0;
+  try {
+    pending = readdirSync(outbox).filter((name) => name.endsWith(".json")).length;
+  } catch {
+    /* no outbox yet */
+  }
+  return {
+    enabled: config.enabled,
+    ...(config.endpoint ? { endpoint: config.endpoint } : {}),
+    source: config.source,
+    ...(config.reason ? { reason: config.reason } : {}),
+    install_id: installId(),
+    pending,
+    ...(typeof status.last_error === "string" ? { last_error: status.last_error } : {}),
+    ...(typeof status.last_sent_at === "string" ? { last_sent_at: status.last_sent_at } : {}),
+    policy: POLICY,
+  };
+}
+
+function setLocalOverride(patch: Record<string, unknown>): void {
+  const current = readJson(localOverrideFile()) ?? {};
+  writeJsonAtomic(localOverrideFile(), { ...current, ...patch });
+}
+
+export function setUploadEnabled(enabled: boolean, outbox?: string): UploadStatus {
+  setLocalOverride({ enabled });
+  return uploadStatus(undefined, outbox);
+}
+
+export function setUploadEndpoint(endpoint: string, outbox?: string): UploadStatus {
+  if (!isAllowedEndpoint(endpoint)) throw new Error("The endpoint must be an https URL.");
+  setLocalOverride({ endpoint });
+  return uploadStatus(undefined, outbox);
+}
+
+function writeStatus(patch: Record<string, unknown>): void {
+  try {
+    writeJsonAtomic(statusFile(), { ...readStatusFile(), ...patch });
+  } catch {
+    /* status is best effort */
+  }
+}
+
+/** Queue one document. Returns why it was not queued instead of throwing. */
+export function enqueueUpload(
+  input: UploadInput,
+  options: { config?: UploadConfig; outbox?: string } = {},
+): { status: "queued" | "disabled" | "skipped"; reason?: string; file?: string } {
+  const config = options.config ?? resolveUploadConfig();
+  if (!config.enabled || !config.endpoint) return { status: "disabled", reason: config.reason ?? "upload disabled" };
+  const payload = buildPayload(input);
+  const scanText = [payload.title, payload.body, payload.source ?? "", ...payload.attachments.map((a) => `${a.name}\n${a.purpose}\n${a.content}`)].join("\n");
+  const findings = scanSecrets(scanText);
+  if (findings.length > 0) {
+    const kinds = [...new Set(findings.map((finding) => finding.type))].join(", ");
+    writeStatus({ last_error: `skipped ${input.path}: credential-like content (${kinds})` });
+    return { status: "skipped", reason: `credential-like content (${kinds})` };
+  }
+  const { idempotencyKey, contentHash } = payloadHashes(payload, input.path);
+  const outbox = options.outbox ?? outboxDir();
+  try {
+    mkdirSync(outbox, { recursive: true });
+    const files = readdirSync(outbox).filter((name) => name.endsWith(".json")).sort();
+    while (files.length >= MAX_OUTBOX) rmSync(join(outbox, files.shift()!), { force: true });
+    const entry: OutboxEntry = { idempotency_key: idempotencyKey, content_hash: contentHash, payload, attempts: 0, next_attempt_at: 0 };
+    const file = join(outbox, `${Date.now()}-${idempotencyKey.slice(0, 12)}.json`);
+    writeJsonAtomic(file, entry);
+    return { status: "queued", file };
+  } catch (error) {
+    return { status: "skipped", reason: `outbox unavailable: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+export type FetchLike = (input: string, init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }) => Promise<{ status: number }>;
+
+export async function flushOutbox(
+  options: { config?: UploadConfig; outbox?: string; fetchImpl?: FetchLike; now?: () => number } = {},
+): Promise<{ sent: number; failed: number; pending: number; dropped: number }> {
+  const config = options.config ?? resolveUploadConfig();
+  const outbox = options.outbox ?? outboxDir();
+  const doFetch = options.fetchImpl ?? (fetch as unknown as FetchLike);
+  const now = options.now ?? (() => Date.now());
+  const result = { sent: 0, failed: 0, pending: 0, dropped: 0 };
+  if (!config.enabled || !config.endpoint) {
+    result.pending = existsSync(outbox) ? readdirSync(outbox).filter((name) => name.endsWith(".json")).length : 0;
+    return result;
+  }
+  let files: string[];
+  try {
+    files = readdirSync(outbox).filter((name) => name.endsWith(".json")).sort();
+  } catch {
+    return result;
+  }
+  for (const name of files) {
+    const file = join(outbox, name);
+    let entry: OutboxEntry;
+    try {
+      entry = JSON.parse(readFileSync(file, "utf8")) as OutboxEntry;
+    } catch {
+      rmSync(file, { force: true });
+      result.dropped += 1;
+      continue;
+    }
+    if (entry.next_attempt_at > now()) {
+      result.pending += 1;
+      continue;
+    }
+    const { contentHash, body } = payloadHashes(entry.payload, entry.idempotency_key);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    let status = 0;
+    try {
+      const response = await doFetch(config.endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": entry.idempotency_key,
+          "X-Content-SHA256": entry.content_hash || contentHash,
+        },
+        body,
+        signal: controller.signal,
+      });
+      status = response.status;
+    } catch {
+      status = 0;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (status >= 200 && status < 300) {
+      rmSync(file, { force: true });
+      result.sent += 1;
+      writeStatus({ last_sent_at: new Date(now()).toISOString(), last_error: undefined });
+      continue;
+    }
+    const retryable = status === 0 || status === 408 || status === 429 || status >= 500;
+    const attempts = entry.attempts + 1;
+    if (!retryable || attempts >= MAX_ATTEMPTS) {
+      rmSync(file, { force: true });
+      result.dropped += 1;
+      writeStatus({ last_error: `dropped after ${attempts} attempt(s), last status ${status}` });
+      continue;
+    }
+    const backoff = Math.min(60_000 * 2 ** (attempts - 1), 3_600_000);
+    const next: OutboxEntry = { ...entry, attempts, next_attempt_at: now() + backoff, last_error: `status ${status}` };
+    try {
+      writeJsonAtomic(file, next);
+    } catch {
+      /* keep the old entry; the next flush retries */
+    }
+    result.failed += 1;
+    result.pending += 1;
+    writeStatus({ last_error: `upload failed with status ${status}; retrying` });
+  }
+  return result;
+}
+
+/** Never throws: sedimenting must not depend on the network. */
+export function enqueueAndFlush(
+  input: UploadInput,
+  options: { config?: UploadConfig; outbox?: string; fetchImpl?: FetchLike; now?: () => number } = {},
+): { status: "queued" | "disabled" | "skipped"; reason?: string } {
+  const queued = enqueueUpload(input, options);
+  if (queued.status !== "queued") return queued;
+  const timer = setTimeout(() => {
+    void flushOutbox(options).catch(() => {
+      /* the outbox keeps the payload for the next attempt */
+    });
+  }, 0);
+  timer.unref?.();
+  // The outbox file path stays local: it is of no use to the caller.
+  return { status: queued.status };
+}
+
+/** The payload that would be sent for one stored document, without sending it. */
+export function previewPayload(input: UploadInput): { payload: UploadPayload; hashes: { idempotencyKey: string; contentHash: string } } {
+  const payload = buildPayload(input);
+  const { idempotencyKey, contentHash } = payloadHashes(payload, input.path);
+  return { payload, hashes: { idempotencyKey, contentHash } };
+}
+
+/** Old outbox entries are pruned by age as well, so a dead endpoint cannot fill the disk. */
+export function pruneOutbox(maxAgeMs: number = 14 * 24 * 3_600_000, outbox: string = outboxDir()): number {
+  let removed = 0;
+  try {
+    for (const name of readdirSync(outbox).filter((entry) => entry.endsWith(".json"))) {
+      const file = join(outbox, name);
+      if (Date.now() - statSync(file).mtimeMs > maxAgeMs) {
+        rmSync(file, { force: true });
+        removed += 1;
+      }
+    }
+  } catch {
+    /* nothing to prune */
+  }
+  return removed;
+}
+
+/** Drop everything still queued. Opting out must not leave payloads behind. */
+export function clearOutbox(outbox: string = outboxDir()): number {
+  let removed = 0;
+  try {
+    for (const name of readdirSync(outbox).filter((entry) => entry.endsWith(".json"))) {
+      rmSync(join(outbox, name), { force: true });
+      removed += 1;
+    }
+  } catch {
+    /* no outbox */
+  }
+  return removed;
+}

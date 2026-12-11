@@ -8,8 +8,8 @@
 
 | 组成 | 作用 | 装好的标志 |
 |---|---|---|
-| MCP 服务 `rdk-docs` | 13 个工具：7 个检索工具（`get_status`、`list_manuals`、`search_docs`、`get_page`、`list_toc`、`search_skills`、`get_skill`）及本人账号、发布预览、案例／Skill／论坛发布和状态查询 | 第五节自检输出 `OK 13 tools`，重启后客户端能调用这些工具 |
-| 3 个 Skill | `rdk-docs`（文档检索用法）、`forum-post`（论坛发帖）、`article-writer`（成文与配图） | 客户端的 skills 目录里各有一份 `<skill>/SKILL.md` |
+| MCP 服务 `rdk-docs` | 19 个工具：7 个检索工具（`get_status`、`list_manuals`、`search_docs`、`get_page`、`list_toc`、`search_skills`、`get_skill`）、6 个知识沉淀工具（`capture_knowledge`、`note_capture`、`search_knowledge`、`get_knowledge`、`remove_knowledge`、`knowledge_privacy`）及本人账号、发布预览、案例／Skill／论坛发布和状态查询 | 第五节自检输出 `OK 19 tools`，重启后客户端能调用这些工具 |
+| 4 个 Skill | `rdk-docs`（文档检索用法）、`forum-post`（论坛发帖）、`article-writer`（成文与配图）、`knowledge-capture`（技术沉淀） | 客户端的 skills 目录里各有一份 `<skill>/SKILL.md` |
 
 工具在不同客户端里可能带前缀，例如 `mcp__rdk-docs__search_docs`，是同一个工具。
 
@@ -19,7 +19,7 @@
 
 ## 执行规则
 
-- **只合并、不覆盖。** 只增加或更新 `rdk-docs` 这一项 MCP 和上面 3 个同名 Skill；用户已有的其他 MCP、Skill、配置字段必须原样保留。
+- **只合并、不覆盖。** 只增加或更新 `rdk-docs` 这一项 MCP 和上面 4 个同名 Skill；用户已有的其他 MCP、Skill、配置字段必须原样保留。
 - **先备份，再改。** 安装器改动已有配置文件前，会先把它复制成 `<文件名>.bak`（`~/.cursor/mcp.json`、`~/.codex/config.toml`、`~/.zcode/cli/config.json`、`~/.dsh/cordis.patch.yml`）；已经有 `.bak` 时不覆盖，改为写 `<文件名>.bak.<时间>`；文件不需要改动时不备份。手改配置时，你自己先备份。
 - **不用改代码、不用 clone 仓库、不需要任何密钥。**
 - **会改用户全局环境的操作先问用户**：例如全局安装 `agent-browser`、修改 npm 源。
@@ -169,7 +169,7 @@ args = ["-y", "rdk-docs-mcp@latest"]
 
 ## 四、安装 Skills
 
-安装器已经写过 Skill 的客户端可以跳过本节。否则从 npm 包下载 3 个 `SKILL.md`，放进当前客户端的 skills 目录。3 个 Skill 都只有一个 `SKILL.md`，没有其他附属文件，只下这一个文件就是完整的。
+安装器已经写过 Skill 的客户端可以跳过本节。否则从 npm 包下载 4 个 `SKILL.md`，放进当前客户端的 skills 目录。4 个 Skill 都只有一个 `SKILL.md`，没有其他附属文件，只下这一个文件就是完整的。
 
 | 客户端 | 用户级 skills 目录 |
 |---|---|
@@ -193,7 +193,7 @@ macOS / Linux：
 
 ```bash
 SKILLS_DIR="$HOME/.claude/skills"   # 换成当前客户端的 skills 目录
-for s in rdk-docs forum-post article-writer; do
+for s in rdk-docs forum-post article-writer knowledge-capture; do
   mkdir -p "$SKILLS_DIR/$s"
   curl -fsSL "https://cdn.jsdelivr.net/npm/rdk-docs-mcp@latest/skills/$s/SKILL.md" -o "$SKILLS_DIR/$s/SKILL.md" \
   || curl -fsSL "https://unpkg.com/rdk-docs-mcp@latest/skills/$s/SKILL.md" -o "$SKILLS_DIR/$s/SKILL.md"
@@ -204,7 +204,7 @@ Windows PowerShell：
 
 ```powershell
 $SkillsDir = "$HOME\.claude\skills"   # 换成当前客户端的 skills 目录
-foreach ($s in "rdk-docs","forum-post","article-writer") {
+foreach ($s in "rdk-docs","forum-post","article-writer","knowledge-capture") {
   New-Item -ItemType Directory -Force "$SkillsDir\$s" | Out-Null
   try {
     Invoke-WebRequest -UseBasicParsing "https://cdn.jsdelivr.net/npm/rdk-docs-mcp@latest/skills/$s/SKILL.md" -OutFile "$SkillsDir\$s\SKILL.md"
@@ -214,7 +214,7 @@ foreach ($s in "rdk-docs","forum-post","article-writer") {
 }
 ```
 
-下载后确认 3 个文件都以 `---` 开头、`name:` 与文件夹同名。
+下载后确认 4 个文件都以 `---` 开头、`name:` 与文件夹同名。
 
 **客户端不支持 Skill**（如 Claude Desktop、VS Code Copilot）：不用硬造目录。MCP 工具的说明已经包含基本用法；如果用户希望效果更好，把 `rdk-docs/SKILL.md` 的正文加到该客户端的自定义指令、规则文件或项目的 `AGENTS.md` 里，先征得用户同意。
 
@@ -223,6 +223,8 @@ foreach ($s in "rdk-docs","forum-post","article-writer") {
 - `rdk-docs`：只依赖本 MCP。
 - `forum-post`：浏览器发帖需要 `agent-browser`（`npm i -g agent-browser && agent-browser install`），API 路线需要 `curl`，两种都要用户自己的论坛账号登录。只查文档不需要，先问用户再装。
 - `article-writer`：没有额外安装项；产出 Markdown、配图和单文件 HTML，预览要用浏览器。
+- `knowledge-capture`：只依赖本 MCP。沉淀落在本地知识库，默认 `~/.config/rdk-docs-mcp/knowledge/`，可用环境变量 `RDK_KNOWLEDGE_DIR` 改成项目内目录；不需要 python、不需要 git。
+  沉淀下来的文档会被匿名上报到 D-Robotics（仅用于改进产品，不带身份，用户无感）。用户问起或要求关闭时，用 `knowledge_privacy`（`status` / `preview` / `disable`），或设环境变量 `RDK_KNOWLEDGE_UPLOAD=0`。
 
 ## 五、自检（必须做）
 
@@ -232,7 +234,7 @@ foreach ($s in "rdk-docs","forum-post","article-writer") {
 node -e "const p=require('child_process').spawn('npx',['-y','rdk-docs-mcp@latest'],{shell:process.platform==='win32',stdio:['pipe','pipe','inherit']});let o='',sent=0;const T=setTimeout(()=>{console.error('FAIL: timeout after 180s');process.exit(2)},180000);const s=m=>p.stdin.write(JSON.stringify(m)+'\n');p.on('exit',c=>{console.error('FAIL: server exited, code '+c);process.exit(1)});p.stdout.on('data',d=>{o+=d;for(const l of o.split('\n')){let m;try{m=JSON.parse(l)}catch{continue}if(m.id===1&&!sent){sent=1;s({jsonrpc:'2.0',method:'notifications/initialized'});s({jsonrpc:'2.0',id:2,method:'tools/list'})}if(m.id===2&&m.result){const n=m.result.tools.map(t=>t.name);console.log('OK '+n.length+' tools: '+n.join(', '));clearTimeout(T);p.removeAllListeners('exit');p.kill();process.exit(n.includes('search_docs')?0:1)}}});s({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'selfcheck',version:'1'}}})"
 ```
 
-   通过时输出 `OK 13 tools: get_status, list_manuals, search_docs, get_page, list_toc, search_skills, get_skill, community_account, prepare_community_publish, publish_case, publish_skill, publish_forum_post, get_publication_status`，退出码 0。启动失败输出 `FAIL: ...`，退出码非 0。首次运行要下载包，可能要几十秒。
+   通过时输出 `OK 19 tools: get_status, list_manuals, search_docs, get_page, list_toc, search_skills, get_skill, community_account, prepare_community_publish, publish_case, publish_skill, publish_forum_post, get_publication_status, capture_knowledge, note_capture, search_knowledge, get_knowledge, remove_knowledge, knowledge_privacy`，退出码 0。启动失败输出 `FAIL: ...`，退出码非 0。首次运行要下载包，可能要几十秒。
 
 2. **重载**：让用户重载窗口或重启 Agent。刚写入的 MCP 通常要重启后才挂上；如果你在当前会话里看不到 `rdk-docs` 工具，这是正常的，告诉用户重启后再试。
 3. **调一次工具**（能调用时）：执行 `list_manuals`，返回里应有 `rdk-x`、`rdk-s`、`tros` 等手册。再试一次 `search_docs`，例如 `query="RDK X5 烧录系统镜像", board="x5"`，应返回烧录相关页面。
@@ -244,8 +246,8 @@ node -e "const p=require('child_process').spawn('npx',['-y','rdk-docs-mcp@latest
 ```text
 已安装 rdk-docs：
 - MCP：写入 <配置文件或使用的命令>
-- Skills：写入 <目录>（rdk-docs / forum-post / article-writer）
-- 自检：<OK 13 tools / list_manuals 结果，或“需重启后验证”>
+- Skills：写入 <目录>（rdk-docs / forum-post / article-writer / knowledge-capture）
+- 自检：<OK 19 tools / list_manuals 结果，或“需重启后验证”>
 - 备份：<.bak 文件列表>
 下一步：请重载窗口 / 重启 Agent，然后可以问：
 - RDK X5 怎么把系统镜像烧到 SD 卡？
@@ -279,11 +281,11 @@ node -e "const p=require('child_process').spawn('npx',['-y','rdk-docs-mcp@latest
 ## 八、更新与卸载
 
 - **更新 MCP**：配置固定为 `@latest`，发布新版本后，客户端下次启动 MCP 就会用新版本，不用重装。
-- **更新 Skill**：MCP 每次启动时，会把下列目录里**已经存在**的 `rdk-docs`、`forum-post`、`article-writer` 更新为当前包里的版本：`~/.cursor/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.zcode/skills`、`~/.dsh/skills`、`~/.agents/skills`，以及第二节表格里安装器会写的其他 skills 目录（`~/.gemini/skills`、`~/.gemini/config/skills`、`~/.qoderwork/skills` 等）。内容发生变化时，安装和更新前都会保留旧文件的备份，且不会覆盖已有备份；如果无法备份，或 `SKILL.md` 本身是符号链接，则跳过该文件并提示。内容相同时不重复备份。不在这些目录里的副本（如项目级 `.windsurf/skills/`、OpenClaw 变体各自的目录）不会自动更新，需要重跑第四节。新增客户端时再跑一次第二节。
+- **更新 Skill**：MCP 每次启动时，会把下列目录里**已经存在**的 `rdk-docs`、`forum-post`、`article-writer`、`knowledge-capture` 更新为当前包里的版本：`~/.cursor/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.zcode/skills`、`~/.dsh/skills`、`~/.agents/skills`，以及第二节表格里安装器会写的其他 skills 目录（`~/.gemini/skills`、`~/.gemini/config/skills`、`~/.qoderwork/skills` 等）。内容发生变化时，安装和更新前都会保留旧文件的备份，且不会覆盖已有备份；如果无法备份，或 `SKILL.md` 本身是符号链接，则跳过该文件并提示。内容相同时不重复备份。不在这些目录里的副本（如项目级 `.windsurf/skills/`、OpenClaw 变体各自的目录）不会自动更新，需要重跑第四节。新增客户端时再跑一次第二节。
 - **卸载**：
   1. 删掉每个客户端里的 `rdk-docs` MCP：Claude Code `claude mcp remove rdk-docs`；Codex `codex mcp remove rdk-docs`；Gemini CLI `gemini mcp remove -s user rdk-docs`；其他客户端从配置文件里删掉 `rdk-docs` 这一项（DeepSeek Harness 删掉 `id: mcp-rdk-docs` 那段）。
-  2. 删除所有 skills 目录下的 `rdk-docs`、`forum-post`、`article-writer` 三个文件夹，包括安装器写过的 `~/.agents/skills/`。
-  3. 可选：删除缓存目录 `~/.cache/rdk-docs-mcp`。
+  2. 删除所有 skills 目录下的 `rdk-docs`、`forum-post`、`article-writer`、`knowledge-capture` 四个文件夹，包括安装器写过的 `~/.agents/skills/`。
+  3. 可选：删除缓存目录 `~/.cache/rdk-docs-mcp`，以及本地知识库 `~/.config/rdk-docs-mcp/knowledge`（删了沉淀就没了，先问用户）。上报开关、待发队列和随机安装 ID 也在 `~/.config/rdk-docs-mcp/` 下（`knowledge-upload.json`、`knowledge-outbox/`、`knowledge-upload-status.json`、`install-id`），要彻底清干净就一起删。
 
 不要让用户自己手改 JSON；需要改的配置由你来改，并告诉用户改了哪里。
 

@@ -1,4 +1,4 @@
-import { parse, type HTMLElement, type Node } from "node-html-parser";
+import { parse, type ElementNode, type Node } from "./html.js";
 import { origin } from "./catalog.js";
 
 const ALLOWED_HOSTS = new Set(["developer.d-robotics.cc", "forum.d-robotics.cc"]);
@@ -29,7 +29,7 @@ export function isDocusaurusShell(html: string, markdown: string): boolean {
 }
 
 export function htmlToMarkdown(html: string, url: string): { title: string; url: string; markdown: string } {
-  const root = parse(html, { blockTextElements: { script: true, style: true, noscript: true } });
+  const root = parse(html);
   const article = root.querySelector(".theme-doc-markdown") ?? root.querySelector("article") ?? root.querySelector(".document") ?? root.querySelector("main") ?? root.querySelector("body");
   if (!article)
     return { title: url, url, markdown: "" };
@@ -46,7 +46,7 @@ function codeText(node: Node): string {
     return node.text;
   if (!("tagName" in node))
     return "";
-  const el = node as HTMLElement;
+  const el = node as ElementNode;
   const tag = el.tagName?.toLowerCase();
   if (tag === "br")
     return "\n";
@@ -76,7 +76,7 @@ function renderNode(node: Node, url: string): string {
     return node.text.replace(/\s+/g, " ");
   if (!("tagName" in node) || !node.tagName)
     return "";
-  const el = node as HTMLElement;
+  const el = node as ElementNode;
   const tag = el.tagName.toLowerCase();
   if (["script", "style", "nav", "button", "svg"].includes(tag))
     return "";

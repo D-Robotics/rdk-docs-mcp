@@ -17,7 +17,7 @@ describe("community tools through MCP", () => {
     const { client, close } = await connect();
     try {
       const tools = (await client.listTools()).tools;
-      expect(tools.map(t => t.name).sort()).toEqual(["community_account", "get_page", "get_publication_status", "get_skill", "get_status", "list_manuals", "list_toc", "prepare_community_publish", "publish_case", "publish_forum_post", "publish_skill", "search_docs", "search_skills"]);
+      expect(tools.map(t => t.name).sort()).toEqual(["capture_knowledge", "community_account", "get_knowledge", "get_page", "get_publication_status", "get_skill", "get_status", "knowledge_privacy", "list_manuals", "list_toc", "note_capture", "prepare_community_publish", "publish_case", "publish_forum_post", "publish_skill", "remove_knowledge", "search_docs", "search_knowledge", "search_skills"]);
       for (const name of ["publish_case", "publish_skill", "publish_forum_post"]) {
         const tool = tools.find(t => t.name === name)!;
         expect(tool.annotations?.readOnlyHint).toBe(false);

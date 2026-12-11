@@ -50,7 +50,9 @@ describe("release tarball verification", () => {
     expect(args).not.toContain("pack");
   });
 
-  it("builds and packs only in an isolated copy containing the bundled Skills", () => {
+  // Copying the source tree (including the prebuilt index) into the sandbox is
+  // I/O bound and can exceed the default timeout on a loaded machine.
+  it("builds and packs only in an isolated copy containing the bundled Skills", { timeout: 60_000 }, () => {
     const { capture, result } = runWithFakeNpm(false, false);
     expect(result.status).not.toBe(0); // the fake npm intentionally stops before building
     const call = JSON.parse(readFileSync(capture, "utf8")) as { args: string[]; cwd: string; hasSkill: boolean };

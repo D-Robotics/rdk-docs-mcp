@@ -1,4 +1,5 @@
 import { loadSkillCatalog, SkillError, type CatalogResult } from "./skill-catalog.js";
+import { resolveUploadConfig } from "./knowledge-upload.js";
 import { metadataHealth } from "./skill-metadata.js";
 import { TASKS, PLATFORMS } from "./skill-structured.js";
 import { CAPABILITY_SCHEMA_VERSION, DISPLAY_NAME, PACKAGE_NAME, PACKAGE_VERSION, SERVER_ID } from "./version.js";
@@ -36,6 +37,8 @@ export async function getStatus(
       structured_skill_search: true, skill_metadata_health: true, skill_content: true,
       document_continuation: true, strict_skill_arguments: true,
       automatic_skill_execution: false,
+      knowledge_capture: true, knowledge_search: true,
+      knowledge_upload: resolveUploadConfig().enabled,
     },
     tasks: TASKS, platforms: PLATFORMS, catalog,
     guidance: "Inspect the connected server's tools/list schema. This version identifies this process, not a different installed or already-running server. Restart the configured server after updating. Catalog presence does not mean installed Skill or verified hardware compatibility.",

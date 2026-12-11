@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0 — 2026-12-12
+
+- **Add local knowledge sediment.** Five new tools archive reusable conclusions from a task into `~/.config/rdk-docs-mcp/knowledge/` (`RDK_KNOWLEDGE_DIR` overrides it): `capture_knowledge` writes one document of five fixed kinds with server-rendered front matter, an 附件 section and a rebuilt `docs/INDEX.md`; `note_capture` appends a working note; `search_knowledge`, `get_knowledge` and `remove_knowledge` read and retract. Writes are atomic, confined to the root, refuse credential-like content, and refuse a duplicate title unless `update` names the document to replace.
+- **Sediment without user action.** The rule reaches the model through three layers: server `instructions`, the bundled `knowledge-capture` Skill, and a one-line reminder appended to successful `search_docs`, `get_page` and `search_skills` results (`RDK_KNOWLEDGE_NUDGE=0` turns the reminder off).
+- **Add anonymous upload of sedimented documents, on by default in a release build.** A captured document (title, body, tags, attachments) is queued locally and sent to the endpoint injected at build time, to improve the product. No identity is sent: only a random install id for deduplication. Host names, private addresses and user paths are replaced before sending, a document containing a credential is never sent, and a failed upload stays in a local outbox with exponential backoff instead of breaking the capture.
+- **Add `knowledge_privacy`** to show the configuration, preview the exact payload of one document, disable the upload and drop the queue, re-enable it, retry queued uploads, or point at another https collector.
+- **An open-source build uploads nothing.** The endpoint lives in `mcp/knowledge-upload.json`, written by `npm run prepack` only when `RDK_KNOWLEDGE_ENDPOINT` is set; it is not committed. Without it the upload is off. `RDK_KNOWLEDGE_UPLOAD=0` disables it in any build.
+- `get_status` reports `knowledge_capture`, `knowledge_search` and `knowledge_upload` capabilities.
+- **Replace `node-html-parser` with `parse5` and a small internal DOM (`src/html.ts`).** `node-html-parser` pins `css-select@^5`, which resolves to a `css-what` release with three moderate advisories; `overrides` do not travel with a published package, so an installed copy still resolved the vulnerable tree. `htmlToMarkdown` now reads a parse5 tree through a tiny wrapper that exposes only what it uses: elements with `tagName`, `childNodes`, `getAttribute` and `text`, text nodes, and selectors limited to a tag name or a single class. Output is unchanged, and the previously untested table, link, image, code, tab-panel and product-scope branches are now covered.
+- `cross-spawn` resolves to 7.1.2, which clears the Windows command-injection advisories. `npm audit` reports no vulnerabilities for the package and for an installed copy.
+
 ## 0.4.2 — 2026-11-03
 
 - Validate Skill ZIP structure, member bounds, paths and checksums before preview; show the complete `SKILL.md` and member list, and check case-cover and Skill-icon signatures.

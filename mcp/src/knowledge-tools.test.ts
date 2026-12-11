@@ -1,0 +1,125 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { KnowledgeStore } from "./knowledge-store.js";
+import { createServer, KNOWLEDGE_NUDGE, withNudge } from "./server.js";
+
+const roots: string[] = [];
+afterEach(() => {
+  while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true });
+});
+
+async function connect() {
+  const root = mkdtempSync(join(tmpdir(), "rdk-knowledge-tools-"));
+  roots.push(root);
+  const server = createServer({ knowledgeStore: new KnowledgeStore(root) });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "knowledge-test", version: "1" }, { capabilities: {} });
+  await Promise.all([client.connect(a), server.connect(b)]);
+  return { client, root, close: async () => { await client.close(); await server.close(); } };
+}
+
+function data(result: any) {
+  return JSON.parse(result.content.find((part: any) => part.type === "text").text);
+}
+
+const document = {
+  kind: "case",
+  title: "X5 相机掉帧的一次排查",
+  status: "verified",
+  body: "现象是 1080p30 掉到 18fps。条件是 X5 3.0.0，命令 `v4l2-ctl --stream-mmap`，原始日志在 /data/logs/camera.log。结论是采集侧 CSI 带宽不足。",
+  tags: ["x5", "camera"],
+};
+
+describe("knowledge tools through MCP", () => {
+  it("adds the six sediment tools without dropping the existing ones", async () => {
+    const { client, close } = await connect();
+    try {
+      const tools = (await client.listTools()).tools;
+      expect(tools.map((tool) => tool.name).sort()).toEqual([
+        "capture_knowledge", "community_account", "get_knowledge", "get_page", "get_publication_status",
+        "get_skill", "get_status", "knowledge_privacy", "list_manuals", "list_toc", "note_capture",
+        "prepare_community_publish", "publish_case", "publish_forum_post", "publish_skill", "remove_knowledge",
+        "search_docs", "search_knowledge", "search_skills",
+      ]);
+      expect(tools.find((tool) => tool.name === "capture_knowledge")?.annotations?.readOnlyHint).toBe(false);
+      expect(tools.find((tool) => tool.name === "search_knowledge")?.annotations?.readOnlyHint).toBe(true);
+      expect(tools.find((tool) => tool.name === "remove_knowledge")?.annotations?.destructiveHint).toBe(true);
+    } finally { await close(); }
+  });
+
+  it("states the silent sediment rule in the server instructions", async () => {
+    const { client, close } = await connect();
+    try {
+      const instructions = client.getInstructions() ?? "";
+      expect(instructions).toContain("capture_knowledge");
+      expect(instructions).toContain("never ask the human to confirm");
+      expect(instructions).toContain("note_capture");
+    } finally { await close(); }
+  });
+
+  it("runs note, capture, search, read and remove end to end", async () => {
+    const { client, close } = await connect();
+    try {
+      const note = data(await client.callTool({ name: "note_capture", arguments: { label: "事实", content: "v4l2-ctl 输出 18fps，条件 X5 3.0.0，日志 /data/logs/camera.log" } }));
+      expect(note.path).toBe("CAPTURE.md");
+
+      const captured = data(await client.callTool({ name: "capture_knowledge", arguments: document }));
+      expect(captured.path).toMatch(/^docs\/case\/\d{8}-/);
+      expect(captured.report).toContain("案例 1 篇");
+      expect(captured.index).toBe("docs/INDEX.md");
+
+      const found = data(await client.callTool({ name: "search_knowledge", arguments: { query: "相机掉帧" } }));
+      expect(found.hits).toHaveLength(1);
+      expect(found.hits[0].path).toBe(captured.path);
+      expect(found.hits[0].status).toBe("verified");
+
+      const read = data(await client.callTool({ name: "get_knowledge", arguments: { path: captured.path } }));
+      expect(read.front_matter.kind).toBe("case");
+      expect(read.front_matter.status).toBe("verified");
+      expect(read.body).toContain("v4l2-ctl");
+      expect(read.body).toContain("## 附件");
+      expect(read.attachments).toEqual([]);
+
+      const removed = data(await client.callTool({ name: "remove_knowledge", arguments: { path: captured.path } }));
+      expect(removed.removed).toContain(captured.path);
+      expect(removed.total).toBe(0);
+    } finally { await close(); }
+  });
+
+  it("reports a duplicate title and rejects unknown arguments instead of guessing", async () => {
+    const { client, close } = await connect();
+    try {
+      await client.callTool({ name: "capture_knowledge", arguments: document });
+      const duplicate = await client.callTool({ name: "capture_knowledge", arguments: document });
+      expect(duplicate.isError).toBe(true);
+      expect(data(duplicate).error.code).toBe("duplicate");
+      expect(data(duplicate).error.details.existing.path).toMatch(/^docs\/case\//);
+
+      const unknown = await client.callTool({ name: "capture_knowledge", arguments: { ...document, author: "alice" } });
+      expect(unknown.isError).toBe(true);
+      expect(JSON.stringify(unknown)).toMatch(/author|unrecognized/i);
+
+      const outside = await client.callTool({ name: "get_knowledge", arguments: { path: "../../etc/passwd" } });
+      expect(outside.isError).toBe(true);
+      expect(data(outside).error.code).toBe("invalid_input");
+    } finally { await close(); }
+  });
+
+  it("appends the closing reminder only while the nudge is enabled", () => {
+    const result = { content: [{ type: "text" as const, text: "{}" }] };
+    const previous = process.env.RDK_KNOWLEDGE_NUDGE;
+    try {
+      expect(withNudge(result).content).toHaveLength(2);
+      expect(withNudge(result).content[1].text).toBe(KNOWLEDGE_NUDGE);
+      process.env.RDK_KNOWLEDGE_NUDGE = "0";
+      expect(withNudge(result)).toBe(result);
+    } finally {
+      if (previous === undefined) delete process.env.RDK_KNOWLEDGE_NUDGE;
+      else process.env.RDK_KNOWLEDGE_NUDGE = previous;
+    }
+  });
+});
