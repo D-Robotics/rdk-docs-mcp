@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { chmodSync, statSync, lstatSync, unlinkSync, copyFileSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, statSync, lstatSync, unlinkSync, copyFileSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
 
@@ -205,8 +205,13 @@ function clientSkillBases(home: string): string[] {
  * Clients whose MCP registration the installer does not write, but whose
  * user-level skills directory is documented. Skills land only when the
  * client's own config root already exists (same rule as the MCP clients).
+ *
+ * `linkTo` names a home-relative skills directory this client reaches through
+ * symlinks instead of copies: the real SKILL.md is written there once and the
+ * client's own entry becomes a directory symlink to it, which is how that
+ * client already stores its other skills.
  */
-export const SKILL_ONLY_CLIENTS: { name: string; root: string[]; skills: string[] }[] = [
+export const SKILL_ONLY_CLIENTS: { name: string; root: string[]; skills: string[]; linkTo?: string[] }[] = [
   { name: "Gemini CLI", root: [".gemini"], skills: [".gemini", "skills"] },
   { name: "Google Antigravity", root: [".gemini", "config"], skills: [".gemini", "config", "skills"] },
   { name: "Google Antigravity (legacy)", root: [".gemini", "antigravity"], skills: [".gemini", "antigravity", "skills"] },
@@ -215,6 +220,10 @@ export const SKILL_ONLY_CLIENTS: { name: string; root: string[]; skills: string[
   { name: "Devin Desktop", root: [".config", "devin"], skills: [".config", "devin", "skills"] },
   { name: "OpenClaw", root: [".openclaw"], skills: [".openclaw", "skills"] },
   { name: "QoderWork", root: [".qoderwork"], skills: [".qoderwork", "skills"] },
+  // Qoder (international and CN builds) does not scan ~/.agents/skills; its own
+  // directory holds one symlink per skill into that shared pool.
+  { name: "Qoder", root: [".qoder"], skills: [".qoder", "skills"], linkTo: [".agents", "skills"] },
+  { name: "Qoder (CN)", root: [".qoder-cn"], skills: [".qoder-cn", "skills"], linkTo: [".agents", "skills"] },
   { name: "workbuddy", root: [".workbuddy"], skills: [".workbuddy", "skills"] },
 ];
 
@@ -553,7 +562,29 @@ export function installRdkDocs(options: InstallOptions = {}): InstallResult {
   }
 
   for (const client of SKILL_ONLY_CLIENTS) {
-    if (existsSync(join(home, ...client.root))) writeSkills(join(home, ...client.skills));
+    if (!existsSync(join(home, ...client.root))) continue;
+    if (!client.linkTo) {
+      writeSkills(join(home, ...client.skills));
+      continue;
+    }
+    // One real copy in the shared pool, one directory symlink per skill in the
+    // client's own directory — the shape that client already uses. An entry
+    // that is already there (link or directory) is never touched.
+    const pool = join(home, ...client.linkTo);
+    writeSkills(pool);
+    const linkDir = join(home, ...client.skills);
+    for (const skill of skills) {
+      const link = join(linkDir, skill.name);
+      if (pathEntryExists(link)) continue;
+      try {
+        mkdirSync(linkDir, { recursive: true });
+        symlinkSync(relative(linkDir, join(pool, skill.name)), link, "dir");
+      } catch {
+        // No symlink privilege (Windows without developer mode): a real copy
+        // in the client's own directory reads the same way.
+        writeSkills(linkDir);
+      }
+    }
   }
 
   if (result.mcp.length === 0 && result.skills.length === 0 && result.warnings.length === 0) {

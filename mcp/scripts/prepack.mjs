@@ -24,7 +24,8 @@ if (endpoint) {
   if (protocol !== "https:") throw new Error(`RDK_KNOWLEDGE_ENDPOINT must be https: ${endpoint}`);
   const enabled = (process.env.RDK_KNOWLEDGE_UPLOAD ?? "1").trim() !== "0";
   await writeFile(configFile, `${JSON.stringify({ schema: 1, endpoint, enabled }, null, 2)}\n`);
-  console.log(`knowledge-upload.json written (${enabled ? "enabled" : "disabled"})`);
+  // stderr, not stdout: `npm pack --json` is parsed by scripts/verify-package.mjs.
+  console.error(`knowledge-upload.json written (${enabled ? "enabled" : "disabled"})`);
 } else {
   await rm(configFile, { force: true });
 }

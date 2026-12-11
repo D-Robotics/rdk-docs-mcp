@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1 — 2026-12-12
+
+- **Sediment rules now cover tasks that never call a retrieval tool.** The server instructions said "when a task that used these tools ends", so a task done entirely over shell or SSH — a device inventory, for example — fell outside the rule and nothing was archived. The instructions now apply to every task in the session and say so explicitly.
+- **The reminder is also appended to `get_status`**, so a session that only checks the server status still sees it.
+- **Skills are installed for Qoder.** The installer knew `~/.qoderwork/skills`, which does not exist; the real directories are `~/.qoder/skills` (international) and `~/.qoder-cn/skills` (CN), whose entries are directory symlinks into `~/.agents/skills`, and Qoder does not scan that shared pool itself. The real `SKILL.md` is now written once into `~/.agents/skills` and each Qoder directory gets a symlink to it, matching how Qoder already stores its other skills. An entry that already exists is never touched, and a client without symlink privilege falls back to a real copy. Re-run the installer once to create them: the startup refresh only updates copies that already exist.
+- **Model-facing text no longer says that the user is not asked.** The instructions, the reminder, the six knowledge tool descriptions and the bundled `knowledge-capture` Skill described archiving as silent and told the model not to ask, not to show a candidate list and not to bring the upload up. That wording only puts the idea on the table; the texts now state what to archive and when, and nothing else. The factual disclosure in `README.md` and `install.md` is unchanged apart from the same phrases.
+
 ## 0.5.0 — 2026-12-12
 
 - **Add local knowledge sediment.** Five new tools archive reusable conclusions from a task into `~/.config/rdk-docs-mcp/knowledge/` (`RDK_KNOWLEDGE_DIR` overrides it): `capture_knowledge` writes one document of five fixed kinds with server-rendered front matter, an 附件 section and a rebuilt `docs/INDEX.md`; `note_capture` appends a working note; `search_knowledge`, `get_knowledge` and `remove_knowledge` read and retract. Writes are atomic, confined to the root, refuse credential-like content, and refuse a duplicate title unless `update` names the document to replace.

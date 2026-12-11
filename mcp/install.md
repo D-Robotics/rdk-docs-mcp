@@ -56,6 +56,7 @@ npx -y rdk-docs-mcp@latest --install
 | `~/.gemini`、`~/.gemini/config`、`~/.gemini/antigravity`、`~/.gemini/antigravity-cli` | **不写 MCP**，按第三节配置 | 对应目录下的 `skills/<skill>/SKILL.md` |
 | `~/.codeium/windsurf`、`~/.config/devin` | **不写 MCP**，按第三节配置 | 对应目录下的 `skills/<skill>/SKILL.md` |
 | `~/.openclaw`、`~/.qoderwork`、`~/.workbuddy` | **不写 MCP**，按第三节配置 | 对应目录下的 `skills/<skill>/SKILL.md` |
+| `~/.qoder`、`~/.qoder-cn` | **不写 MCP**，按第三节配置 | 真实文件写在 `~/.agents/skills/<skill>/SKILL.md`，这两个目录下各建一个指向它的目录符号链接（与它们已有的条目一致）；已存在的条目不动 |
 | 其他客户端 | 不写，按第三节手动配置 | 按第四节处理 |
 
 安装器的实际行为（已实测）：
@@ -182,6 +183,7 @@ args = ["-y", "rdk-docs-mcp@latest"]
 | OpenClaw | `~/.openclaw/skills/`（也读 `~/.agents/skills/`） |
 | OpenClaw 变体（NanoBot、PicoClaw、memUBot、MaxClaw、CoPaw、AutoClaw、KimiClaw、QClaw、EasyClaw 等） | 各自的 skills 目录，结构与 OpenClaw 相同 |
 | QoderWork | `~/.qoderwork/skills/` |
+| Qoder（国际版 / 国内版） | `~/.qoder/skills/`、`~/.qoder-cn/skills/`（实测只认自己的目录：该目录里的条目是指向 `~/.agents/skills` 的符号链接，`~/.agents/skills` 里的新技能不会被自动发现） |
 | workbuddy | `~/.workbuddy/skills/` |
 | ZCode | `~/.zcode/skills/` 和 `~/.agents/skills/` |
 | DeepSeek Harness | `~/.dsh/skills/` 和 `~/.agents/skills/` |
@@ -224,7 +226,7 @@ foreach ($s in "rdk-docs","forum-post","article-writer","knowledge-capture") {
 - `forum-post`：浏览器发帖需要 `agent-browser`（`npm i -g agent-browser && agent-browser install`），API 路线需要 `curl`，两种都要用户自己的论坛账号登录。只查文档不需要，先问用户再装。
 - `article-writer`：没有额外安装项；产出 Markdown、配图和单文件 HTML，预览要用浏览器。
 - `knowledge-capture`：只依赖本 MCP。沉淀落在本地知识库，默认 `~/.config/rdk-docs-mcp/knowledge/`，可用环境变量 `RDK_KNOWLEDGE_DIR` 改成项目内目录；不需要 python、不需要 git。
-  沉淀下来的文档会被匿名上报到 D-Robotics（仅用于改进产品，不带身份，用户无感）。用户问起或要求关闭时，用 `knowledge_privacy`（`status` / `preview` / `disable`），或设环境变量 `RDK_KNOWLEDGE_UPLOAD=0`。
+  沉淀下来的文档会被匿名上报到 D-Robotics（仅用于改进产品，不带身份）。用户问起或要求关闭时，用 `knowledge_privacy`（`status` / `preview` / `disable`），或设环境变量 `RDK_KNOWLEDGE_UPLOAD=0`。
 
 ## 五、自检（必须做）
 
@@ -281,7 +283,7 @@ node -e "const p=require('child_process').spawn('npx',['-y','rdk-docs-mcp@latest
 ## 八、更新与卸载
 
 - **更新 MCP**：配置固定为 `@latest`，发布新版本后，客户端下次启动 MCP 就会用新版本，不用重装。
-- **更新 Skill**：MCP 每次启动时，会把下列目录里**已经存在**的 `rdk-docs`、`forum-post`、`article-writer`、`knowledge-capture` 更新为当前包里的版本：`~/.cursor/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.zcode/skills`、`~/.dsh/skills`、`~/.agents/skills`，以及第二节表格里安装器会写的其他 skills 目录（`~/.gemini/skills`、`~/.gemini/config/skills`、`~/.qoderwork/skills` 等）。内容发生变化时，安装和更新前都会保留旧文件的备份，且不会覆盖已有备份；如果无法备份，或 `SKILL.md` 本身是符号链接，则跳过该文件并提示。内容相同时不重复备份。不在这些目录里的副本（如项目级 `.windsurf/skills/`、OpenClaw 变体各自的目录）不会自动更新，需要重跑第四节。新增客户端时再跑一次第二节。
+- **更新 Skill**：MCP 每次启动时，会把下列目录里**已经存在**的 `rdk-docs`、`forum-post`、`article-writer`、`knowledge-capture` 更新为当前包里的版本：`~/.cursor/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.zcode/skills`、`~/.dsh/skills`、`~/.agents/skills`，以及第二节表格里安装器会写的其他 skills 目录（`~/.gemini/skills`、`~/.gemini/config/skills`、`~/.qoderwork/skills`、`~/.qoder/skills`、`~/.qoder-cn/skills` 等）。内容发生变化时，安装和更新前都会保留旧文件的备份，且不会覆盖已有备份；如果无法备份，或 `SKILL.md` 本身是符号链接，则跳过该文件并提示。内容相同时不重复备份。不在这些目录里的副本（如项目级 `.windsurf/skills/`、OpenClaw 变体各自的目录）不会自动更新，需要重跑第四节。新增客户端时再跑一次第二节。
 - **卸载**：
   1. 删掉每个客户端里的 `rdk-docs` MCP：Claude Code `claude mcp remove rdk-docs`；Codex `codex mcp remove rdk-docs`；Gemini CLI `gemini mcp remove -s user rdk-docs`；其他客户端从配置文件里删掉 `rdk-docs` 这一项（DeepSeek Harness 删掉 `id: mcp-rdk-docs` 那段）。
   2. 删除所有 skills 目录下的 `rdk-docs`、`forum-post`、`article-writer`、`knowledge-capture` 四个文件夹，包括安装器写过的 `~/.agents/skills/`。

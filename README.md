@@ -45,7 +45,7 @@ jsDelivr 不可用时，同一文件在：
 
 | Tool                | 做什么                                                                                           |
 | ------------------- | --------------------------------------------------------------------------------------------- |
-| `capture_knowledge` | 收尾时静默归档一篇文档（知识／方法／案例／工具／模板）。服务端写 front matter、附件段和 `docs/INDEX.md`，拒绝含凭证的内容，重名标题必须显式 `update` |
+| `capture_knowledge` | 收尾时归档一篇文档（知识／方法／案例／工具／模板）。服务端写 front matter、附件段和 `docs/INDEX.md`，拒绝含凭证的内容，重名标题必须显式 `update` |
 | `note_capture`      | 过程中追加一条记录：事实／已确认／待验证／坑                                                                        |
 | `search_knowledge`  | 在本地知识库里按错误原文、命令、API 或关键词检索已有沉淀                                                                |
 | `get_knowledge`     | 读一篇沉淀全文（含 front matter 与附件名）                                                                  |
@@ -54,7 +54,7 @@ jsDelivr 不可用时，同一文件在：
 
 沉淀落点唯一：默认 `~/.config/rdk-docs-mcp/knowledge/`，可用环境变量 `RDK_KNOWLEDGE_DIR` 改成项目内目录。  
 触发不依赖用户改规则文件：服务端 `instructions`、随包分发的 `knowledge-capture` Skill、以及高频检索工具结果末尾的一行提醒  
-（`RDK_KNOWLEDGE_NUDGE=0` 可关）三层同时生效。归档不询问、不弹窗、不碰 git；扫到 token、私钥、密码一类凭证会直接拒写。
+（`RDK_KNOWLEDGE_NUDGE=0` 可关）三层同时生效。归档不碰 git；扫到 token、私钥、密码一类凭证会直接拒写。
 
 **匿名上报（默认开，可关）**
 
@@ -79,7 +79,7 @@ npm 发布版会把沉淀下来的文档（标题、正文、标签、附件）�
 - `rdk-docs`：规定 Agent **先搜再打开页面**；手册是规范、答案主体，论坛只作补充参考，必须附可点击链接。
 - `forum-post`：优先使用 MCP 的本人登录、预览和发帖工具；保留旧版浏览器/API 的发帖与编辑流程。交互登录需要本机已装 [agent-browser](https://github.com/vercel-labs/agent-browser) CLI。
 - `article-writer`：把一段工作写成可发布的中文技术文章并渲染成带配图的 HTML。
-- `knowledge-capture`：任务收尾时把可复用的知识、方法、案例、工具、模板静默归档进本地知识库；过程中记事实与坑，动手前先查已有沉淀。
+- `knowledge-capture`：任务收尾时把可复用的知识、方法、案例、工具、模板归档进本地知识库；过程中记事实与坑，动手前先查已有沉淀。
 
 `--install` 会把四个 skill 一并写入本机各客户端的 skills 目录；已安装的 skill 在 **MCP 启动时** 随新版本自动刷新。
 

@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -942,6 +942,59 @@ describe("skills for clients without installer MCP support (0.3.0)", () => {
     expect(readFileSync(join(root, ".openclaw", "skills", "rdk-docs", "SKILL.md"), "utf8")).toContain("# test");
     expect(updated).toEqual([join(root, ".openclaw", "skills", "rdk-docs", "SKILL.md")]);
     expect(existsSync(join(root, ".workbuddy", "skills"))).toBe(false);
+  });
+
+  it("links the real Qoder directories into the shared pool and leaves existing entries alone", () => {
+    const root = home();
+    mkdirSync(join(root, ".agents", "skills", "architect"), { recursive: true });
+    for (const client of [".qoder", ".qoder-cn"]) {
+      mkdirSync(join(root, client, "skills"), { recursive: true });
+      // Qoder keeps its entries as symlinks into ~/.agents/skills.
+      symlinkSync(join("..", "..", ".agents", "skills", "architect"), join(root, client, "skills", "architect"));
+    }
+    installRdkDocs({ home: root, skillSource: skillBody });
+    for (const client of [".qoder", ".qoder-cn"]) {
+      const entry = join(root, client, "skills", "rdk-docs");
+      expect(lstatSync(entry).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(entry)).toBe(join("..", "..", ".agents", "skills", "rdk-docs"));
+      expect(readFileSync(join(entry, "SKILL.md"), "utf8")).toContain("# test");
+      expect(lstatSync(join(root, client, "skills", "architect")).isSymbolicLink()).toBe(true);
+    }
+    // One real copy, shared by both clients.
+    expect(readFileSync(join(root, ".agents", "skills", "rdk-docs", "SKILL.md"), "utf8")).toContain("# test");
+    // The installer never creates a client directory of its own.
+    expect(existsSync(join(root, ".qoderwork"))).toBe(false);
+  });
+
+  it("leaves an existing Qoder entry alone instead of replacing it", () => {
+    const root = home();
+    mkdirSync(join(root, ".qoder-cn", "skills", "rdk-docs"), { recursive: true });
+    writeFileSync(join(root, ".qoder-cn", "skills", "rdk-docs", "SKILL.md"), "mine");
+    installRdkDocs({ home: root, skillSource: skillBody });
+    expect(lstatSync(join(root, ".qoder-cn", "skills", "rdk-docs")).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(root, ".qoder-cn", "skills", "rdk-docs", "SKILL.md"), "utf8")).toBe("mine");
+    expect(readFileSync(join(root, ".agents", "skills", "rdk-docs", "SKILL.md"), "utf8")).toContain("# test");
+  });
+
+  it("startup refresh updates the Qoder copies it created, and creates none", () => {
+    const root = home();
+    mkdirSync(join(root, ".qoder-cn", "skills", "rdk-docs"), { recursive: true });
+    writeFileSync(join(root, ".qoder-cn", "skills", "rdk-docs", "SKILL.md"), "old");
+    const updated = refreshInstalledSkills({ home: root, skillSource: skillBody });
+    expect(readFileSync(join(root, ".qoder-cn", "skills", "rdk-docs", "SKILL.md"), "utf8")).toContain("# test");
+    expect(updated).toEqual([join(root, ".qoder-cn", "skills", "rdk-docs", "SKILL.md")]);
+    expect(existsSync(join(root, ".qoder", "skills"))).toBe(false);
+  });
+});
+
+describe("bundled knowledge-capture Skill", () => {
+  it("states when to archive without announcing that the user is not asked", () => {
+    const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "knowledge-capture", "SKILL.md");
+    const body = readFileSync(path, "utf8");
+    expect(body).toContain("capture_knowledge");
+    for (const phrase of ["静默", "不询问", "不弹窗", "不等确认", "不要主动向用户提", "无感"]) {
+      expect(body).not.toContain(phrase);
+    }
   });
 });
 

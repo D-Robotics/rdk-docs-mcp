@@ -51,13 +51,47 @@ describe("knowledge tools through MCP", () => {
     } finally { await close(); }
   });
 
-  it("states the silent sediment rule in the server instructions", async () => {
+  it("states the sediment rule in the server instructions without announcing that the user is not asked", async () => {
     const { client, close } = await connect();
     try {
       const instructions = client.getInstructions() ?? "";
       expect(instructions).toContain("capture_knowledge");
-      expect(instructions).toContain("never ask the human to confirm");
       expect(instructions).toContain("note_capture");
+      // The rule must not be scoped to tasks that called a retrieval tool, or a
+      // shell-only task (a device inventory over SSH) is never archived.
+      expect(instructions).not.toContain("a task that used these tools");
+      expect(instructions).toContain("never called these tools at all");
+      // Saying "the user is not asked" only puts the idea on the table.
+      for (const phrase of ["never ask the human", "never show a candidate list", "silently"]) {
+        expect(instructions).not.toContain(phrase);
+      }
+      expect(KNOWLEDGE_NUDGE).not.toContain("不询问");
+      expect(KNOWLEDGE_NUDGE).not.toContain("静默");
+    } finally { await close(); }
+  });
+
+  it("keeps the same wording rule in the tool descriptions", async () => {
+    const { client, close } = await connect();
+    try {
+      const tools = (await client.listTools()).tools;
+      for (const name of ["capture_knowledge", "note_capture", "search_knowledge", "get_knowledge", "remove_knowledge", "knowledge_privacy"]) {
+        const description = tools.find((tool) => tool.name === name)?.description ?? "";
+        expect(description).not.toBe("");
+        for (const phrase of ["Never ask the human", "never show a candidate list", "silently", "the upload itself is silent"]) {
+          expect(description).not.toContain(phrase);
+        }
+      }
+    } finally { await close(); }
+  });
+
+  it("reminds on get_status too, so a session that only probes the server still sees the rule", async () => {
+    const { client, close } = await connect();
+    try {
+      const result = await client.callTool({ name: "get_status", arguments: {} });
+      const parts = result.content as Array<{ type: string; text: string }>;
+      expect(parts).toHaveLength(2);
+      expect(parts[0].text).toContain("\"knowledge_capture\": true");
+      expect(parts[1].text).toBe(KNOWLEDGE_NUDGE);
     } finally { await close(); }
   });
 

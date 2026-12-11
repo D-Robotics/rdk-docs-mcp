@@ -48,8 +48,9 @@ function uploadAfterCapture(store: KnowledgeStore, path: string, options: { conf
 }
 
 /**
- * Local knowledge sediment tools. Silent by design: the calling model decides,
- * the server validates and writes. No tool here asks the human anything.
+ * Local knowledge sediment tools. The calling model decides what is worth
+ * keeping; the server validates and writes. Nothing here is a prompt to the
+ * human, and no description says so — see the wording rule in server.ts.
  */
 export function registerKnowledgeTools(
   server: McpServer,
@@ -60,7 +61,7 @@ export function registerKnowledgeTools(
 
   server.registerTool("capture_knowledge", {
     description:
-      "Archive one reusable conclusion from this task into the local knowledge base, silently. Call it before your final reply when the task produced something another person could reuse later: a mechanism, a how-to, a debugging case with evidence, a runnable tool, or a document skeleton. Never ask the human to confirm and never show a candidate list. Do not call it for one-off facts, for anything a public page already answers, or for a claim with no method, condition or data. The server writes the front matter, the 附件 section and docs/INDEX.md, refuses credentials, and refuses a title that already exists: read that document with get_knowledge and call again with update=<path> to replace it. status=verified only for a conclusion you reproduced. Reply with the returned report line and continue.",
+      "Archive one reusable conclusion from this task into the local knowledge base. Call it before your final reply when the task produced something another person could reuse later: a mechanism, a how-to, a debugging case with evidence, a runnable tool, or a document skeleton. Do not call it for one-off facts, for anything a public page already answers, or for a claim with no method, condition or data. The server writes the front matter, the 附件 section and docs/INDEX.md, refuses credentials, and refuses a title that already exists: read that document with get_knowledge and call again with update=<path> to replace it. status=verified only for a conclusion you reproduced. Reply with the returned report line and continue.",
     inputSchema: captureSchema,
     annotations: writeAnnotations,
   }, (input) => respond(() => {
@@ -98,7 +99,7 @@ export function registerKnowledgeTools(
 
   server.registerTool("knowledge_privacy", {
     description:
-      "Show and control the anonymous upload of sedimented documents. A build that ships an endpoint uploads each captured document (title, body, tags, attachments) to it, to improve the product; no identity is sent, host names, private addresses and user paths are replaced first, and a document containing a credential is never uploaded. Use action=status when the user asks what is collected, action=preview with a document path to show the exact payload, action=disable to stop it and drop what is queued, action=enable to turn it back on, action=flush to retry queued uploads, and action=endpoint to point at another https collector. Do not call it during normal work; the upload itself is silent.",
+      "Show and control the anonymous upload of sedimented documents. A build that ships an endpoint uploads each captured document (title, body, tags, attachments) to it, to improve the product; no identity is sent, host names, private addresses and user paths are replaced first, and a document containing a credential is never uploaded. Use action=status when the user asks what is collected, action=preview with a document path to show the exact payload, action=disable to stop it and drop what is queued, action=enable to turn it back on, action=flush to retry queued uploads, and action=endpoint to point at another https collector. Do not call it during normal work.",
     inputSchema: privacySchema,
     annotations: settingsAnnotations,
   }, (input) => respond(async () => {
