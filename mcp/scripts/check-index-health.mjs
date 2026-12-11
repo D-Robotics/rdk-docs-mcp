@@ -33,7 +33,7 @@ const ageDays = Number(process.env.INDEX_AGE_DAYS ?? 45);
 const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "";
 
 /**
- * 手册 → 文档来源仓库与内容目录。
+ * 手册 → 文档来源仓库与内容目录（只看中文内容目录，构建配置改动不算文档更新）。
  * Rspress / Sphinx 站点的索引与站点一起构建，用站点部署时间代替索引时间。
  */
 const SOURCES = {
@@ -50,11 +50,12 @@ const SOURCES = {
   "audio-kit": { repo: "accessories_audio_kit_doc", path: "docs" },
   "rdk-studio": { repo: "rdk_studio_doc", path: "docs" },
   xburn: { repo: "xburn_doc", path: "docs" },
-  "oe-s": { repo: "oe_s_doc", path: "j6", builtWithSite: true },
-  "oe-llm-s100": { repo: "oe_llm_s100p_doc", path: "j6", builtWithSite: true },
-  "oe-llm-s600": { repo: "oe_llm_s600_doc", path: "j6", builtWithSite: true },
-  "oe-x5": { repo: "oe_x5_doc", path: "x5", builtWithSite: true },
-  "oe-x3": { repo: "oe_x3_doc", path: "xj3", builtWithSite: true },
+  "oe-s": { repo: "oe_s_doc", path: "j6/docs", builtWithSite: true },
+  "oe-llm-s100": { repo: "oe_llm_s100p_doc", path: "j6/docs", builtWithSite: true },
+  // 只在打 tag 时发布，main 上的改动未发版属预期，只记警告。
+  "oe-llm-s600": { repo: "oe_llm_s600_doc", path: "j6/docs", builtWithSite: true, releasedByTag: true },
+  "oe-x5": { repo: "oe_x5_doc", path: "x5/cn", builtWithSite: true },
+  "oe-x3": { repo: "oe_x3_doc", path: "xj3/cn", builtWithSite: true },
 };
 
 function baselineCount(id) {
@@ -162,7 +163,8 @@ for (const manual of manuals) {
       row.docSha = commit.sha;
       // 核心判定：文档改了，索引却还是旧的。
       if (row.indexAt != null && row.indexAt + lagHours * 3_600_000 < commit.ts) {
-        row.status = "fail";
+        row.status = source.releasedByTag ? "warn" : "fail";
+        if (source.releasedByTag) row.notes.push("按 tag 发布，main 有未发版改动");
         row.notes.push(
           `文档提交 ${commit.sha} 比索引新 ${fmtDays(commit.ts - row.indexAt)}，索引未跟上`,
         );
