@@ -164,7 +164,7 @@ for (const manual of manuals) {
       if (row.indexAt != null && row.indexAt + lagHours * 3_600_000 < commit.ts) {
         row.status = "fail";
         row.notes.push(
-          `文档 ${fmtDays(commit.ts - row.indexAt)}前已更新（${commit.sha}），索引未跟上`,
+          `文档提交 ${commit.sha} 比索引新 ${fmtDays(commit.ts - row.indexAt)}，索引未跟上`,
         );
       }
     }
