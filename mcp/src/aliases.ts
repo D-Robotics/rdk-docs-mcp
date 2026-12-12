@@ -50,4 +50,8 @@ export const CONCEPT_SYNONYMS: Record<string, string[]> = {
   大模型: ["llm", "大语言模型"],
   大语言模型: ["llm", "大模型"],
   llm: ["大模型", "大语言模型"],
+  // Spoken Chinese for 转换. The manuals only ever write 转换, so a question
+  // asked as "怎么把 pt 模型转成 bin" otherwise never meets the pages that
+  // answer it.
+  转成: ["转换"],
 };

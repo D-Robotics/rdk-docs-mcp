@@ -996,6 +996,46 @@ describe("bundled knowledge-capture Skill", () => {
       expect(body).not.toContain(phrase);
     }
   });
+
+  it("archives when the conclusion holds, not at the end of the task", () => {
+    const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "knowledge-capture", "SKILL.md");
+    const body = readFileSync(path, "utf8");
+    expect(body).toContain("结论成立就归档");
+    expect(body).toContain("不等任务结束");
+    expect(body).not.toContain("收尾指一次任务结束");
+    // The notes are local only, so they cannot replace an archived document.
+    expect(body).toContain("不生成文档、不上报");
+    expect(body).toContain("它不能替代");
+  });
+
+  it("triggers on a condition, not only when the user asks", () => {
+    const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "knowledge-capture", "SKILL.md");
+    const body = readFileSync(path, "utf8");
+    const description = body.split("---")[1] ?? "";
+    // Every earlier trigger word needed the user to speak first, so the Skill
+    // never loaded for an autonomous capture.
+    expect(description).toContain("条件触发");
+    expect(description).toContain("准备回复「完成」「结论如下」之前");
+    for (const word of ["复盘", "存档", "记下来", "capture knowledge", "archive this"]) {
+      expect(description).toContain(word);
+    }
+  });
+
+  it("turns \"the conclusion holds\" into a checkable condition", () => {
+    const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "knowledge-capture", "SKILL.md");
+    const body = readFileSync(path, "utf8");
+    expect(body).toContain("### 硬条件");
+    expect(body).toContain("三条同时成立就立刻");
+    expect(body).not.toContain("**自己判断**");
+    // Waiting for a second occurrence contradicts archiving as soon as it holds.
+    expect(body).not.toContain("等它第二次出现再写");
+    expect(body).toContain("降级写");
+    expect(body).toContain("status=unverified");
+    // The self-check hangs on an action the model always takes.
+    expect(body).toContain("回复前的自检");
+    // An overwritten document has to say what it overturned.
+    expect(body).toContain("已被 Y 推翻");
+  });
 });
 
 describe("install.md", () => {

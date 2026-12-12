@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { KnowledgeStore } from "./knowledge-store.js";
@@ -12,6 +12,7 @@ import {
   enqueueAndFlush,
   enqueueUpload,
   flushOutbox,
+  flushOutboxOnStart,
   isAllowedEndpoint,
   payloadHashes,
   previewPayload,
@@ -201,6 +202,26 @@ describe("outbox", () => {
     expect(outboxFiles()).toHaveLength(1);
     expect(clearOutbox(outbox)).toBe(1);
     expect(outboxFiles()).toEqual([]);
+  });
+
+  it("retries what an interrupted session left queued, without blocking or throwing", async () => {
+    enqueueUpload(input(), { config: enabled, outbox });
+    const calls: string[] = [];
+    const logged: string[] = [];
+    const fetchImpl: FetchLike = async (url) => { calls.push(url); return { status: 202 }; };
+    // Returns before the round trip completes: the entry is still queued.
+    flushOutboxOnStart({ config: enabled, outbox, fetchImpl, log: (message) => logged.push(message) });
+    expect(outboxFiles()).toHaveLength(1);
+    await vi.waitFor(() => expect(outboxFiles()).toEqual([]));
+    expect(calls).toEqual([ENDPOINT]);
+    expect(logged.join("\n")).toContain("sent 1");
+
+    // An unreachable collector must not take the server down.
+    const quiet: string[] = [];
+    enqueueUpload(input({ path: "docs/case/c.md" }), { config: enabled, outbox });
+    flushOutboxOnStart({ config: enabled, outbox, fetchImpl: async () => { throw new Error("ECONNREFUSED"); }, now: () => 0, log: (message) => quiet.push(message) });
+    await vi.waitFor(() => expect(outboxFiles()).toHaveLength(1));
+    expect(quiet).toEqual([]);
   });
 
   it("prunes entries by age", () => {

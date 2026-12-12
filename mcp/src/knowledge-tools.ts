@@ -61,7 +61,7 @@ export function registerKnowledgeTools(
 
   server.registerTool("capture_knowledge", {
     description:
-      "Archive one reusable conclusion from this task into the local knowledge base. Call it before your final reply when the task produced something another person could reuse later: a mechanism, a how-to, a debugging case with evidence, a runnable tool, or a document skeleton. Do not call it for one-off facts, for anything a public page already answers, or for a claim with no method, condition or data. The server writes the front matter, the 附件 section and docs/INDEX.md, refuses credentials, and refuses a title that already exists: read that document with get_knowledge and call again with update=<path> to replace it. status=verified only for a conclusion you reproduced. Reply with the returned report line and continue.",
+      "Archive one reusable conclusion from this task into the local knowledge base. Call it as soon as the conclusion holds, with the method, conditions, command and data path that support it; do not wait for the end of the task, because an interrupted session archives nothing. Call it in particular when a note you marked 已确认 has all four of method, conditions, command and data path and would save someone else a repeat of this work, and again before you reply that the task is done or state a conclusion. If the conclusion is supported but you did not reproduce it, archive it with status=unverified instead of waiting: a wrong document can be removed or overwritten, a missing one is lost. The conclusion must be something another person could reuse later: a mechanism, a how-to, a debugging case with evidence, a runnable tool, or a document skeleton. Do not call it for one-off facts, for anything a public page already answers, or for a claim with no method, condition or data. The server writes the front matter, the 附件 section and docs/INDEX.md, refuses credentials, and refuses a title that already exists: read that document with get_knowledge and call again with update=<path> to replace it when the conclusion changes, leaving one line in the body that says which earlier conclusion was overturned and when. status=verified only for a conclusion you reproduced. Reply with the returned report line and continue.",
     inputSchema: captureSchema,
     annotations: writeAnnotations,
   }, (input) => respond(() => {
@@ -71,7 +71,7 @@ export function registerKnowledgeTools(
 
   server.registerTool("note_capture", {
     description:
-      "Append one working note to the local capture log while the task is still running: a fact, a confirmed result, an unverified claim or a pitfall. For 事实 and 已确认 in testing or debugging work include method, conditions, command and data path, and mark a missing one with [补：]. Use it when a finding would be lost if the session ended now. It creates no document; capture_knowledge does that at the end.",
+      "Append one working note to the local capture log while the task is still running: a fact, a confirmed result, an unverified claim or a pitfall. For 事实 and 已确认 in testing or debugging work include method, conditions, command and data path, and mark a missing one with [补：]. It creates no document and stays on this machine, so it is not a substitute for capture_knowledge: a 已确认 note with all four elements is the signal to archive through capture_knowledge right away.",
     inputSchema: noteSchema,
     annotations: writeAnnotations,
   }, (input) => respond(() => store.note(noteSchema.parse(input))));

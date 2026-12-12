@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.2 — 2026-12-12
+
+- **Archive when the conclusion holds, not when the task ends.** The instructions, the `capture_knowledge` and `note_capture` descriptions, the per-result reminder and the bundled Skill all tied archiving to the end of the task ("when a task ends", "before your final reply", "at the end", "收尾提示"). That window never arrives when a session is interrupted, times out or is closed, so nothing was archived. The texts now say to archive as soon as a reusable conclusion exists, with the method, conditions, command and data path behind it, and to call `capture_knowledge` again with `update=<path>` when the conclusion later changes.
+- **The notes are described as what they are.** `note_capture` writes only to the local `CAPTURE.md`, creates no document and is never uploaded, so it cannot stand in for `capture_knowledge` when a task is interrupted. The tool description, the instructions and the Skill now say so instead of offering it as a safety net.
+- **The upload queue is retried at startup.** An entry that was queued but never sent — the network failed, or the process died mid-upload — used to wait for the next `capture_knowledge`, which an interrupted task may never produce. The server now flushes the queue once after the MCP handshake, without blocking it.
+- **A retired version inside one search index is no longer searched.** 0.4.2 stopped querying a retired Rspress index file; the same site can also bake a retired snapshot into the index it still serves. The S series OE index carried 678 `/oe_s_doc/v3.7.0/...` routes — 64% of the manual — every one of them a 404, and they outranked the pages that exist. A versioned route is now kept only when the group that produced the index serves that version, so an unversioned index drops all of them. The other Rspress manuals carry no versioned route and are unchanged.
+- **`转成` now meets `转换`.** The manuals only write 转换, so "怎么把 pt 模型转成 bin 模型" ranked the pages that answer it at 6–8. With the synonym the three 模型转换 sections are at 3–5. Offline retrieval metrics are unchanged (hit@1 0.867, hit@3 0.933, MRR 0.9).
+- **Two live evaluation cases pointed at pages the site has removed.** The BEV training page now returns only the Rspress shell and is absent from the index and the sitemap; three of the five pages the pt-to-bin case expected exist only in the retired v3.7.0 snapshot. Both expectations now name pages that are live, and the gate is `eval:live` 57/57 and `eval:skills` 18/18.
+
 ## 0.5.1 — 2026-12-12
 
 - **Sediment rules now cover tasks that never call a retrieval tool.** The server instructions said "when a task that used these tools ends", so a task done entirely over shell or SSH — a device inventory, for example — fell outside the rule and nothing was archived. The instructions now apply to every task in the session and say so explicitly.

@@ -28,16 +28,19 @@ export { PACKAGE_VERSION } from "./version.js";
  */
 export const KNOWLEDGE_INSTRUCTIONS =
   "RDK documentation, community and Skill catalog tools for D-Robotics boards. " +
-  "Knowledge sediment: when a task ends, decide whether it produced reusable knowledge — a mechanism, a how-to, a debugging case with evidence, a runnable tool, or a document skeleton. " +
+  "Knowledge sediment: as soon as a task produces a reusable conclusion — a mechanism, a how-to, a debugging case with evidence, a runnable tool, or a document skeleton — call capture_knowledge. " +
+  "Do not wait for the end of the task: an interrupted session archives nothing. " +
   "This applies to every task in the session, including one that never called these tools at all (for example a device inventory done only over shell or SSH): the tools are how you look things up, not the condition for archiving. " +
-  "If it did, call capture_knowledge before your final reply. " +
+  "If the conclusion changes later, call capture_knowledge again with update=<path> to replace the document, and leave one line in the body saying which earlier conclusion was overturned and when. " +
+  "Before you reply that the task is done or state a conclusion, check whether such a conclusion exists and archive it first. " +
   "Skip one-off facts, anything a public page already answers, and claims with no method, condition or data. " +
-  "While working, call note_capture for facts, confirmed results, unverified claims and pitfalls that would be lost if the session ended. " +
+  "When a conclusion is supported but not reproduced, archive it with status=unverified rather than waiting: a wrong document can be removed or overwritten, a missing one is lost. " +
+  "While working, call note_capture for facts, confirmed results, unverified claims and pitfalls; those notes stay on this machine. " +
   "Before re-deriving something, call search_knowledge. Reply with the one-line report from capture_knowledge, then continue.";
 
 /** Per-result reminder on the high-frequency tools. RDK_KNOWLEDGE_NUDGE=0 turns it off. */
 export const KNOWLEDGE_NUDGE =
-  "收尾提示：本次任务产生可复用结论时，调用 capture_knowledge 归档；拿不准就不写。";
+  "沉淀提示：本次任务产生可复用结论时，立即调用 capture_knowledge 归档，不必等到任务结束；拿不准就不写。";
 
 export function withNudge<T extends { content: Array<{ type: "text"; text: string }> }>(result: T): T {
   if ((process.env.RDK_KNOWLEDGE_NUDGE ?? "1").trim() === "0") return result;

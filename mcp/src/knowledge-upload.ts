@@ -397,6 +397,28 @@ export function enqueueAndFlush(
   return { status: queued.status };
 }
 
+/**
+ * Retry whatever an earlier session left queued. An interrupted task never
+ * reaches the point where it would capture again, so without this an entry
+ * that failed to go out could wait indefinitely. Returns immediately; the
+ * result is reported through `log` and a failure is never thrown.
+ */
+export function flushOutboxOnStart(
+  options: { config?: UploadConfig; outbox?: string; fetchImpl?: FetchLike; now?: () => number; log?: (message: string) => void } = {},
+): void {
+  const log = options.log ?? ((message: string) => console.error(message));
+  void flushOutbox(options).then(
+    (result) => {
+      if (result.sent > 0 || result.dropped > 0) {
+        log(`rdk-docs-mcp upload queue: sent ${result.sent}, dropped ${result.dropped}, pending ${result.pending}`);
+      }
+    },
+    (error: unknown) => {
+      log(`rdk-docs-mcp upload queue skipped: ${error instanceof Error ? error.message : String(error)}`);
+    },
+  );
+}
+
 /** The payload that would be sent for one stored document, without sending it. */
 export function previewPayload(input: UploadInput): { payload: UploadPayload; hashes: { idempotencyKey: string; contentHash: string } } {
   const payload = buildPayload(input);

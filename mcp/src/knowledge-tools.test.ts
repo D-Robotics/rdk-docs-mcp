@@ -61,12 +61,25 @@ describe("knowledge tools through MCP", () => {
       // shell-only task (a device inventory over SSH) is never archived.
       expect(instructions).not.toContain("a task that used these tools");
       expect(instructions).toContain("never called these tools at all");
+      // Archiving must not wait for the end of the task: an interrupted session
+      // never reaches that point, so waiting loses everything.
+      expect(instructions).not.toContain("when a task ends");
+      expect(instructions).not.toContain("before your final reply");
+      expect(instructions).toContain("as soon as a task produces a reusable conclusion");
+      expect(instructions).toContain("Do not wait for the end of the task");
+      expect(instructions).toContain("update=<path>");
+      expect(instructions).toContain("Before you reply that the task is done");
+      expect(instructions).toContain("status=unverified rather than waiting");
+      // A note is local only, so it cannot stand in for an archived document.
+      expect(instructions).toContain("those notes stay on this machine");
       // Saying "the user is not asked" only puts the idea on the table.
       for (const phrase of ["never ask the human", "never show a candidate list", "silently"]) {
         expect(instructions).not.toContain(phrase);
       }
       expect(KNOWLEDGE_NUDGE).not.toContain("不询问");
       expect(KNOWLEDGE_NUDGE).not.toContain("静默");
+      expect(KNOWLEDGE_NUDGE).not.toContain("收尾");
+      expect(KNOWLEDGE_NUDGE).toContain("不必等到任务结束");
     } finally { await close(); }
   });
 
@@ -81,6 +94,19 @@ describe("knowledge tools through MCP", () => {
           expect(description).not.toContain(phrase);
         }
       }
+      const capture = tools.find((tool) => tool.name === "capture_knowledge")?.description ?? "";
+      expect(capture).not.toContain("before your final reply");
+      expect(capture).toContain("do not wait for the end of the task");
+      // The call site reads this description, not the Skill, so the checkable
+      // trigger and the downgrade rule have to live here too.
+      expect(capture).toContain("已确认");
+      expect(capture).toContain("before you reply that the task is done");
+      expect(capture).toContain("status=unverified instead of waiting");
+      expect(capture).toContain("which earlier conclusion was overturned and when");
+      const note = tools.find((tool) => tool.name === "note_capture")?.description ?? "";
+      expect(note).not.toContain("at the end");
+      expect(note).toContain("stays on this machine");
+      expect(note).toContain("is the signal to archive");
     } finally { await close(); }
   });
 
