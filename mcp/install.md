@@ -62,6 +62,7 @@ npx -y rdk-docs-mcp@latest --install
 安装器的实际行为（已实测）：
 
 - 重复运行是幂等的：不会重复追加，其他 MCP 和字段保留。已有的、能启动的 `rdk-docs` 条目（例如 Windows 上改成的 `cmd /c` 写法、加了 `--registry` 镜像的写法）**原样保留**，文件也不重写；只有缺失或无法启动（没有 `command` / `url`）的条目才会被写成 `npx -y rdk-docs-mcp@latest`。
+- **Windows 例外**：新写的条目是 `cmd` + `["/c", "npx", "-y", "rdk-docs-mcp@latest"]`；已有条目如果 `command` 直接是 `npx` / `npx.cmd`（没有 shell 包装），在 Windows 上根本起不来，会被先备份、再改写成 `cmd /c` 包装，原有 args（含 `--registry` 镜像）原样保留。非 Windows 平台不变。
 - Skill 只写进本机**已经存在**的客户端目录（见上表），不会替没装的客户端新建目录。
 - 只有 `~/.claude`（或上表里只写 Skill 的目录）时：写入 Skill，输出 **`No MCP client configuration was written`**，退出码为 1。这是预期结果，继续第三节注册 MCP 即可。
 - 一个客户端目录都没有时：什么也不写，输出同一句话，退出码为 1。
@@ -166,7 +167,9 @@ args = ["-y", "rdk-docs-mcp@latest"]
         args: ['-y', 'rdk-docs-mcp@latest']
 ```
 
-**Windows 提示**：如果客户端报 `spawn npx ENOENT` 或启动不了，把 `command` 改成 `cmd`，`args` 改成 `["/c", "npx", "-y", "rdk-docs-mcp@latest"]`（Claude Code 原生 Windows：`claude mcp add --scope user --transport stdio rdk-docs -- cmd /c npx -y rdk-docs-mcp@latest`）。以后再运行第二节的安装器会保留这个写法，不会改回 `npx`。
+**Windows 提示**：在 Windows 上，安装器**自动**写 `command: cmd` + `args: ["/c", "npx", "-y", "rdk-docs-mcp@latest"]`（非 Windows 仍是 `command: npx`），因为 stdio 客户端不带 shell 直接 spawn，`npx` 在 Windows 上其实是 `npx.cmd`，会 `spawn npx ENOENT` 或直接断开；Node 18.20+/20.12+ 起还会拒绝直接 spawn `.cmd`。已有的、直接调 `npx`（`command` 是 `npx` 或 `npx.cmd`，且没有 shell 包装）的旧条目，安装器会先备份再把它改写成 `cmd /c` 包装，**原有的 args 原样保留**（例如 `--registry=` 镜像）。已经能启动的条目（你手改的 `cmd /c` 写法、`url` 型条目、带路径的 `command`）不会被动，文件也不重写。安装器无法确证归属的条目（Codex 的内联表／点号键、DeepSeek Harness 里认不出是我们写的那段 insert）保持原样不动，只在输出里给出手改指引。
+
+兜底手改：如果客户端仍报 `spawn npx ENOENT` 或 `server is disconnected`，把 `command` 改成 `cmd`，`args` 改成 `["/c", "npx", "-y", "rdk-docs-mcp@latest"]`（Claude Code 原生 Windows：`claude mcp add --scope user --transport stdio rdk-docs -- cmd /c npx -y rdk-docs-mcp@latest`）。以后再运行第二节的安装器会保留这个写法，不会改回 `npx`。
 
 ## 四、安装 Skills
 
@@ -275,7 +278,7 @@ node -e "const p=require('child_process').spawn('npx',['-y','rdk-docs-mcp@latest
 | `rdk-docs-mcp failed: Invalid JSON configuration` | 对应的 JSON 配置文件有语法错误或注释，修好后重跑，或按第三节手动合并 |
 | 重启后仍看不到 `rdk-docs` 工具 | 先跑第五节终端自检；再检查配置文件是否是合法 JSON/TOML、`rdk-docs` 是否放在正确字段（`mcpServers` / `servers` / `mcp_servers` / `mcp.servers`）下；Gemini CLI 要信任当前文件夹；看客户端的 MCP 日志 |
 | `search_skills` / `get_skill` 返回 `catalog_unavailable` 或 `invalid_catalog` | Skill 目录来自 GitHub，当前网络访问不了 GitHub，或目录数据暂时与服务端不兼容。文档检索不受影响，把报错告诉用户，不算安装失败 |
-| Windows 上 `spawn npx ENOENT` | 用第三节的 `cmd /c npx` 写法 |
+| Windows 上 `spawn npx ENOENT` / `server is disconnected` | 0.5.3 起安装器在 Windows 上自动写 `cmd /c npx` 并修复旧的直接调 `npx` 的条目；手动配置时用第三节的 `cmd /c npx` 写法 |
 | jsDelivr 打不开 | 第四节的命令会自动改用 unpkg |
 | Cursor 里同一个 Skill 出现多份 | Cursor 同时读取 `~/.cursor`、`~/.agents`、`~/.claude`、`~/.codex` 下的 skills，内容相同，可只保留 `~/.cursor/skills/` 下那份 |
 | `node -v` 低于 20 | 先升级 Node.js |

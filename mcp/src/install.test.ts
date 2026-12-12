@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { backupBeforeWrite, ensureCodexMcpServer, formatInstallReport, installRdkDocs, MCP_SERVER, refreshInstalledSkills } from "./install.js";
+import { backupBeforeWrite, ensureCodexMcpServer, formatInstallReport, installRdkDocs, mcpServerFor, refreshInstalledSkills } from "./install.js";
 
 const atomicFailure = vi.hoisted(() => ({
   renameTarget: undefined as string | undefined,
@@ -85,7 +85,7 @@ describe("installRdkDocs", () => {
     mkdirSync(join(root, ".cursor"));
     const result = installRdkDocs({ home: root, skillSource: skillBody });
     const mcp = JSON.parse(readFileSync(join(root, ".cursor", "mcp.json"), "utf8"));
-    expect(mcp.mcpServers["rdk-docs"]).toEqual(MCP_SERVER);
+    expect(mcp.mcpServers["rdk-docs"]).toEqual(mcpServerFor());
     expect(readFileSync(join(root, ".cursor", "skills", "rdk-docs", "SKILL.md"), "utf8")).toContain("rdk-docs");
     expect(result.mcp).toContain(join(root, ".cursor", "mcp.json"));
     expect(result.skills).toContain(join(root, ".cursor", "skills", "rdk-docs", "SKILL.md"));
@@ -140,7 +140,7 @@ describe("installRdkDocs", () => {
     installRdkDocs({ home: root, skillSource: skillBody });
     const config = JSON.parse(readFileSync(join(root, ".zcode", "cli", "config.json"), "utf8"));
     expect(config.mcp.servers.other.command).toBe("keep-me");
-    expect(config.mcp.servers["rdk-docs"]).toEqual({ type: "stdio", ...MCP_SERVER });
+    expect(config.mcp.servers["rdk-docs"]).toEqual({ type: "stdio", ...mcpServerFor() });
     expect(readFileSync(join(root, ".zcode", "skills", "rdk-docs", "SKILL.md"), "utf8")).toContain("# test");
   });
 
@@ -644,7 +644,7 @@ describe("Codex MCP registration (issue #5)", () => {
     const result = installRdkDocs({ home: root, skillSource: skillBody });
     const toml = readFileSync(join(root, ".codex", "config.toml"), "utf8");
     expect(toml).toContain("[mcp_servers.rdk-docs]");
-    expect(toml).toContain('command = "npx"');
+    expect(toml).toContain(`command = "${mcpServerFor().command}"`);
     expect(toml).toContain('"rdk-docs-mcp@latest"');
     expect(result.mcp).toContain(join(root, ".codex", "config.toml"));
     expect(result.warnings).toEqual([]);
@@ -729,7 +729,7 @@ describe("Codex MCP registration — TOML semantics (retest 2026-09-21)", () => 
     const toml = readFileSync(config, "utf8");
     const parsed = parseToml(toml) as { note?: string; mcp_servers?: Record<string, Record<string, unknown>> };
     expect((parsed.note as string).includes("[mcp_servers.rdk-docs]")).toBe(true);
-    expect(parsed.mcp_servers?.["rdk-docs"]?.command).toBe("npx");
+    expect(parsed.mcp_servers?.["rdk-docs"]?.command).toBe(mcpServerFor().command);
   });
 
   it("completes an empty trailing [mcp_servers.rdk-docs] table with launch keys", () => {
@@ -741,8 +741,8 @@ describe("Codex MCP registration — TOML semantics (retest 2026-09-21)", () => 
       model?: string;
       mcp_servers?: Record<string, Record<string, unknown>>;
     };
-    expect(parsed.mcp_servers?.["rdk-docs"]?.command).toBe("npx");
-    expect(parsed.mcp_servers?.["rdk-docs"]?.args).toEqual(["-y", "rdk-docs-mcp@latest"]);
+    expect(parsed.mcp_servers?.["rdk-docs"]?.command).toBe(mcpServerFor().command);
+    expect(parsed.mcp_servers?.["rdk-docs"]?.args).toEqual(mcpServerFor().args);
     expect(parsed.mcp_servers?.other?.command).toBe("foo");
     expect(parsed.model).toBe("gpt-5");
   });
@@ -802,14 +802,14 @@ describe("Codex MCP registration — TOML semantics (retest 2026-09-21)", () => 
     };
     expect(parsed.model).toBe("gpt-5");
     expect((parsed.profiles?.dev as Record<string, unknown>)?.verbose).toBe(true);
-    expect(parsed.mcp_servers?.["rdk-docs"]?.command).toBe("npx");
+    expect(parsed.mcp_servers?.["rdk-docs"]?.command).toBe(mcpServerFor().command);
   });
 
   it("creates a parseable config from scratch", () => {
     const config = codexConfig();
     const result = ensureCodexMcpServer(config);
     expect(result.registered).toBe(true);
-    expect(serverEntry(readFileSync(config, "utf8")).command).toBe("npx");
+    expect(serverEntry(readFileSync(config, "utf8")).command).toBe(mcpServerFor().command);
   });
 
   it("warns through installRdkDocs when the codex config is invalid TOML", () => {
@@ -897,13 +897,13 @@ describe("installer keeps a user-edited rdk-docs entry (0.3.0)", () => {
     expect(result.mcp).toContain(path);
   });
 
-  it("keeps a ZCode entry that uses a registry mirror", () => {
+  it("keeps a ZCode entry that uses a registry mirror where a bare npx launches", () => {
     const root = home();
     mkdirSync(join(root, ".zcode", "cli"), { recursive: true });
     const path = join(root, ".zcode", "cli", "config.json");
     const mirror = { type: "stdio", command: "npx", args: ["-y", "--registry=https://registry.npmmirror.com", "rdk-docs-mcp@latest"] };
     writeFileSync(path, JSON.stringify({ mcp: { servers: { "rdk-docs": mirror } } }));
-    installRdkDocs({ home: root, skillSource: skillBody });
+    installRdkDocs({ home: root, skillSource: skillBody, platform: "linux" });
     expect(JSON.parse(readFileSync(path, "utf8")).mcp.servers["rdk-docs"]).toEqual(mirror);
   });
 
@@ -914,7 +914,7 @@ describe("installer keeps a user-edited rdk-docs entry (0.3.0)", () => {
     const original = JSON.stringify({ mcpServers: { "rdk-docs": { args: ["-y"] } } });
     writeFileSync(path, original);
     installRdkDocs({ home: root, skillSource: skillBody });
-    expect(JSON.parse(readFileSync(path, "utf8")).mcpServers["rdk-docs"]).toEqual(MCP_SERVER);
+    expect(JSON.parse(readFileSync(path, "utf8")).mcpServers["rdk-docs"]).toEqual(mcpServerFor());
     expect(readFileSync(`${path}.bak`, "utf8")).toBe(original);
   });
 });
@@ -1100,5 +1100,269 @@ describe("atomic installer files", () => {
 
     expect(() => installRdkDocs({ home: root, skillSource: skillBody })).toThrow(/simulated replacement failure/);
     expect(readFileSync(patchPath, "utf8")).toBe(original);
+  });
+});
+
+describe("platform-aware MCP entries (Windows cmd /c npx)", () => {
+  const WINDOWS_SERVER = { command: "cmd", args: ["/c", "npx", "-y", "rdk-docs-mcp@latest"] };
+  const POSIX_SERVER = { command: "npx", args: ["-y", "rdk-docs-mcp@latest"] };
+  const PLATFORMS: NodeJS.Platform[] = ["win32", "linux"];
+  const MIRROR = "--registry=https://registry.npmmirror.com";
+
+  /** A HOME with every client the installer writes MCP configuration for. */
+  function fullHome(): string {
+    const root = home();
+    mkdirSync(join(root, ".cursor"), { recursive: true });
+    mkdirSync(join(root, ".zcode", "cli"), { recursive: true });
+    mkdirSync(join(root, ".codex"), { recursive: true });
+    mkdirSync(join(root, ".dsh"), { recursive: true });
+    return root;
+  }
+
+  it.each([
+    { platform: "win32" as NodeJS.Platform, server: WINDOWS_SERVER, yamlCommand: "command: cmd", yamlArgs: "args: ['/c', 'npx', '-y', 'rdk-docs-mcp@latest']" },
+    { platform: "linux" as NodeJS.Platform, server: POSIX_SERVER, yamlCommand: "command: npx", yamlArgs: "args: ['-y', 'rdk-docs-mcp@latest']" },
+  ])("writes a fresh $platform entry for Cursor, ZCode, Codex and DeepSeek Harness", ({ platform, server, yamlCommand, yamlArgs }) => {
+    const root = fullHome();
+
+    installRdkDocs({ home: root, skillSource: skillBody, platform });
+
+    expect(JSON.parse(readFileSync(join(root, ".cursor", "mcp.json"), "utf8")).mcpServers["rdk-docs"]).toEqual(server);
+    expect(JSON.parse(readFileSync(join(root, ".zcode", "cli", "config.json"), "utf8")).mcp.servers["rdk-docs"]).toEqual({
+      type: "stdio",
+      ...server,
+    });
+    const toml = readFileSync(join(root, ".codex", "config.toml"), "utf8");
+    expect(toml).toContain("[mcp_servers.rdk-docs]");
+    expect(toml).toContain(`command = "${server.command}"`);
+    expect(toml).toContain(`args = [${server.args.map((argument) => JSON.stringify(argument)).join(", ")}]`);
+    const patch = readFileSync(join(root, ".dsh", "cordis.patch.yml"), "utf8");
+    expect(patch).toContain("id: mcp-rdk-docs");
+    expect(patch).toContain(yamlCommand);
+    expect(patch).toContain(yamlArgs);
+  });
+
+  it.each(["npx", "npx.cmd"])("wraps an existing bare %s Cursor entry on Windows and keeps its registry mirror", (command) => {
+    const root = home();
+    mkdirSync(join(root, ".cursor"));
+    const path = join(root, ".cursor", "mcp.json");
+    const original = `${JSON.stringify(
+      {
+        mcpServers: {
+          "rdk-docs": { command, args: ["-y", MIRROR, "rdk-docs-mcp@latest"], env: { RDK_DOCS_CACHE_TTL_MS: "0" } },
+          other: { command: "keep" },
+        },
+      },
+      null,
+      4,
+    )}\n`;
+    writeFileSync(path, original);
+
+    const result = installRdkDocs({ home: root, skillSource: skillBody, platform: "win32" });
+
+    const config = JSON.parse(readFileSync(path, "utf8"));
+    expect(config.mcpServers["rdk-docs"]).toEqual({
+      command: "cmd",
+      args: ["/c", "npx", "-y", MIRROR, "rdk-docs-mcp@latest"],
+      env: { RDK_DOCS_CACHE_TTL_MS: "0" },
+    });
+    expect(config.mcpServers.other.command).toBe("keep");
+    expect(readFileSync(`${path}.bak`, "utf8")).toBe(original);
+    expect(result.warnings.join("\n")).toMatch(/Windows/);
+    expect(result.mcp).toContain(path);
+  });
+
+  it("keeps a bare npx entry byte-for-byte where npx launches", () => {
+    const root = home();
+    mkdirSync(join(root, ".cursor"));
+    const path = join(root, ".cursor", "mcp.json");
+    const original = `${JSON.stringify({ mcpServers: { "rdk-docs": { command: "npx", args: ["-y", MIRROR, "rdk-docs-mcp@latest"] } } }, null, 4)}\n`;
+    writeFileSync(path, original);
+
+    installRdkDocs({ home: root, skillSource: skillBody, platform: "linux" });
+
+    expect(readFileSync(path, "utf8")).toBe(original);
+    expect(existsSync(`${path}.bak`)).toBe(false);
+  });
+
+  it.each(PLATFORMS)("leaves a hand-written cmd /c entry byte-for-byte on %s", (platform) => {
+    const root = home();
+    mkdirSync(join(root, ".cursor"));
+    const path = join(root, ".cursor", "mcp.json");
+    const original = `{\n    "mcpServers": {\n        "rdk-docs": { "command": "cmd", "args": ["/c", "npx", "-y", "rdk-docs-mcp@latest"] }\n    }\n}\n`;
+    writeFileSync(path, original);
+
+    const result = installRdkDocs({ home: root, skillSource: skillBody, platform });
+
+    expect(readFileSync(path, "utf8")).toBe(original);
+    expect(existsSync(`${path}.bak`)).toBe(false);
+    expect(result.mcp).toContain(path);
+  });
+
+  it.each(PLATFORMS)("leaves a url-only entry untouched on %s", (platform) => {
+    const root = home();
+    mkdirSync(join(root, ".cursor"));
+    const path = join(root, ".cursor", "mcp.json");
+    const original = `{ "mcpServers": { "rdk-docs": { "url": "http://localhost:8080/mcp" } } }`;
+    writeFileSync(path, original);
+
+    installRdkDocs({ home: root, skillSource: skillBody, platform });
+
+    expect(readFileSync(path, "utf8")).toBe(original);
+    expect(existsSync(`${path}.bak`)).toBe(false);
+  });
+
+  it.each([
+    { platform: "win32" as NodeJS.Platform, expected: WINDOWS_SERVER },
+    { platform: "linux" as NodeJS.Platform, expected: POSIX_SERVER },
+  ])("rewrites an unlaunchable JSON entry on $platform", ({ platform, expected }) => {
+    const root = home();
+    mkdirSync(join(root, ".cursor"));
+    const path = join(root, ".cursor", "mcp.json");
+    const original = JSON.stringify({ mcpServers: { "rdk-docs": { args: ["-y"] } } });
+    writeFileSync(path, original);
+
+    installRdkDocs({ home: root, skillSource: skillBody, platform });
+
+    expect(JSON.parse(readFileSync(path, "utf8")).mcpServers["rdk-docs"]).toEqual(expected);
+    expect(readFileSync(`${path}.bak`, "utf8")).toBe(original);
+  });
+
+  it("rewrites a bare npx Codex table in place on Windows and keeps every other byte", () => {
+    const root = home();
+    mkdirSync(join(root, ".codex"));
+    const path = join(root, ".codex", "config.toml");
+    const initial = `model = "gpt-5"\n\n# user comment\n[mcp_servers.other]\ncommand = "foo"\n\n[mcp_servers.rdk-docs]\ncommand = "npx"\nargs = ["-y", "${MIRROR}", "rdk-docs-mcp@latest"]\nenv = { A = "1" }\n`;
+    writeFileSync(path, initial);
+
+    const result = installRdkDocs({ home: root, skillSource: skillBody, platform: "win32" });
+
+    const toml = readFileSync(path, "utf8");
+    expect(toml).toContain('command = "cmd"');
+    expect(toml).toContain(`args = ["/c", "npx", "-y", "${MIRROR}", "rdk-docs-mcp@latest"]`);
+    expect(toml).toContain('model = "gpt-5"');
+    expect(toml).toContain("# user comment");
+    expect(toml).toContain('[mcp_servers.other]\ncommand = "foo"');
+    expect(toml).toContain('env = { A = "1" }');
+    expect(toml.match(/\[mcp_servers\.rdk-docs\]/g)?.length).toBe(1);
+    expect(readFileSync(`${path}.bak`, "utf8")).toBe(initial);
+    expect(result.warnings.join("\n")).toMatch(/Windows/);
+    expect(result.mcp).toContain(path);
+  });
+
+  it("leaves a Codex entry it cannot prove alone on Windows and says how to fix it", () => {
+    const root = home();
+    mkdirSync(join(root, ".codex"));
+    const path = join(root, ".codex", "config.toml");
+    const initial = 'mcp_servers = { "rdk-docs" = { command = "npx", args = ["-y", "rdk-docs-mcp@latest"] } }\n';
+    writeFileSync(path, initial);
+
+    const result = installRdkDocs({ home: root, skillSource: skillBody, platform: "win32" });
+
+    expect(readFileSync(path, "utf8")).toBe(initial);
+    expect(existsSync(`${path}.bak`)).toBe(false);
+    expect(result.mcp).not.toContain(path);
+    expect(result.warnings.join("\n")).toMatch(/untouched/i);
+    expect(result.warnings.join("\n")).toMatch(/cmd/);
+  });
+
+  it("repairs a bare npx DeepSeek Harness insert on Windows", () => {
+    const root = home();
+    mkdirSync(join(root, ".dsh"));
+    const path = join(root, ".dsh", "cordis.patch.yml");
+    const initial = `- insert:\n    - id: mcp-rdk-docs\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: rdk-docs\n        transport: stdio\n        command: npx\n        args: ['-y', '${MIRROR}', 'rdk-docs-mcp@latest']\n`;
+    writeFileSync(path, initial);
+
+    const result = installRdkDocs({ home: root, skillSource: skillBody, platform: "win32" });
+
+    const patch = readFileSync(path, "utf8");
+    expect(patch).toContain("command: cmd");
+    expect(patch).toContain(`args: ['/c', 'npx', '-y', '${MIRROR}', 'rdk-docs-mcp@latest']`);
+    expect(patch).toContain("transport: stdio");
+    expect(patch.match(/id:\s*mcp-rdk-docs/g)?.length).toBe(1);
+    expect(readFileSync(`${path}.bak`, "utf8")).toBe(initial);
+    expect(result.warnings.join("\n")).toMatch(/Windows/);
+  });
+
+  it("leaves a DeepSeek Harness patch it cannot prove alone on Windows", () => {
+    const root = home();
+    mkdirSync(join(root, ".dsh"));
+    const path = join(root, ".dsh", "cordis.patch.yml");
+    const initial = `- insert:\n    - id: mcp-rdk-docs\n      name: someone-elses-client\n      config:\n        command: npx\n        args: ['-y', 'rdk-docs-mcp@latest']\n`;
+    writeFileSync(path, initial);
+
+    const result = installRdkDocs({ home: root, skillSource: skillBody, platform: "win32" });
+
+    expect(readFileSync(path, "utf8")).toBe(initial);
+    expect(existsSync(`${path}.bak`)).toBe(false);
+    expect(result.warnings.join("\n")).toMatch(/untouched/i);
+    expect(result.warnings.join("\n")).toMatch(/cmd/);
+  });
+
+  it("keeps CRLF line endings when repairing a Codex table on Windows", () => {
+    const root = home();
+    mkdirSync(join(root, ".codex"));
+    const path = join(root, ".codex", "config.toml");
+    const initial = '[mcp_servers.rdk-docs]\r\ncommand = "npx"\r\nargs = ["-y", "rdk-docs-mcp@latest"]\r\n';
+    writeFileSync(path, initial);
+
+    installRdkDocs({ home: root, skillSource: skillBody, platform: "win32" });
+
+    expect(readFileSync(path, "utf8")).toBe(
+      '[mcp_servers.rdk-docs]\r\ncommand = "cmd"\r\nargs = ["/c", "npx", "-y", "rdk-docs-mcp@latest"]\r\n',
+    );
+    expect(readFileSync(`${path}.bak`, "utf8")).toBe(initial);
+  });
+
+  it("keeps CRLF line endings when repairing a DeepSeek Harness insert on Windows", () => {
+    const root = home();
+    mkdirSync(join(root, ".dsh"));
+    const path = join(root, ".dsh", "cordis.patch.yml");
+    const initial = `- insert:\r\n    - id: mcp-rdk-docs\r\n      name: '@deepseek-ai/dsh-mcp-client'\r\n      config:\r\n        serverName: rdk-docs\r\n        transport: stdio\r\n        command: npx\r\n        args: ['-y', 'rdk-docs-mcp@latest']\r\n`;
+    writeFileSync(path, initial);
+
+    installRdkDocs({ home: root, skillSource: skillBody, platform: "win32" });
+
+    expect(readFileSync(path, "utf8")).toBe(
+      initial
+        .replace("command: npx", "command: cmd")
+        .replace("args: ['-y', 'rdk-docs-mcp@latest']", "args: ['/c', 'npx', '-y', 'rdk-docs-mcp@latest']"),
+    );
+    expect(readFileSync(`${path}.bak`, "utf8")).toBe(initial);
+  });
+
+  it("is idempotent on Windows: a second run rewrites nothing and adds no backup", () => {
+    const root = fullHome();
+    installRdkDocs({ home: root, skillSource: skillBody, platform: "win32" });
+    const cursorPath = join(root, ".cursor", "mcp.json");
+    const codexPath = join(root, ".codex", "config.toml");
+    const patchPath = join(root, ".dsh", "cordis.patch.yml");
+    const first = [cursorPath, codexPath, patchPath].map((path) => readFileSync(path, "utf8"));
+
+    const second = installRdkDocs({ home: root, skillSource: skillBody, platform: "win32" });
+
+    expect([cursorPath, codexPath, patchPath].map((path) => readFileSync(path, "utf8"))).toEqual(first);
+    for (const path of [cursorPath, codexPath, patchPath]) expect(existsSync(`${path}.bak`)).toBe(false);
+    expect(second.warnings).toEqual([]);
+  });
+
+  it.each(PLATFORMS)("never resets a hand-written cmd /c Codex or DeepSeek Harness entry on %s", (platform) => {
+    const root = home();
+    mkdirSync(join(root, ".codex"));
+    mkdirSync(join(root, ".dsh"));
+    const codexPath = join(root, ".codex", "config.toml");
+    const toml = '[mcp_servers.rdk-docs]\ncommand = "cmd"\nargs = ["/c", "npx", "-y", "rdk-docs-mcp@latest"]\n';
+    writeFileSync(codexPath, toml);
+    const patchPath = join(root, ".dsh", "cordis.patch.yml");
+    const patch = `- insert:\n    - id: mcp-rdk-docs\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: rdk-docs\n        transport: stdio\n        command: cmd\n        args: ['/c', 'npx', '-y', 'rdk-docs-mcp@latest']\n`;
+    writeFileSync(patchPath, patch);
+
+    installRdkDocs({ home: root, skillSource: skillBody, platform });
+    installRdkDocs({ home: root, skillSource: skillBody, platform });
+
+    expect(readFileSync(codexPath, "utf8")).toBe(toml);
+    expect(readFileSync(patchPath, "utf8")).toBe(patch);
+    expect(existsSync(`${codexPath}.bak`)).toBe(false);
+    expect(existsSync(`${patchPath}.bak`)).toBe(false);
   });
 });
