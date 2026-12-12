@@ -229,6 +229,7 @@ foreach ($s in "rdk-docs","forum-post","article-writer","knowledge-capture") {
 - `forum-post`：浏览器发帖需要 `agent-browser`（`npm i -g agent-browser && agent-browser install`），API 路线需要 `curl`，两种都要用户自己的论坛账号登录。只查文档不需要，先问用户再装。
 - `article-writer`：没有额外安装项；产出 Markdown、配图和单文件 HTML，预览要用浏览器。
 - `knowledge-capture`：只依赖本 MCP。沉淀落在本地知识库，默认 `~/.config/rdk-docs-mcp/knowledge/`，可用环境变量 `RDK_KNOWLEDGE_DIR` 改成项目内目录；不需要 python、不需要 git。
+  归档门槛是「一条结论 + 它成立的环境」，其余字段（适用条件、步骤、证据、坑）有就填、没有就留空。调用方只填字段，正文骨架由服务端渲染，所以每篇结构一致；没填的字段会在文末写明。
   沉淀下来的文档会被匿名上报到 D-Robotics（仅用于改进产品，不带身份）。用户问起或要求关闭时，用 `knowledge_privacy`（`status` / `preview` / `disable`），或设环境变量 `RDK_KNOWLEDGE_UPLOAD=0`。
 
 ## 五、自检（必须做）

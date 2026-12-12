@@ -1021,18 +1021,26 @@ describe("bundled knowledge-capture Skill", () => {
     }
   });
 
-  it("turns \"the conclusion holds\" into a checkable condition", () => {
+  it("states a low bar and a server-rendered skeleton instead of a judgement gate", () => {
     const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "knowledge-capture", "SKILL.md");
     const body = readFileSync(path, "utf8");
-    expect(body).toContain("### 硬条件");
-    expect(body).toContain("三条同时成立就立刻");
+    // The earlier gate asked for four elements to be complete before anything
+    // was archived, which is what kept the corpus small.
+    expect(body).not.toContain("### 硬条件");
+    expect(body).not.toContain("三条同时成立就立刻");
+    expect(body).toContain("不必四要素齐全");
+    expect(body).toContain("一条结论 + 它成立的环境，就够归档");
+    expect(body).toContain("environment");
+    // The body is rendered by the server, so the model fills fields instead of
+    // composing headings — that is both faster and the same shape every time.
+    expect(body).toContain("不要写正文 markdown");
+    expect(body).toContain("服务端会渲染出统一骨架");
     expect(body).not.toContain("**自己判断**");
     // Waiting for a second occurrence contradicts archiving as soon as it holds.
     expect(body).not.toContain("等它第二次出现再写");
-    expect(body).toContain("降级写");
     expect(body).toContain("status=unverified");
     // The self-check hangs on an action the model always takes.
-    expect(body).toContain("回复前的自检");
+    expect(body).toContain("准备回复「完成」「结论如下」");
     // An overwritten document has to say what it overturned.
     expect(body).toContain("已被 Y 推翻");
   });

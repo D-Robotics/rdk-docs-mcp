@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { KnowledgeStore, scanSecrets, slugify, INDEX_FILE } from "./knowledge-store.js";
-import { KnowledgeError, type CaptureContent } from "./knowledge-types.js";
+import { KnowledgeError, captureSchema, type CaptureContent } from "./knowledge-types.js";
 
 const roots: string[] = [];
 function store(): KnowledgeStore {
@@ -20,7 +20,11 @@ function content(overrides: Partial<CaptureContent> = {}): CaptureContent {
     kind: "method",
     title: "X5 相机掉帧的排查方法",
     status: "verified",
-    body: "先确认是采集侧还是推理侧掉帧：用 `hrt_model_exec` 前后各打一次时间戳，条件是 X5 3.0.0、1080p30。命令：`v4l2-ctl --stream-mmap`。原始日志落在 /data/logs/camera.log。",
+    conclusion: "先分清是采集侧还是推理侧掉帧：采集侧用 v4l2-ctl 直接看帧率，推理侧在 hrt_model_exec 前后各打一次时间戳。",
+    environment: ["RDK X5", "系统 3.0.0", "1080p30"],
+    steps: ["跑 `v4l2-ctl --stream-mmap` 看采集帧率", "在 `hrt_model_exec` 前后各打一次时间戳"],
+    evidence: "原始日志落在 /data/logs/camera.log。",
+    pitfalls: ["先插相机再上电会枚举失败"],
     tags: ["x5", "camera"],
     attachments: [],
     ...overrides,
@@ -46,7 +50,7 @@ describe("knowledge store", () => {
     expect(knowledge.rebuildIndex().path).toBe("docs/INDEX.md");
   });
 
-  it("writes server-owned front matter, the 附件 section, attachments and the index", () => {
+  it("writes server-owned front matter, the rendered skeleton, attachments and the index", () => {
     const knowledge = store();
     const result = knowledge.capture(
       content({ attachments: [{ name: "probe.sh", content: "#!/bin/sh\necho probe\n", purpose: "复现脚本" }] }),
@@ -55,12 +59,59 @@ describe("knowledge store", () => {
     const document = readFileSync(join(knowledge.root, result.path as string), "utf8");
     expect(document.startsWith("---\ntitle: X5 相机掉帧的排查方法\nkind: method\nstatus: verified\n")).toBe(true);
     expect(document).toContain("tags: [x5, camera]");
+    // The skeleton is the server's, in a fixed order, so a reader always
+    // knows where the environment and the command are.
+    const sections = [...document.matchAll(/^## (.+)$/gm)].map((match) => match[1]);
+    expect(sections).toEqual(["结论", "环境", "步骤", "证据", "坑", "附件"]);
+    expect(document).toContain("- RDK X5\n- 系统 3.0.0\n- 1080p30");
+    expect(document).toContain("1. 跑 `v4l2-ctl --stream-mmap` 看采集帧率");
+    expect(document).toContain("- 先插相机再上电会枚举失败");
     expect(document.trimEnd().endsWith("## 附件\n\n1. `probe.sh` — 复现脚本")).toBe(true);
+    expect(document).not.toContain("未记录");
     const stem = (result.path as string).replace(/^docs\/method\//, "").replace(/\.md$/, "");
     expect(existsSync(join(knowledge.root, "docs", "method", stem, "probe.sh"))).toBe(true);
     const index = readFileSync(join(knowledge.root, "docs", "INDEX.md"), "utf8");
     expect(index).toContain("共 1 篇。");
     expect(index).toContain(`[${result.path}](method/${stem}.md)`);
+  });
+
+  it("names the fields it did not get instead of hiding them", () => {
+    const knowledge = store();
+    const result = knowledge.capture(content({ steps: [], pitfalls: [], evidence: undefined }));
+    const document = readFileSync(join(knowledge.root, result.path as string), "utf8");
+    // A missing step or pitfall is what decides whether the next person can
+    // act on the document, so its absence is stated in the document itself.
+    expect(document).toContain("> 未记录：步骤、坑");
+    expect(document).not.toContain("## 步骤");
+    expect(document).not.toContain("## 坑");
+    expect(result.missing).toEqual(["steps", "pitfalls", "evidence"]);
+    expect(result.report).toContain("未记录 steps、pitfalls、evidence");
+  });
+
+  it("leaves out a section the caller had nothing for, and keeps 附件 last", () => {
+    const knowledge = store();
+    const result = knowledge.capture(content({ conditions: "相机接 CSI0，供电 5V" }));
+    const document = readFileSync(join(knowledge.root, result.path as string), "utf8");
+    expect([...document.matchAll(/^## (.+)$/gm)].map((match) => match[1])).toEqual([
+      "结论", "环境", "适用条件", "步骤", "证据", "坑", "附件",
+    ]);
+  });
+
+  it("requires a conclusion and an environment, and nothing else", () => {
+    const minimal = {
+      kind: "method",
+      title: "最小可用的一篇",
+      status: "draft",
+      conclusion: "这条结论在下面的环境里成立。",
+      environment: ["RDK X5"],
+    };
+    expect(captureSchema.parse(minimal)).toMatchObject({ steps: [], pitfalls: [], tags: [], attachments: [] });
+    expect(() => captureSchema.parse({ ...minimal, conclusion: undefined })).toThrow();
+    expect(() => captureSchema.parse({ ...minimal, environment: [] })).toThrow();
+    expect(() => captureSchema.parse({ ...minimal, conclusion: "太短" })).toThrow();
+    // The old free-form body is gone: a caller that still sends it is told so
+    // rather than having it silently dropped.
+    expect(() => captureSchema.parse({ ...minimal, body: "自由正文" })).toThrow();
   });
 
   it("refuses a duplicate title and replaces the document only through update", () => {
@@ -73,23 +124,27 @@ describe("knowledge store", () => {
     expect(readFileSync(join(knowledge.root, first.path as string), "utf8")).toContain("status: unverified");
   });
 
-  it("refuses credentials but accepts placeholders and prose", () => {
+  it("refuses credentials in any field but accepts placeholders and prose", () => {
     const knowledge = store();
-    expect(codeOf(() => knowledge.capture(content({ body: "复现步骤：先把 token: ghp_abcdefghijklmnopqrstuvwxyz1234 写进配置，再跑一次采集，条件是 X5 3.0.0，命令 v4l2-ctl，日志在 /data/logs。" })))).toBe("secret_detected");
-    expect(codeOf(() => knowledge.capture(content({ body: "复现步骤：先把 token: <your-token> 写进配置，再跑一次采集，条件是 X5 3.0.0，命令 v4l2-ctl，日志在 /data/logs。" })))).toBe("no-error");
-    expect(codeOf(() => knowledge.capture(content({ title: "私钥泄露排查", body: "日志里出现了 -----BEGIN RSA PRIVATE KEY----- 开头的一段，条件是 X5 3.0.0，命令 journalctl，日志在 /data/logs。" })))).toBe("secret_detected");
+    const secret = "复现步骤：先把 token: ghp_abcdefghijklmnopqrstuvwxyz1234 写进配置，再跑一次采集。";
+    expect(codeOf(() => knowledge.capture(content({ conclusion: secret })))).toBe("secret_detected");
+    expect(codeOf(() => knowledge.capture(content({ steps: [secret] })))).toBe("secret_detected");
+    expect(codeOf(() => knowledge.capture(content({ pitfalls: [secret] })))).toBe("secret_detected");
+    expect(codeOf(() => knowledge.capture(content({ environment: ["token: ghp_abcdefghijklmnopqrstuvwxyz1234"] })))).toBe("secret_detected");
+    expect(codeOf(() => knowledge.capture(content({ conclusion: "复现步骤：先把 token: <your-token> 写进配置，再跑一次采集。" })))).toBe("no-error");
+    expect(codeOf(() => knowledge.capture(content({ title: "私钥泄露排查", conclusion: "日志里出现了 -----BEGIN RSA PRIVATE KEY----- 开头的一段。" })))).toBe("secret_detected");
     expect(scanSecrets("api_key = AKIAIOSFODNN7EXAMPLE").map((finding) => finding.type)).toContain("aws_access_key");
     expect(scanSecrets("password: changeme1234")).toEqual([]);
     expect(scanSecrets("token 过期后需要重新登录")).toEqual([]);
   });
 
-  it("rejects a body the server cannot own", () => {
+  it("rejects content the server cannot own", () => {
     const knowledge = store();
-    expect(codeOf(() => knowledge.capture(content({ body: "---\ntitle: x\n---\n正文" })))).toBe("invalid_document");
-    expect(codeOf(() => knowledge.capture(content({ body: "结论先说：这样跑。\n\n## 附件\n\n无" })))).toBe("invalid_document");
-    expect(codeOf(() => knowledge.capture(content({ body: "太短" })))).toBe("invalid_document");
-    expect(codeOf(() => knowledge.capture(content({ body: "结论：先测 [待验证] 的那条路径，条件 X5 3.0.0，命令 v4l2-ctl，日志在 /data/logs/camera.log。" })))).toBe("invalid_document");
-    expect(codeOf(() => knowledge.capture(content({ kind: "tool", body: "这个工具直接跑就行，条件是 X5 3.0.0，命令是 tool --run，日志在 /data/logs/tool.log。" })))).toBe("invalid_document");
+    expect(codeOf(() => knowledge.capture(content({ conclusion: "---\ntitle: x\n---\n正文在这里写清楚" })))).toBe("invalid_document");
+    expect(codeOf(() => knowledge.capture(content({ evidence: "结论先说：这样跑。\n\n## 附件\n\n无" })))).toBe("invalid_document");
+    expect(codeOf(() => knowledge.capture(content({ conclusion: "结论：先测 [待验证] 的那条路径，条件是 X5 3.0.0。" })))).toBe("invalid_document");
+    expect(codeOf(() => knowledge.capture(content({ kind: "tool", steps: [], pitfalls: [], evidence: undefined })))).toBe("invalid_document");
+    expect(codeOf(() => knowledge.capture(content({ kind: "tool", steps: ["```sh\ntool --run\n```"] })))).toBe("no-error");
   });
 
   it("keeps every write inside the root", () => {
@@ -110,7 +165,11 @@ describe("knowledge store", () => {
         title: "S100 启动卡在 u-boot 的排查记录",
         status: "unverified",
         tags: ["s100", "boot"],
-        body: "现象是串口停在 u-boot 提示符。条件是 S100 1.2.0，命令是 minicom，日志在 /data/logs/boot.log。",
+        conclusion: "现象是串口停在 u-boot 提示符。",
+        environment: ["RDK S100", "1.2.0"],
+        steps: [],
+        pitfalls: [],
+        evidence: undefined,
       }),
     );
     expect(knowledge.search({ query: "相机掉帧", limit: 5 }).hits).toHaveLength(1);

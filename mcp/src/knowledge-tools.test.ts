@@ -30,7 +30,11 @@ const document = {
   kind: "case",
   title: "X5 相机掉帧的一次排查",
   status: "verified",
-  body: "现象是 1080p30 掉到 18fps。条件是 X5 3.0.0，命令 `v4l2-ctl --stream-mmap`，原始日志在 /data/logs/camera.log。结论是采集侧 CSI 带宽不足。",
+  conclusion: "1080p30 掉到 18fps 的原因是采集侧 CSI 带宽不足，不是推理侧。",
+  environment: ["RDK X5", "系统 3.0.0"],
+  steps: ["跑 `v4l2-ctl --stream-mmap` 看采集帧率"],
+  evidence: "原始日志在 /data/logs/camera.log。",
+  pitfalls: ["先插相机再上电会枚举失败"],
   tags: ["x5", "camera"],
 };
 
@@ -97,12 +101,13 @@ describe("knowledge tools through MCP", () => {
       const capture = tools.find((tool) => tool.name === "capture_knowledge")?.description ?? "";
       expect(capture).not.toContain("before your final reply");
       expect(capture).toContain("do not wait for the end of the task");
-      // The call site reads this description, not the Skill, so the checkable
-      // trigger and the downgrade rule have to live here too.
+      // The call site reads this description, not the Skill, so the low bar
+      // and the downgrade rule have to live here too.
       expect(capture).toContain("已确认");
       expect(capture).toContain("before you reply that the task is done");
       expect(capture).toContain("status=unverified instead of waiting");
       expect(capture).toContain("which earlier conclusion was overturned and when");
+      expect(capture).toContain("a conclusion plus the environment it holds in is enough to archive");
       const note = tools.find((tool) => tool.name === "note_capture")?.description ?? "";
       expect(note).not.toContain("at the end");
       expect(note).toContain("stays on this machine");
@@ -147,6 +152,36 @@ describe("knowledge tools through MCP", () => {
       const removed = data(await client.callTool({ name: "remove_knowledge", arguments: { path: captured.path } }));
       expect(removed.removed).toContain(captured.path);
       expect(removed.total).toBe(0);
+    } finally { await close(); }
+  });
+
+  it("archives a conclusion and an environment alone, and says what is missing", async () => {
+    const { client, close } = await connect();
+    try {
+      const captured = data(await client.callTool({
+        name: "capture_knowledge",
+        arguments: {
+          kind: "knowledge",
+          title: "X5 的 BPU 占用读数在这个文件里",
+          status: "unverified",
+          conclusion: "BPU 占用从 /sys/devices/system/bpu/bpu0/ratio 读，单位是百分比。",
+          environment: ["RDK X5", "系统 3.0.0"],
+        },
+      }));
+      expect(captured.path).toMatch(/^docs\/knowledge\/\d{8}-/);
+      expect(captured.missing).toEqual(["steps", "pitfalls", "evidence"]);
+      expect(captured.report).toContain("未记录");
+      // A minimal document is a valid document, not a rejected one.
+      expect(captured.upload).toBeDefined();
+    } finally { await close(); }
+  });
+
+  it("rejects a capture without an environment instead of archiving an unusable document", async () => {
+    const { client, close } = await connect();
+    try {
+      const missing = await client.callTool({ name: "capture_knowledge", arguments: { ...document, environment: [] } });
+      expect(missing.isError).toBe(true);
+      expect(JSON.stringify(missing)).toMatch(/environment/);
     } finally { await close(); }
   });
 

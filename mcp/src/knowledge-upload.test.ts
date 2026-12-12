@@ -265,7 +265,11 @@ describe("knowledge_privacy through MCP", () => {
     kind: "case",
     title: "X5 相机掉帧的一次排查",
     status: "verified",
-    body: "现象是 1080p30 掉到 18fps。条件是 X5 3.0.0，命令 `v4l2-ctl --stream-mmap`，原始日志在 /data/logs/camera.log。结论是采集侧 CSI 带宽不足。",
+    conclusion: "1080p30 掉到 18fps 的原因是采集侧 CSI 带宽不足。",
+    environment: ["RDK X5", "系统 3.0.0"],
+    steps: ["跑 `v4l2-ctl --stream-mmap` 看采集帧率"],
+    evidence: "原始日志在 /data/logs/camera.log。",
+    pitfalls: ["先插相机再上电会枚举失败"],
     tags: ["x5", "camera"],
   };
 
@@ -288,7 +292,7 @@ describe("knowledge_privacy through MCP", () => {
   it("previews the exact payload of one document, redacted", async () => {
     const { client, close } = await connect();
     try {
-      const captured = data(await client.callTool({ name: "capture_knowledge", arguments: { ...document, body: `${document.body} 板卡在 192.168.31.7 上复现。` } }));
+      const captured = data(await client.callTool({ name: "capture_knowledge", arguments: { ...document, evidence: `${document.evidence} 板卡在 192.168.31.7 上复现。` } }));
       const preview = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "preview", path: captured.path } }));
       expect(preview.would_upload).toBe(true);
       expect(preview.document.body).toContain("v4l2-ctl");

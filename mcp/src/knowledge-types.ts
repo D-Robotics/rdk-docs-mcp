@@ -38,6 +38,8 @@ export const statusSchema = z.enum(KNOWLEDGE_STATUSES);
 export const captureLabelSchema = z.enum(CAPTURE_LABELS);
 
 const text = z.string().trim().min(1);
+/** A sentence or a paragraph: shorter than this is not worth a field. */
+const prose = z.string().trim().min(10);
 
 /** A file that travels with its document, written next to it in a same-named directory. */
 export const attachmentSchema = z
@@ -48,12 +50,49 @@ export const attachmentSchema = z
   })
   .strict();
 
+/**
+ * The body is server-rendered from these fields, never written as free-form
+ * Markdown. A model that composes its own headings produces a different shape
+ * every time, and the next reader then has to read the whole thing to find
+ * the environment or the command. Filling fields is faster than writing
+ * scaffolding, and the rendered document always looks the same.
+ *
+ * Only `conclusion` and `environment` are required: those two are what lets
+ * the next person decide whether the document applies to them at all. Every
+ * other field may be left out, and the rendered document says which ones are
+ * missing rather than pretending they are not.
+ */
 export const captureSchema = z
   .object({
     kind: kindSchema.describe("knowledge 机制或流程 | method 这类问题怎么做 | case 一次排障的过程与证据 | tool 可直接运行的软件 | template 某类文档怎么写"),
     title: text.max(120).describe("One-sentence title stating the conclusion or the use"),
     status: statusSchema.describe("verified 实测复现 | unverified 有依据未验证 | draft 只记了现象"),
-    body: text.max(60_000).describe("Markdown body without front matter and without the 附件 section; the server renders both. Open with the conclusion, keep commands copyable, write paths in full"),
+    conclusion: prose
+      .max(4000)
+      .describe("The conclusion or the use, in one or two sentences, so a reader who stops here still knows what this is for"),
+    environment: z
+      .array(text.max(200))
+      .min(1)
+      .max(20)
+      .describe("Where this holds: board, OS, framework, toolchain and their versions, e.g. ['RDK X5', 'Ubuntu 22.04', 'TROS 2.4.1']. The next person compares their own setup against this list"),
+    conditions: text
+      .max(4000)
+      .optional()
+      .describe("What else must be true for this to apply: load, wiring, config, input shape. Omit when the environment already says it"),
+    steps: z
+      .array(text.max(8000))
+      .max(30)
+      .default([])
+      .describe("What to do, in order. One entry per step; commands go in a fenced code block inside the step so they stay copyable"),
+    evidence: text
+      .max(20_000)
+      .optional()
+      .describe("What was measured or observed, with the numbers, the data path and the log location that back the conclusion"),
+    pitfalls: z
+      .array(text.max(2000))
+      .max(20)
+      .default([])
+      .describe("What goes wrong and when: the trigger and the consequence in one entry. These are what save the next person the same debugging"),
     tags: z.array(text.max(40)).max(12).default([]).describe("Short topic tags, e.g. [x5, gpio, systemd]"),
     date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD; defaults to today"),
     source: text.max(200).optional().describe("Where this came from: session, task or issue"),

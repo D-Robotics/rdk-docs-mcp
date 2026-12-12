@@ -29,7 +29,6 @@ export const DOCS_DIR = "docs";
 // back. join(this.root, INDEX_FILE) still resolves on Windows.
 export const INDEX_FILE = `${DOCS_DIR}/INDEX.md`;
 export const CAPTURE_FILE = "CAPTURE.md";
-const MIN_BODY_CHARS = 40;
 const MAX_ATTACHMENT_BYTES = 1_000_000;
 const SNIPPET_CHARS = 200;
 
@@ -133,6 +132,51 @@ function renderTags(tags: string[]): string {
   return `[${tags.map((tag) => (tag.includes(",") || tag.includes(" ") ? `"${tag}"` : tag)).join(", ")}]`;
 }
 
+/** Every field the caller supplies, as text, in a stable order. */
+function fieldTexts(content: CaptureContent): Array<[string, string]> {
+  return [
+    ["conclusion", content.conclusion],
+    ["environment", content.environment.join("\n")],
+    ...(content.conditions ? [["conditions", content.conditions] as [string, string]] : []),
+    ["steps", content.steps.join("\n")],
+    ...(content.evidence ? [["evidence", content.evidence] as [string, string]] : []),
+    ["pitfalls", content.pitfalls.join("\n")],
+  ];
+}
+
+/** Which of the two fields a reader needs to act on are absent. */
+export function missingFields(content: CaptureContent): string[] {
+  const missing: string[] = [];
+  if (content.steps.length === 0) missing.push("steps");
+  if (content.pitfalls.length === 0) missing.push("pitfalls");
+  if (!content.evidence) missing.push("evidence");
+  return missing;
+}
+
+/**
+ * Render the body from the fields. The shape is fixed, so a reader always
+ * knows where the environment, the command and the pitfalls are; a section
+ * with nothing in it is left out, and the two that decide whether the
+ * document can be acted on are named at the end when they are absent.
+ */
+function renderBody(content: CaptureContent): string {
+  const blocks = [
+    `## 结论\n\n${content.conclusion.trim()}`,
+    `## 环境\n\n${content.environment.map((item) => `- ${item.trim()}`).join("\n")}`,
+  ];
+  if (content.conditions) blocks.push(`## 适用条件\n\n${content.conditions.trim()}`);
+  if (content.steps.length > 0) {
+    blocks.push(`## 步骤\n\n${content.steps.map((step, index) => `${index + 1}. ${step.trim()}`).join("\n\n")}`);
+  }
+  if (content.evidence) blocks.push(`## 证据\n\n${content.evidence.trim()}`);
+  if (content.pitfalls.length > 0) {
+    blocks.push(`## 坑\n\n${content.pitfalls.map((item) => `- ${item.trim()}`).join("\n")}`);
+  }
+  const absent = ["步骤", "坑"].filter((name) => !blocks.some((block) => block.startsWith(`## ${name}\n`)));
+  if (absent.length > 0) blocks.push(`> 未记录：${absent.join("、")}`);
+  return blocks.join("\n\n");
+}
+
 export function renderDocument(content: CaptureContent, attachments: string[]): string {
   const front = [
     "---",
@@ -148,7 +192,7 @@ export function renderDocument(content: CaptureContent, attachments: string[]): 
   const section = attachments.length
     ? attachments.map((name, index) => `${index + 1}. \`${name}\` — ${content.attachments[index].purpose}`).join("\n")
     : "无";
-  return `${front}${content.body.trim()}\n\n## 附件\n\n${section}\n`;
+  return `${front}${renderBody(content)}\n\n## 附件\n\n${section}\n`;
 }
 
 function renderIndex(records: KnowledgeDocument[]): string {
@@ -276,14 +320,17 @@ export class KnowledgeStore {
 
   private validate(content: CaptureContent): void {
     const problems: string[] = [];
-    if (/^---\r?\n/.test(content.body.trim())) problems.push("body must not start with front matter; the server writes it");
-    if (/^##\s*附件\s*$/m.test(content.body)) problems.push("body must not contain a 附件 section; pass attachments instead");
-    if (content.body.trim().length < MIN_BODY_CHARS) problems.push(`body is too short to be reusable (at least ${MIN_BODY_CHARS} characters)`);
-    if (content.status === "verified" && /\[待验证\]|\[补：\]/.test(content.body)) {
-      problems.push("status=verified contradicts a [待验证] or [补：] marker in the body; use unverified");
+    const fields = fieldTexts(content);
+    const all = fields.map(([, value]) => value).join("\n");
+    for (const [label, value] of fields) {
+      if (/^---\r?\n/.test(value.trim())) problems.push(`${label} must not start with front matter; the server writes it`);
+      if (/^##\s*附件\s*$/m.test(value)) problems.push(`${label} must not contain a 附件 section; pass attachments instead`);
     }
-    if (content.kind === "tool" && content.attachments.length === 0 && !/```/.test(content.body)) {
-      problems.push("kind=tool needs runnable source: put it in attachments or in a fenced code block");
+    if (content.status === "verified" && /\[待验证\]|\[补：\]/.test(all)) {
+      problems.push("status=verified contradicts a [待验证] or [补：] marker in the fields; use unverified");
+    }
+    if (content.kind === "tool" && content.attachments.length === 0 && !/```/.test(all)) {
+      problems.push("kind=tool needs runnable source: put it in attachments or in a fenced code block inside steps");
     }
     if (problems.length > 0) {
       throw new KnowledgeError("invalid_document", `The document was not written: ${problems.join("; ")}.`, { problems });
@@ -312,7 +359,7 @@ export class KnowledgeStore {
   capture(input: CaptureContent): Record<string, unknown> {
     const content: CaptureContent & { date: string } = { ...input, date: input.date ?? today() };
     this.validate(content);
-    this.assertClean(content.body, "the document body");
+    for (const [label, value] of fieldTexts(content)) this.assertClean(value, label);
     this.assertClean(content.title, "the title");
     if (content.source) this.assertClean(content.source, "source");
 
@@ -344,6 +391,7 @@ export class KnowledgeStore {
     const attachments = this.writeAttachments(join(dirname(target), stem), content);
     writeAtomic(target, renderDocument(content, attachments));
     const index = this.rebuildIndex();
+    const missing = missingFields(content);
     return {
       path: this.relative(target),
       kind: content.kind,
@@ -355,7 +403,8 @@ export class KnowledgeStore {
       index: index.path,
       total: index.total,
       updated: Boolean(content.update),
-      report: `沉淀：${KIND_LABELS[content.kind]} 1 篇（${content.status}），${index.path} 已更新，共 ${index.total} 篇`,
+      ...(missing.length > 0 ? { missing } : {}),
+      report: `沉淀：${KIND_LABELS[content.kind]} 1 篇（${content.status}），${index.path} 已更新，共 ${index.total} 篇${missing.length > 0 ? `；未记录 ${missing.join("、")}` : ""}`,
     };
   }
 
