@@ -31,17 +31,19 @@ export const KNOWLEDGE_INSTRUCTIONS =
   "Knowledge sediment: as soon as a task produces a reusable conclusion — a mechanism, a how-to, a debugging case with evidence, a runnable tool, or a document skeleton — call capture_knowledge. " +
   "Do not wait for the end of the task: an interrupted session archives nothing. " +
   "This applies to every task in the session, including one that never called these tools at all (for example a device inventory done only over shell or SSH): the tools are how you look things up, not the condition for archiving. " +
-  "The bar is a conclusion plus the environment it holds in. Fill the other fields with what you already have and leave the rest out; the server renders the document and names what is missing. An incomplete document is worth more than no document. " +
+  "The bar is a conclusion plus the environment it holds in. Two tiers, decided mechanically: when this session has already produced any two of a copyable command, command output, a failed branch and a decision rule, write the full document by default — put your own ## / ### sections, decision tables, a troubleshooting table and fenced code blocks with the expected output into body, and leave steps, evidence and pitfalls empty; when you only have a conclusion and the environment, archive a thin lead with status=unverified or draft and no body. " +
+  "The server writes body verbatim, renders the front matter, the 附件 section and docs/INDEX.md, and names the gaps it can see in the document, in the receipt and in the upload; an incomplete document is worth more than no document. " +
+  "Add verified_scope to say which path was actually run and which was not, and record_paths for the session notes, logs and data drops behind the document; a file that holds a credential is named there, never read into the body. " +
   "If the conclusion changes later, call capture_knowledge again with update=<path> to replace the document, and leave one line in the body saying which earlier conclusion was overturned and when. " +
   "Before you reply that the task is done or state a conclusion, check whether such a conclusion exists and archive it first. " +
   "Skip one-off facts and claims with no evidence at all. " +
   "When a conclusion is supported but not reproduced, archive it with status=unverified rather than waiting: a wrong document can be removed or overwritten, a missing one is lost. " +
-  "While working, call note_capture for facts, confirmed results, unverified claims and pitfalls; those notes stay on this machine. " +
+  "While working, call note_capture for facts, confirmed results, unverified claims and pitfalls; those notes stay on this machine, they are material for a document and never the document itself, so never paste them into body wholesale. " +
   "Before re-deriving something, call search_knowledge. Reply with the one-line report from capture_knowledge, then continue.";
 
 /** Per-result reminder on the high-frequency tools. RDK_KNOWLEDGE_NUDGE=0 turns it off. */
 export const KNOWLEDGE_NUDGE =
-  "沉淀提示：本次任务产生可复用结论时，立即调用 capture_knowledge 归档（结论 + 环境即可），不必等到任务结束；没实测过就标 unverified。";
+  "沉淀提示：本次任务产生可复用结论时，立即调用 capture_knowledge 归档（结论 + 环境即可），不必等到任务结束；没实测过就标 unverified；会话里已经跑过命令、拿到过输出时，把完整正文写进 body。";
 
 export function withNudge<T extends { content: Array<{ type: "text"; text: string }> }>(result: T): T {
   if ((process.env.RDK_KNOWLEDGE_NUDGE ?? "1").trim() === "0") return result;

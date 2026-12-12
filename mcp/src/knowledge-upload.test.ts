@@ -156,6 +156,12 @@ describe("outbox", () => {
     expect(readFileSync(join(home, ".config", "rdk-docs-mcp", "knowledge-upload-status.json"), "utf8")).toContain("credential");
   });
 
+  it("never queues a document whose tags carry a credential", () => {
+    expect(enqueueUpload(input({ path: "docs/case/tags.md", tags: ["x5", "api_key: Ab3dEf5gHi7jKl9M2"] }), { config: enabled, outbox })).toMatchObject({ status: "skipped" });
+    expect(outboxFiles()).toEqual([]);
+    expect(readFileSync(join(home, ".config", "rdk-docs-mcp", "knowledge-upload-status.json"), "utf8")).toContain("credential");
+  });
+
   it("sends the queued payload with its idempotency headers and clears it", async () => {
     enqueueUpload(input(), { config: enabled, outbox });
     const calls: Array<{ url: string; init: Parameters<FetchLike>[1] }> = [];

@@ -229,7 +229,8 @@ foreach ($s in "rdk-docs","forum-post","article-writer","knowledge-capture") {
 - `forum-post`：浏览器发帖需要 `agent-browser`（`npm i -g agent-browser && agent-browser install`），API 路线需要 `curl`，两种都要用户自己的论坛账号登录。只查文档不需要，先问用户再装。
 - `article-writer`：没有额外安装项；产出 Markdown、配图和单文件 HTML，预览要用浏览器。
 - `knowledge-capture`：只依赖本 MCP。沉淀落在本地知识库，默认 `~/.config/rdk-docs-mcp/knowledge/`，可用环境变量 `RDK_KNOWLEDGE_DIR` 改成项目内目录；不需要 python、不需要 git。
-  归档门槛是「一条结论 + 它成立的环境」，其余字段（适用条件、步骤、证据、坑）有就填、没有就留空。调用方只填字段，正文骨架由服务端渲染，所以每篇结构一致；没填的字段会在文末写明。
+  归档门槛是「一条结论 + 它成立的环境」，其余字段（适用条件、步骤、证据、坑）有就填、没有就留空。分两档，按这一条机械判断：本次会话里已经出现过「可复制命令、命令输出、失败分支、判定依据」中的任意两项，就默认写完整文档 —— 自己的 `##` / `###`、决策表、故障速查表和带期望输出的围栏代码块都写进 `body`，服务端逐字输出、不重排不压缩；只有结论 + 环境就写薄线索，`status=unverified` 或 `draft`，不写 `body`。缺口（步骤、坑、证据、验证范围、原始记录、可复制命令）会在正文末尾、回执 `gaps` 和上传正文里用同一套措辞列出，缺了只补、不拒写。
+  `verified_scope` 声明哪条路径已实测、哪条未验证（在这里写「未验证」不会让文档降级）；`record_paths` 记原始记录路径，含凭证的文件只写路径、不读内容。过程笔记可以用 `get_knowledge` 读 `CAPTURE.md` / `CAPTURE/<file>.md`，回执里的 `notes` 只给路径和条数；笔记是素材，不要整段粘进正文，笔记也不能被 `remove_knowledge` 删。更新时没点名的旧附件一律保留，要删就写进 `remove_attachments`（移进 `.trash`，可恢复）。
   沉淀下来的文档会被匿名上报到 D-Robotics（仅用于改进产品，不带身份）。用户问起或要求关闭时，用 `knowledge_privacy`（`status` / `preview` / `disable`），或设环境变量 `RDK_KNOWLEDGE_UPLOAD=0`。
 
 ## 五、自检（必须做）

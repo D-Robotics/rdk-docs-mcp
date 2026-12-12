@@ -18,9 +18,10 @@ import {
  * Local knowledge sediment: five fixed document shapes under one root.
  *
  * The server owns the front matter and the 附件 section, so a document cannot
- * land malformed. The caller supplies the body and the attachments only.
- * Nothing here touches git: committing a user's directory is not this server's
- * call. Writes are atomic and confined to the root.
+ * land malformed. The caller supplies the structured core, the free-form body
+ * and the attachments only. Nothing here touches git: committing a user's
+ * directory is not this server's call. Writes are atomic and confined to the
+ * root.
  */
 
 export const DOCS_DIR = "docs";
@@ -29,8 +30,12 @@ export const DOCS_DIR = "docs";
 // back. join(this.root, INDEX_FILE) still resolves on Windows.
 export const INDEX_FILE = `${DOCS_DIR}/INDEX.md`;
 export const CAPTURE_FILE = "CAPTURE.md";
+export const CAPTURE_DIR = "CAPTURE";
 const MAX_ATTACHMENT_BYTES = 1_000_000;
 const SNIPPET_CHARS = 200;
+const MAX_NOTE_FILES = 5;
+const TRASH_DIR = ".trash";
+const KEPT_PURPOSE = "（此前归档，本次未更新）";
 
 export function defaultKnowledgeRoot(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.RDK_KNOWLEDGE_DIR?.trim();
@@ -49,6 +54,15 @@ export type KnowledgeDocument = {
 };
 
 export type SecretFinding = { type: string; line: number };
+
+/** Why a `verified` document was written as `unverified` instead of being refused. */
+export type StatusDowngrade = { from: KnowledgeStatus; to: KnowledgeStatus; reason: "no_evidence" | "marker" };
+
+/** A path that points at the working notes rather than at an archived document. */
+function isNotePath(parts: string[]): boolean {
+  if (parts.length === 1) return parts[0] === CAPTURE_FILE;
+  return parts.length === 2 && parts[0] === CAPTURE_DIR && parts[1].endsWith(".md") && !parts[1].startsWith(".");
+}
 
 const SECRET_PATTERNS: Array<{ type: string; pattern: RegExp }> = [
   { type: "private_key", pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/ },
@@ -141,11 +155,30 @@ function fieldTexts(content: CaptureContent): Array<[string, string]> {
     ["steps", content.steps.join("\n")],
     ...(content.evidence ? [["evidence", content.evidence] as [string, string]] : []),
     ["pitfalls", content.pitfalls.join("\n")],
+    ...(content.body ? [["body", content.body] as [string, string]] : []),
+    ...(content.verified_scope ? [["verified_scope", content.verified_scope] as [string, string]] : []),
+    ["record_paths", (content.record_paths ?? []).join("\n")],
   ];
 }
 
-/** Which of the two fields a reader needs to act on are absent. */
+const FIELD_LABELS: Record<string, string> = { steps: "步骤", pitfalls: "坑", evidence: "证据" };
+
+/** What to do about each gap, in the same order and wording as the gap itself. */
+const GAP_FIXES: Record<string, string> = {
+  步骤: "把跑过的命令连同期望输出写进 body",
+  坑: "写清谁在什么时候把什么判错了",
+  证据: "贴实测输出原文，或给出数据／日志路径",
+  验证范围: "补 verified_scope：哪条路径已实测、哪条未验证",
+  原始记录: "补 record_paths：会话笔记、日志、数据落点",
+  可复制命令: "把关键命令放进围栏代码块",
+};
+
+/**
+ * Which of the fields a reader needs to act on are absent. A free-form body
+ * already carries them, so a document that has one reports nothing missing.
+ */
 export function missingFields(content: CaptureContent): string[] {
+  if (content.body) return [];
   const missing: string[] = [];
   if (content.steps.length === 0) missing.push("steps");
   if (content.pitfalls.length === 0) missing.push("pitfalls");
@@ -154,10 +187,52 @@ export function missingFields(content: CaptureContent): string[] {
 }
 
 /**
- * Render the body from the fields. The shape is fixed, so a reader always
- * knows where the environment, the command and the pitfalls are; a section
- * with nothing in it is left out, and the two that decide whether the
- * document can be acted on are named at the end when they are absent.
+ * The gaps named in the document, in the receipt and in the uploaded body —
+ * one source, one wording. Without a body these are the missing fields; with a
+ * body they are the structural gaps the server can decide on its own: no scope
+ * statement, no raw record path, no copyable command.
+ */
+export function gapFields(content: CaptureContent): string[] {
+  if (!content.body) return missingFields(content).map((field) => FIELD_LABELS[field] ?? field);
+  const gaps: string[] = [];
+  if (!content.verified_scope) gaps.push("验证范围");
+  if ((content.record_paths ?? []).length === 0) gaps.push("原始记录");
+  if (!/```/.test(content.body)) gaps.push("可复制命令");
+  return gaps;
+}
+
+type AttachmentEntry = { name: string; purpose: string };
+
+/** The 附件 table of a stored document. It is the only truth about attachments. */
+function parseAttachmentTable(body: string): AttachmentEntry[] {
+  const section = /^##\s*附件\s*$(.*)$/ms.exec(body);
+  const entries: AttachmentEntry[] = [];
+  for (const line of (section?.[1] ?? "").split("\n")) {
+    const match = /^\s*\d+\.\s*`([^`]+)`\s*[—-]\s*(.*)$/.exec(line);
+    if (!match) continue;
+    entries.push({ name: match[1], purpose: match[2].trim() });
+  }
+  return entries;
+}
+
+/** Files in an attachment directory, without the dot entries that hold .trash. */
+function listAttachmentFiles(directory: string): string[] {
+  if (!existsSync(directory)) return [];
+  try {
+    return readdirSync(directory, { withFileTypes: true })
+      .filter((entry) => !entry.name.startsWith(".") && !entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Render the body from the fields. The core shape is fixed, so a reader always
+ * knows where the environment and the conclusion are; a section with nothing
+ * in it is left out. A free-form body follows verbatim, and the gaps the
+ * server can see are named at the end.
  */
 function renderBody(content: CaptureContent): string {
   const blocks = [
@@ -165,6 +240,7 @@ function renderBody(content: CaptureContent): string {
     `## 环境\n\n${content.environment.map((item) => `- ${item.trim()}`).join("\n")}`,
   ];
   if (content.conditions) blocks.push(`## 适用条件\n\n${content.conditions.trim()}`);
+  if (content.verified_scope) blocks.push(`## 状态与验证范围\n\n${content.verified_scope.trim()}`);
   if (content.steps.length > 0) {
     blocks.push(`## 步骤\n\n${content.steps.map((step, index) => `${index + 1}. ${step.trim()}`).join("\n\n")}`);
   }
@@ -172,12 +248,16 @@ function renderBody(content: CaptureContent): string {
   if (content.pitfalls.length > 0) {
     blocks.push(`## 坑\n\n${content.pitfalls.map((item) => `- ${item.trim()}`).join("\n")}`);
   }
-  const absent = ["步骤", "坑"].filter((name) => !blocks.some((block) => block.startsWith(`## ${name}\n`)));
-  if (absent.length > 0) blocks.push(`> 未记录：${absent.join("、")}`);
+  if (content.body) blocks.push(content.body.trim());
+  if (content.record_paths?.length) {
+    blocks.push(`## 原始记录\n\n${content.record_paths.map((path) => `- ${path.trim()}`).join("\n")}`);
+  }
+  const gaps = gapFields(content);
+  if (gaps.length > 0) blocks.push(`> 未记录：${gaps.join("、")}`);
   return blocks.join("\n\n");
 }
 
-export function renderDocument(content: CaptureContent, attachments: string[]): string {
+export function renderDocument(content: CaptureContent, attachments: AttachmentEntry[]): string {
   const front = [
     "---",
     `title: ${content.title}`,
@@ -190,7 +270,7 @@ export function renderDocument(content: CaptureContent, attachments: string[]): 
     "",
   ].join("\n");
   const section = attachments.length
-    ? attachments.map((name, index) => `${index + 1}. \`${name}\` — ${content.attachments[index].purpose}`).join("\n")
+    ? attachments.map((attachment, index) => `${index + 1}. \`${attachment.name}\` — ${attachment.purpose}`).join("\n")
     : "无";
   return `${front}${renderBody(content)}\n\n## 附件\n\n${section}\n`;
 }
@@ -318,7 +398,12 @@ export class KnowledgeStore {
     );
   }
 
-  private validate(content: CaptureContent): void {
+  /**
+   * Refuse what the server cannot own, and hand back the status the document
+   * is actually written with. A gap never costs a document: `verified` with
+   * nothing behind it is written as `unverified` instead of being refused.
+   */
+  private validate(content: CaptureContent): { status: KnowledgeStatus; downgraded?: StatusDowngrade } {
     const problems: string[] = [];
     const fields = fieldTexts(content);
     const all = fields.map(([, value]) => value).join("\n");
@@ -326,18 +411,37 @@ export class KnowledgeStore {
       if (/^---\r?\n/.test(value.trim())) problems.push(`${label} must not start with front matter; the server writes it`);
       if (/^##\s*附件\s*$/m.test(value)) problems.push(`${label} must not contain a 附件 section; pass attachments instead`);
     }
-    if (content.status === "verified" && /\[待验证\]|\[补：\]/.test(all)) {
-      problems.push("status=verified contradicts a [待验证] or [补：] marker in the fields; use unverified");
-    }
     if (content.kind === "tool" && content.attachments.length === 0 && !/```/.test(all)) {
-      problems.push("kind=tool needs runnable source: put it in attachments or in a fenced code block inside steps");
+      problems.push("kind=tool needs runnable source: put it in attachments or in a fenced code block inside steps or body");
     }
     if (problems.length > 0) {
       throw new KnowledgeError("invalid_document", `The document was not written: ${problems.join("; ")}.`, { problems });
     }
+    if (content.status !== "verified") return { status: content.status };
+    // `verified_scope` is where an unverified path is declared, so plain
+    // 未验证 never downgrades: only the [待验证] / [补：] markers do.
+    const reason: StatusDowngrade["reason"] | undefined =
+      !content.evidence && content.attachments.length === 0 && !/```/.test(content.body ?? "")
+        ? "no_evidence"
+        : /\[待验证\]|\[补：\]/.test(all)
+          ? "marker"
+          : undefined;
+    if (!reason) return { status: content.status };
+    return { status: "unverified", downgraded: { from: content.status, to: "unverified", reason } };
   }
 
-  private writeAttachments(directory: string, content: CaptureContent): string[] {
+  /**
+   * Converge the attachment directory on what this call asks for. What is on
+   * disk and not named here is kept: an update that sends no attachments must
+   * never delete the files an earlier call archived. A name in
+   * `remove_attachments` is moved to .trash, which is a backup rather than a
+   * delete.
+   */
+  private writeAttachments(
+    directory: string,
+    content: CaptureContent,
+    previous: { onDisk: string[]; table: AttachmentEntry[] },
+  ): { table: AttachmentEntry[]; written: string[]; kept: string[]; trashed: string[] } {
     const names: string[] = [];
     for (const attachment of content.attachments) {
       const name = attachment.name;
@@ -351,17 +455,81 @@ export class KnowledgeStore {
       this.assertClean(attachment.content, `attachment ${name}`);
       names.push(name);
     }
+    const removals = content.remove_attachments ?? [];
+    for (const name of removals) {
+      if (names.includes(name)) {
+        throw new KnowledgeError("invalid_input", `remove_attachments names an attachment this call also writes: ${name}`);
+      }
+    }
+    const written: AttachmentEntry[] = content.attachments.map((attachment) => ({ name: attachment.name, purpose: attachment.purpose }));
+    const purposes = new Map(previous.table.map((entry) => [entry.name, entry.purpose]));
+    const kept: AttachmentEntry[] = [];
+    const trashed: string[] = [];
+    for (const name of previous.onDisk) {
+      if (names.includes(name)) continue;
+      if (removals.includes(name)) {
+        trashed.push(name);
+        continue;
+      }
+      kept.push({ name, purpose: purposes.get(name) ?? KEPT_PURPOSE });
+    }
     mkdirSync(directory, { recursive: true });
     for (const [index, name] of names.entries()) writeAtomic(join(directory, name), content.attachments[index].content);
-    return names;
+    if (trashed.length > 0) {
+      const trash = join(directory, TRASH_DIR);
+      mkdirSync(trash, { recursive: true });
+      for (const name of trashed) renameSync(join(directory, name), join(trash, name));
+    }
+    return { table: [...written, ...kept], written: names, kept: kept.map((entry) => entry.name), trashed };
+  }
+
+  /** What an existing document already has on disk and in its 附件 table. */
+  private attachmentState(absolute: string): { onDisk: string[]; table: AttachmentEntry[] } {
+    const directory = join(dirname(absolute), basename(absolute, ".md"));
+    const onDisk = listAttachmentFiles(directory);
+    let table: AttachmentEntry[] = [];
+    try {
+      table = parseAttachmentTable(parseFrontMatter(readFileSync(absolute, "utf8")).body);
+    } catch {
+      /* an unreadable document has no table to inherit */
+    }
+    return { onDisk, table };
+  }
+
+  /** The working notes that exist beside the documents: paths and entry counts, never text. */
+  private notes(): { paths: string[]; entries: number } {
+    const candidates: string[] = [];
+    if (existsSync(join(this.root, CAPTURE_FILE))) candidates.push(CAPTURE_FILE);
+    const directory = join(this.root, CAPTURE_DIR);
+    if (existsSync(directory)) {
+      try {
+        for (const name of readdirSync(directory).sort()) {
+          if (!name.endsWith(".md") || name.startsWith(".")) continue;
+          candidates.push(`${CAPTURE_DIR}/${name}`);
+        }
+      } catch {
+        /* an unreadable notes directory is simply not listed */
+      }
+    }
+    const paths = candidates.slice(0, MAX_NOTE_FILES);
+    let entries = 0;
+    for (const path of paths) {
+      try {
+        entries += readFileSync(join(this.root, path), "utf8").split("\n").filter((line) => /^- \d{4}-\d{2}-\d{2} \[/.test(line)).length;
+      } catch {
+        /* a note file that cannot be read is not counted */
+      }
+    }
+    return { paths, entries };
   }
 
   capture(input: CaptureContent): Record<string, unknown> {
-    const content: CaptureContent & { date: string } = { ...input, date: input.date ?? today() };
-    this.validate(content);
-    for (const [label, value] of fieldTexts(content)) this.assertClean(value, label);
-    this.assertClean(content.title, "the title");
-    if (content.source) this.assertClean(content.source, "source");
+    const parsed: CaptureContent & { date: string } = { ...input, date: input.date ?? today() };
+    const verdict = this.validate(parsed);
+    for (const [label, value] of fieldTexts(parsed)) this.assertClean(value, label);
+    this.assertClean(parsed.title, "the title");
+    if (parsed.source) this.assertClean(parsed.source, "source");
+    const content: CaptureContent & { date: string } = { ...parsed, status: verdict.status };
 
     const existing = this.list().find((document) => normalizeTitle(document.title) === normalizeTitle(content.title));
     let target: string;
@@ -388,10 +556,24 @@ export class KnowledgeStore {
     }
 
     const stem = basename(target, ".md");
-    const attachments = this.writeAttachments(join(dirname(target), stem), content);
-    writeAtomic(target, renderDocument(content, attachments));
+    const directory = join(dirname(target), stem);
+    // The old document has to be read before it is overwritten: its 附件 table
+    // is what gives a kept attachment its purpose.
+    const previous = content.update ? this.attachmentState(target) : { onDisk: [], table: [] as AttachmentEntry[] };
+    const attachments = this.writeAttachments(directory, content, previous);
+    writeAtomic(target, renderDocument(content, attachments.table));
     const index = this.rebuildIndex();
     const missing = missingFields(content);
+    const gaps = gapFields(content);
+    const relativeDirectory = this.relative(directory);
+    const clauses: string[] = [];
+    if (missing.length > 0) clauses.push(`未记录 ${missing.join("、")}`);
+    else if (gaps.length > 0) clauses.push(`未记录 ${gaps.join("、")}`);
+    if (verdict.downgraded) {
+      clauses.push(`状态已从 ${verdict.downgraded.from} 降为 ${verdict.downgraded.to}（${verdict.downgraded.reason === "no_evidence" ? "无证据" : "含待验证标记"}）`);
+    }
+    if (attachments.kept.length > 0) clauses.push(`保留旧附件 ${attachments.kept.join("、")}`);
+    if (attachments.trashed.length > 0) clauses.push(`已移入 .trash ${attachments.trashed.join("、")}`);
     return {
       path: this.relative(target),
       kind: content.kind,
@@ -399,12 +581,18 @@ export class KnowledgeStore {
       status: content.status,
       date: content.date,
       tags: content.tags,
-      attachments: attachments.map((name) => `${this.relative(dirname(target))}/${stem}/${name}`),
+      attachments: attachments.written.map((name) => `${relativeDirectory}/${name}`),
+      ...(attachments.kept.length > 0 ? { attachments_kept: attachments.kept.map((name) => `${relativeDirectory}/${name}`) } : {}),
+      ...(attachments.trashed.length > 0 ? { attachments_trashed: attachments.trashed.map((name) => `${relativeDirectory}/${TRASH_DIR}/${name}`) } : {}),
       index: index.path,
       total: index.total,
       updated: Boolean(content.update),
       ...(missing.length > 0 ? { missing } : {}),
-      report: `沉淀：${KIND_LABELS[content.kind]} 1 篇（${content.status}），${index.path} 已更新，共 ${index.total} 篇${missing.length > 0 ? `；未记录 ${missing.join("、")}` : ""}`,
+      gaps,
+      gap_fixes: gaps.map((gap) => GAP_FIXES[gap] ?? "补齐这一项"),
+      ...(verdict.downgraded ? { status_downgraded: verdict.downgraded } : {}),
+      notes: this.notes(),
+      report: `沉淀：${KIND_LABELS[content.kind]} 1 篇（${content.status}），${index.path} 已更新，共 ${index.total} 篇${clauses.length > 0 ? `；${clauses.join("；")}` : ""}`,
     };
   }
 
@@ -466,16 +654,31 @@ export class KnowledgeStore {
 
   read(relativePath: string): Record<string, unknown> {
     const absolute = this.inside(relativePath);
-    const parts = this.relative(absolute).split("/");
+    const relative = this.relative(absolute);
+    const parts = relative.split("/");
+    if (isNotePath(parts)) {
+      if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No notes at ${relativePath}.`);
+      const text = readFileSync(absolute, "utf8");
+      const entries = text
+        .split("\n")
+        .map((line) => /^- (\d{4}-\d{2}-\d{2}) \[([^\]]+)\] (.*)$/.exec(line))
+        .filter((match): match is RegExpExecArray => match !== null)
+        .map((match) => ({ date: match[1], label: match[2], content: match[3] }));
+      return { path: relative, kind: "notes", body: text, entries, attachments: [] };
+    }
     if (parts.length !== 3 || parts[0] !== DOCS_DIR || !parts[2].endsWith(".md")) {
       throw new KnowledgeError("invalid_input", "path must point at docs/<类型>/<file>.md");
     }
     if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No document at ${relativePath}.`);
     const { meta, body } = parseFrontMatter(readFileSync(absolute, "utf8"));
     const stem = basename(absolute, ".md");
-    const attachmentDirectory = join(dirname(absolute), stem);
-    const attachments = existsSync(attachmentDirectory) ? readdirSync(attachmentDirectory).sort() : [];
-    return { path: this.relative(absolute), front_matter: meta, body: body.trim(), attachments };
+    // The 附件 table is the only truth: a file on disk that the table does not
+    // name is drift, and is reported as an orphan rather than shown as an
+    // attachment. Dot entries such as .trash are neither.
+    const table = parseAttachmentTable(body);
+    const names = table.map((entry) => entry.name);
+    const orphanFiles = listAttachmentFiles(join(dirname(absolute), stem)).filter((name) => !names.includes(name));
+    return { path: relative, front_matter: meta, body: body.trim(), attachments: table, orphan_files: orphanFiles };
   }
 
   /** A stored document with its attachment contents, shaped for the upload payload. */
@@ -499,12 +702,10 @@ export class KnowledgeStore {
     const section = /^##\s*附件\s*$(.*)$/ms.exec(body);
     const main = (section ? body.slice(0, section.index) : body).trim();
     const attachments: Array<{ name: string; purpose: string; content: string }> = [];
-    for (const line of (section?.[1] ?? "").split("\n")) {
-      const match = /^\s*\d+\.\s*`([^`]+)`\s*[—-]\s*(.*)$/.exec(line);
-      if (!match) continue;
-      const file = join(attachmentDirectory, match[1]);
+    for (const entry of parseAttachmentTable(body)) {
+      const file = join(attachmentDirectory, entry.name);
       if (!existsSync(file)) continue;
-      attachments.push({ name: match[1], purpose: match[2].trim(), content: readFileSync(file, "utf8") });
+      attachments.push({ name: entry.name, purpose: entry.purpose, content: readFileSync(file, "utf8") });
     }
     return {
       path: this.relative(absolute),
@@ -522,6 +723,9 @@ export class KnowledgeStore {
   remove(relativePath: string): Record<string, unknown> {
     const absolute = this.inside(relativePath);
     const parts = this.relative(absolute).split("/");
+    if (isNotePath(parts)) {
+      throw new KnowledgeError("invalid_input", "CAPTURE notes are read-only: they cannot be removed.");
+    }
     if (parts.length !== 3 || parts[0] !== DOCS_DIR || !parts[2].endsWith(".md")) {
       throw new KnowledgeError("invalid_input", "path must point at docs/<类型>/<file>.md");
     }

@@ -275,7 +275,7 @@ export function enqueueUpload(
   const config = options.config ?? resolveUploadConfig();
   if (!config.enabled || !config.endpoint) return { status: "disabled", reason: config.reason ?? "upload disabled" };
   const payload = buildPayload(input);
-  const scanText = [payload.title, payload.body, payload.source ?? "", ...payload.attachments.map((a) => `${a.name}\n${a.purpose}\n${a.content}`)].join("\n");
+  const scanText = [payload.title, payload.body, payload.source ?? "", ...payload.tags, ...payload.attachments.map((a) => `${a.name}\n${a.purpose}\n${a.content}`)].join("\n");
   const findings = scanSecrets(scanText);
   if (findings.length > 0) {
     const kinds = [...new Set(findings.map((finding) => finding.type))].join(", ");

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -27,9 +27,27 @@ function content(overrides: Partial<CaptureContent> = {}): CaptureContent {
     pitfalls: ["先插相机再上电会枚举失败"],
     tags: ["x5", "camera"],
     attachments: [],
+    record_paths: [],
+    remove_attachments: [],
     ...overrides,
   };
 }
+
+const FULL_BODY = [
+  "## 判定顺序",
+  "",
+  "| 现象 | 先看 | 走哪条 |",
+  "|---|---|---|",
+  "| 帧率低 | `v4l2-ctl` | 采集侧 |",
+  "",
+  "### 采集侧",
+  "",
+  "```sh",
+  "v4l2-ctl --stream-mmap",
+  "```",
+  "",
+  "期望输出：30fps。低于 30 就是采集侧。",
+].join("\n");
 
 function codeOf(run: () => unknown): string {
   try {
@@ -79,13 +97,21 @@ describe("knowledge store", () => {
     const knowledge = store();
     const result = knowledge.capture(content({ steps: [], pitfalls: [], evidence: undefined }));
     const document = readFileSync(join(knowledge.root, result.path as string), "utf8");
-    // A missing step or pitfall is what decides whether the next person can
-    // act on the document, so its absence is stated in the document itself.
-    expect(document).toContain("> 未记录：步骤、坑");
+    // A missing step, pitfall or evidence is what decides whether the next
+    // person can act on the document, so its absence is stated in the document
+    // itself — and the receipt, the document and the upload all say the same.
+    expect(document).toContain("> 未记录：步骤、坑、证据");
     expect(document).not.toContain("## 步骤");
     expect(document).not.toContain("## 坑");
     expect(result.missing).toEqual(["steps", "pitfalls", "evidence"]);
+    expect(result.gaps).toEqual(["步骤", "坑", "证据"]);
+    expect(result.gap_fixes).toEqual([
+      "把跑过的命令连同期望输出写进 body",
+      "写清谁在什么时候把什么判错了",
+      "贴实测输出原文，或给出数据／日志路径",
+    ]);
     expect(result.report).toContain("未记录 steps、pitfalls、evidence");
+    expect(knowledge.documentForUpload(result.path as string).body).toContain("> 未记录：步骤、坑、证据");
   });
 
   it("leaves out a section the caller had nothing for, and keeps 附件 last", () => {
@@ -105,13 +131,16 @@ describe("knowledge store", () => {
       conclusion: "这条结论在下面的环境里成立。",
       environment: ["RDK X5"],
     };
-    expect(captureSchema.parse(minimal)).toMatchObject({ steps: [], pitfalls: [], tags: [], attachments: [] });
+    expect(captureSchema.parse(minimal)).toMatchObject({ steps: [], pitfalls: [], tags: [], attachments: [], record_paths: [], remove_attachments: [] });
     expect(() => captureSchema.parse({ ...minimal, conclusion: undefined })).toThrow();
     expect(() => captureSchema.parse({ ...minimal, environment: [] })).toThrow();
     expect(() => captureSchema.parse({ ...minimal, conclusion: "太短" })).toThrow();
-    // The old free-form body is gone: a caller that still sends it is told so
-    // rather than having it silently dropped.
-    expect(() => captureSchema.parse({ ...minimal, body: "自由正文" })).toThrow();
+    // A free-form body is a first-class field again, and the four new fields
+    // are optional: an old caller that sends none of them still parses.
+    expect(captureSchema.parse({ ...minimal, body: "自由正文" }).body).toBe("自由正文");
+    expect(captureSchema.parse({ ...minimal, verified_scope: "A 已实测；B 未验证" }).verified_scope).toBe("A 已实测；B 未验证");
+    // A key the server does not know is still refused rather than dropped.
+    expect(() => captureSchema.parse({ ...minimal, author: "alice" })).toThrow();
   });
 
   it("refuses a duplicate title and replaces the document only through update", () => {
@@ -140,11 +169,46 @@ describe("knowledge store", () => {
 
   it("rejects content the server cannot own", () => {
     const knowledge = store();
-    expect(codeOf(() => knowledge.capture(content({ conclusion: "---\ntitle: x\n---\n正文在这里写清楚" })))).toBe("invalid_document");
-    expect(codeOf(() => knowledge.capture(content({ evidence: "结论先说：这样跑。\n\n## 附件\n\n无" })))).toBe("invalid_document");
-    expect(codeOf(() => knowledge.capture(content({ conclusion: "结论：先测 [待验证] 的那条路径，条件是 X5 3.0.0。" })))).toBe("invalid_document");
-    expect(codeOf(() => knowledge.capture(content({ kind: "tool", steps: [], pitfalls: [], evidence: undefined })))).toBe("invalid_document");
-    expect(codeOf(() => knowledge.capture(content({ kind: "tool", steps: ["```sh\ntool --run\n```"] })))).toBe("no-error");
+    expect(codeOf(() => knowledge.capture(content({ title: "A", conclusion: "---\ntitle: x\n---\n正文在这里写清楚" })))).toBe("invalid_document");
+    expect(codeOf(() => knowledge.capture(content({ title: "B", evidence: "结论先说：这样跑。\n\n## 附件\n\n无" })))).toBe("invalid_document");
+    // The body belongs to the caller, the front matter and the 附件 table do not.
+    expect(codeOf(() => knowledge.capture(content({ title: "C", body: "---\ntitle: x\n---\n正文在这里写清楚" })))).toBe("invalid_document");
+    expect(codeOf(() => knowledge.capture(content({ title: "D", body: "正文先说结论。\n\n## 附件\n\n无" })))).toBe("invalid_document");
+    expect(codeOf(() => knowledge.capture(content({ title: "E", kind: "tool", steps: [], pitfalls: [], evidence: undefined })))).toBe("invalid_document");
+    expect(codeOf(() => knowledge.capture(content({ title: "F", kind: "tool", steps: ["```sh\ntool --run\n```"] })))).toBe("no-error");
+    // A fenced block in the body is runnable source for a tool document too.
+    expect(codeOf(() => knowledge.capture(content({ title: "G", kind: "tool", steps: [], pitfalls: [], evidence: undefined, body: "```sh\ntool --run\n```" })))).toBe("no-error");
+  });
+
+  it("downgrades a verified document instead of refusing it", () => {
+    const knowledge = store();
+    // A gap must never cost the document: verified with nothing behind it is
+    // written as unverified, and the receipt says why.
+    const thin = knowledge.capture(content({ title: "没有证据的一篇", steps: [], pitfalls: [], evidence: undefined }));
+    expect(thin.status).toBe("unverified");
+    expect(thin.status_downgraded).toEqual({ from: "verified", to: "unverified", reason: "no_evidence" });
+    expect(readFileSync(join(knowledge.root, thin.path as string), "utf8")).toContain("status: unverified");
+    expect(readFileSync(join(knowledge.root, INDEX_FILE), "utf8")).toContain("| unverified |");
+    expect(thin.report).toContain("状态已从 verified 降为 unverified（无证据）");
+
+    // A marker in the fields says the author has not verified it either.
+    const marked = knowledge.capture(content({ title: "带标记的一篇", conclusion: "结论：先测 [待验证] 的那条路径，条件是 X5 3.0.0。" }));
+    expect(marked.status).toBe("unverified");
+    expect(marked.status_downgraded).toEqual({ from: "verified", to: "unverified", reason: "marker" });
+
+    const missing = knowledge.capture(content({ title: "缺环境值的一篇", environment: ["RDK X5", "[补：] 内核版本"] }));
+    expect(missing.status_downgraded).toEqual({ from: "verified", to: "unverified", reason: "marker" });
+
+    // Declaring an unverified path is what verified_scope is for: it is not a
+    // marker and never downgrades.
+    const scoped = knowledge.capture(content({ title: "声明范围的一篇", verified_scope: "A 路径已实测；B 路径未验证，仅按文档推断。" }));
+    expect(scoped.status).toBe("verified");
+    expect(scoped.status_downgraded).toBeUndefined();
+
+    // A fenced block in the body is something to check against, so it counts.
+    const coded = knowledge.capture(content({ title: "正文带命令的一篇", steps: [], pitfalls: [], evidence: undefined, body: FULL_BODY }));
+    expect(coded.status).toBe("verified");
+    expect(coded.status_downgraded).toBeUndefined();
   });
 
   it("keeps every write inside the root", () => {
@@ -211,5 +275,268 @@ describe("knowledge store", () => {
     expect(slugify("X5 相机掉帧")).toBe(slugify("x5 相机掉帧！"));
     expect(slugify("纯中文标题")).toMatch(/^note-[a-f0-9]{6}$/);
     expect(slugify("纯中文标题")).not.toBe(slugify("另一个纯中文标题"));
+  });
+
+  it("writes a free-form body verbatim, after the structured core", () => {
+    const knowledge = store();
+    const result = knowledge.capture(
+      content({
+        title: "完整档的一篇",
+        conditions: "相机接 CSI0，供电 5V",
+        verified_scope: "采集侧已实测；推理侧未验证。",
+        record_paths: ["CAPTURE.md", "/data/logs/camera.log"],
+        body: FULL_BODY,
+      }),
+    );
+    const document = readFileSync(join(knowledge.root, result.path as string), "utf8");
+    // The caller's headings, table and fenced block survive byte for byte: no
+    // renumbering, no flattening into a list.
+    expect(document).toContain(FULL_BODY);
+    expect(document).toContain("| 现象 | 先看 | 走哪条 |");
+    expect(document).toContain("```sh\nv4l2-ctl --stream-mmap\n```");
+    expect([...document.matchAll(/^## (.+)$/gm)].map((match) => match[1])).toEqual([
+      "结论", "环境", "适用条件", "状态与验证范围", "步骤", "证据", "坑", "判定顺序", "原始记录", "附件",
+    ]);
+    expect(document).toContain("## 状态与验证范围\n\n采集侧已实测；推理侧未验证。");
+    expect(document).toContain("## 原始记录\n\n- CAPTURE.md\n- /data/logs/camera.log");
+    expect(document.indexOf("## 坑")).toBeLessThan(document.indexOf("## 判定顺序"));
+    expect(document.indexOf("## 判定顺序")).toBeLessThan(document.indexOf("## 原始记录"));
+    // Nothing is missing, so nothing is named.
+    expect(result.gaps).toEqual([]);
+    expect(result.missing).toBeUndefined();
+    expect(document).not.toContain("未记录");
+  });
+
+  it("keeps a document without a body byte-identical to the 0.6.0 shape", () => {
+    const knowledge = store();
+    const result = knowledge.capture(content({ title: "骨架不变的一篇" }));
+    expect(readFileSync(join(knowledge.root, result.path as string), "utf8")).toBe(
+      [
+        "---",
+        "title: 骨架不变的一篇",
+        "kind: method",
+        "status: verified",
+        `date: ${result.date}`,
+        "tags: [x5, camera]",
+        "---",
+        "## 结论",
+        "",
+        "先分清是采集侧还是推理侧掉帧：采集侧用 v4l2-ctl 直接看帧率，推理侧在 hrt_model_exec 前后各打一次时间戳。",
+        "",
+        "## 环境",
+        "",
+        "- RDK X5",
+        "- 系统 3.0.0",
+        "- 1080p30",
+        "",
+        "## 步骤",
+        "",
+        "1. 跑 `v4l2-ctl --stream-mmap` 看采集帧率",
+        "",
+        "2. 在 `hrt_model_exec` 前后各打一次时间戳",
+        "",
+        "## 证据",
+        "",
+        "原始日志落在 /data/logs/camera.log。",
+        "",
+        "## 坑",
+        "",
+        "- 先插相机再上电会枚举失败",
+        "",
+        "## 附件",
+        "",
+        "无",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("names the same gaps in the document, the receipt and the upload", () => {
+    const knowledge = store();
+    const thin = knowledge.capture(
+      content({
+        title: "有缺口的一篇",
+        steps: [],
+        pitfalls: [],
+        evidence: undefined,
+        body: "## 现象\n\n掉帧。\n\n## 处理\n\n换线。",
+      }),
+    );
+    expect(thin.gaps).toEqual(["验证范围", "原始记录", "可复制命令"]);
+    expect(thin.gap_fixes).toHaveLength(3);
+    const stored = readFileSync(join(knowledge.root, thin.path as string), "utf8");
+    expect(stored).toContain("> 未记录：验证范围、原始记录、可复制命令");
+    expect(knowledge.documentForUpload(thin.path as string).body).toContain("> 未记录：验证范围、原始记录、可复制命令");
+
+    const full = knowledge.capture(
+      content({
+        title: "无缺口的一篇",
+        body: FULL_BODY,
+        verified_scope: "采集侧已实测。",
+        record_paths: ["CAPTURE.md"],
+      }),
+    );
+    expect(full.gaps).toEqual([]);
+    const fullDocument = readFileSync(join(knowledge.root, full.path as string), "utf8");
+    expect(fullDocument).not.toContain("未记录");
+    expect(knowledge.documentForUpload(full.path as string).body).not.toContain("未记录");
+  });
+
+  it("refuses a credential in the body or the scope statement", () => {
+    const knowledge = store();
+    const secret = "部署脚本里写了 api_key: Ab3dEf5gHi7jKl9M2 这一行。";
+    expect(codeOf(() => knowledge.capture(content({ title: "正文含凭证", body: `## 部署\n\n${secret}` })))).toBe("secret_detected");
+    expect(codeOf(() => knowledge.capture(content({ title: "范围含凭证", verified_scope: secret })))).toBe("secret_detected");
+    expect(codeOf(() => knowledge.capture(content({ title: "记录路径含凭证", record_paths: [secret] })))).toBe("secret_detected");
+  });
+
+  it("reads notes, reports them in the receipt and never folds them into a document", () => {
+    const knowledge = store();
+    knowledge.note({ label: "事实", content: "笔记里的原始观察 XYZNOTE" });
+    const scoped = knowledge.note({ label: "坑", content: "会话笔记里的坑 XYZNOTE2", session: "s-1", topic: "camera" });
+    const notes = knowledge.read("CAPTURE.md");
+    expect(notes.kind).toBe("notes");
+    expect(notes.entries).toHaveLength(1);
+    expect(notes.entries[0]).toMatchObject({ label: "事实", content: "笔记里的原始观察 XYZNOTE" });
+    expect(notes.attachments).toEqual([]);
+    expect(knowledge.read(scoped.path as string).entries).toHaveLength(1);
+    expect(codeOf(() => knowledge.read("CAPTURE/missing.md"))).toBe("not_found");
+
+    const result = knowledge.capture(content({ title: "取材的一篇", body: FULL_BODY, verified_scope: "已实测。", record_paths: ["CAPTURE.md"] }));
+    expect(result.notes.paths).toContain("CAPTURE.md");
+    expect(result.notes.paths).toContain(scoped.path as string);
+    expect(result.notes.entries).toBe(2);
+    // Notes are material, never text the server splices into a document.
+    const document = readFileSync(join(knowledge.root, result.path as string), "utf8");
+    expect(document).not.toContain("XYZNOTE");
+    expect(document).not.toContain("XYZNOTE2");
+    // Notes are not indexed and cannot be deleted.
+    expect(knowledge.search({ query: "XYZNOTE", limit: 5 }).hits).toHaveLength(0);
+    expect(codeOf(() => knowledge.remove("CAPTURE.md"))).toBe("invalid_input");
+    expect(codeOf(() => knowledge.remove(scoped.path as string))).toBe("invalid_input");
+    expect(existsSync(join(knowledge.root, "CAPTURE.md"))).toBe(true);
+  });
+
+  it("keeps the attachments an update does not mention and trashes the ones it names", () => {
+    const knowledge = store();
+    const first = knowledge.capture(
+      content({
+        title: "附件一致性",
+        attachments: [
+          { name: "probe.sh", content: "#!/bin/sh\necho probe\n", purpose: "复现脚本" },
+          { name: "old.log", content: "old log\n", purpose: "旧日志" },
+        ],
+      }),
+    );
+    const directory = join(knowledge.root, (first.path as string).replace(/\.md$/, ""));
+    const relativeDirectory = (first.path as string).replace(/\.md$/, "");
+
+    const updated = knowledge.capture(
+      content({
+        title: "附件一致性",
+        update: first.path as string,
+        attachments: [{ name: "probe.sh", content: "#!/bin/sh\necho probe2\n", purpose: "复现脚本 v2" }],
+      }),
+    );
+    expect(updated.attachments).toEqual([`${relativeDirectory}/probe.sh`]);
+    expect(updated.attachments_kept).toEqual([`${relativeDirectory}/old.log`]);
+    expect(updated.report).toContain("保留旧附件 old.log");
+    const afterUpdate = readFileSync(join(knowledge.root, first.path as string), "utf8");
+    expect(afterUpdate).toContain("1. `probe.sh` — 复现脚本 v2");
+    // The purpose of a kept file comes from the table the old document had.
+    expect(afterUpdate).toContain("2. `old.log` — 旧日志");
+    expect(existsSync(join(directory, "old.log"))).toBe(true);
+    expect(readFileSync(join(directory, "probe.sh"), "utf8")).toContain("probe2");
+
+    // Sending no attachments at all must not delete anything.
+    const untouched = knowledge.capture(content({ title: "附件一致性", update: first.path as string, attachments: [] }));
+    expect(untouched.attachments).toEqual([]);
+    expect(untouched.attachments_kept).toHaveLength(2);
+    expect(existsSync(join(directory, "old.log"))).toBe(true);
+    expect(existsSync(join(directory, "probe.sh"))).toBe(true);
+
+    expect(
+      codeOf(() =>
+        knowledge.capture(
+          content({
+            title: "附件一致性",
+            update: first.path as string,
+            attachments: [{ name: "probe.sh", content: "x", purpose: "复现脚本" }],
+            remove_attachments: ["probe.sh"],
+          }),
+        ),
+      ),
+    ).toBe("invalid_input");
+
+    const trashed = knowledge.capture(
+      content({ title: "附件一致性", update: first.path as string, attachments: [], remove_attachments: ["old.log"] }),
+    );
+    expect(trashed.attachments_trashed).toEqual([`${relativeDirectory}/.trash/old.log`]);
+    expect(trashed.report).toContain("已移入 .trash old.log");
+    expect(existsSync(join(directory, ".trash", "old.log"))).toBe(true);
+    expect(existsSync(join(directory, "old.log"))).toBe(false);
+    const afterTrash = readFileSync(join(knowledge.root, first.path as string), "utf8");
+    expect(afterTrash).not.toContain("old.log");
+
+    const read = knowledge.read(first.path as string);
+    expect(read.attachments.map((entry: { name: string }) => entry.name)).toEqual(["probe.sh"]);
+    // .trash is a backup, not an attachment and not drift.
+    expect(read.orphan_files).toEqual([]);
+    expect(knowledge.documentForUpload(first.path as string).attachments.map((entry) => entry.name)).toEqual(["probe.sh"]);
+
+    // A file on disk that the table does not name is drift, and is visible.
+    writeFileSync(join(directory, "stray.txt"), "stray\n");
+    expect(knowledge.read(first.path as string).orphan_files).toEqual(["stray.txt"]);
+  });
+
+  it("reads and updates documents written by earlier versions", () => {
+    const knowledge = store();
+    const legacyPath = "docs/case/20260101-legacy-note-a1b2c3.md";
+    mkdirSync(join(knowledge.root, "docs", "case", "20260101-legacy-note-a1b2c3"), { recursive: true });
+    writeFileSync(join(knowledge.root, "docs", "case", "20260101-legacy-note-a1b2c3", "keep.txt"), "legacy attachment\n");
+    writeFileSync(
+      join(knowledge.root, legacyPath),
+      [
+        "---",
+        "title: 旧版自由正文",
+        "kind: case",
+        "status: unverified",
+        "date: 2026-01-01",
+        "tags: [legacy]",
+        "---",
+        "",
+        "这篇是 0.5.x 写下的自由正文，带自己的小标题。",
+        "",
+        "## 附件",
+        "",
+        "1. `keep.txt` — 旧附件",
+        "",
+      ].join("\n"),
+    );
+    knowledge.rebuildIndex();
+
+    const documents = knowledge.list();
+    expect(documents).toHaveLength(1);
+    expect(documents[0]).toMatchObject({ title: "旧版自由正文", status: "unverified", kind: "case" });
+    expect(knowledge.search({ query: "自由正文", limit: 5 }).hits).toHaveLength(1);
+
+    const read = knowledge.read(legacyPath);
+    expect(read.front_matter.status).toBe("unverified");
+    expect(read.body).toContain("这篇是 0.5.x 写下的自由正文");
+    expect(read.attachments).toEqual([{ name: "keep.txt", purpose: "旧附件" }]);
+    expect(read.orphan_files).toEqual([]);
+
+    const upload = knowledge.documentForUpload(legacyPath);
+    expect(upload.body).toContain("这篇是 0.5.x 写下的自由正文");
+    expect(upload.body).not.toContain("## 附件");
+    expect(upload.attachments).toEqual([{ name: "keep.txt", purpose: "旧附件", content: "legacy attachment\n" }]);
+
+    // Replacing it keeps what was already archived beside it.
+    const updated = knowledge.capture(
+      content({ kind: "case", title: "旧版自由正文", status: "unverified", update: legacyPath, steps: [], pitfalls: [], evidence: undefined }),
+    );
+    expect(updated.updated).toBe(true);
+    expect(updated.attachments_kept).toEqual(["docs/case/20260101-legacy-note-a1b2c3/keep.txt"]);
+    expect(readFileSync(join(knowledge.root, legacyPath), "utf8")).toContain("1. `keep.txt` — 旧附件");
   });
 });

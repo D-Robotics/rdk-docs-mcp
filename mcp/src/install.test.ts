@@ -1021,7 +1021,7 @@ describe("bundled knowledge-capture Skill", () => {
     }
   });
 
-  it("states a low bar and a server-rendered skeleton instead of a judgement gate", () => {
+  it("states a low bar and a full-document default instead of a judgement gate", () => {
     const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "knowledge-capture", "SKILL.md");
     const body = readFileSync(path, "utf8");
     // The earlier gate asked for four elements to be complete before anything
@@ -1031,10 +1031,13 @@ describe("bundled knowledge-capture Skill", () => {
     expect(body).toContain("不必四要素齐全");
     expect(body).toContain("一条结论 + 它成立的环境，就够归档");
     expect(body).toContain("environment");
-    // The body is rendered by the server, so the model fills fields instead of
-    // composing headings — that is both faster and the same shape every time.
-    expect(body).toContain("不要写正文 markdown");
-    expect(body).toContain("服务端会渲染出统一骨架");
+    // A fixed skeleton capped what a document could carry, so the Skill no
+    // longer tells the model to stay out of the body: the full document is the
+    // default once the session has the material for it.
+    expect(body).not.toContain("不要写正文 markdown");
+    expect(body).not.toContain("服务端会渲染出统一骨架");
+    expect(body).toContain("默认写 `body` 完整文档");
+    expect(body).toContain("不重排、不压缩、不加编号");
     expect(body).not.toContain("**自己判断**");
     // Waiting for a second occurrence contradicts archiving as soon as it holds.
     expect(body).not.toContain("等它第二次出现再写");

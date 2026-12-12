@@ -51,11 +51,12 @@ export const attachmentSchema = z
   .strict();
 
 /**
- * The body is server-rendered from these fields, never written as free-form
- * Markdown. A model that composes its own headings produces a different shape
- * every time, and the next reader then has to read the whole thing to find
- * the environment or the command. Filling fields is faster than writing
- * scaffolding, and the rendered document always looks the same.
+ * The server renders the core of the document from these fields, so a reader
+ * always finds the environment and the conclusion in the same place. On top of
+ * that the caller may send a free-form `body`: whatever it takes to make the
+ * document reproducible — decision tables, a troubleshooting table, a
+ * glossary, expected output — which no fixed skeleton can hold. The body is
+ * written verbatim; the server never reorders, compresses or renumbers it.
  *
  * Only `conclusion` and `environment` are required: those two are what lets
  * the next person decide whether the document applies to them at all. Every
@@ -93,10 +94,35 @@ export const captureSchema = z
       .max(20)
       .default([])
       .describe("What goes wrong and when: the trigger and the consequence in one entry. These are what save the next person the same debugging"),
+    body: z
+      .string()
+      .trim()
+      .min(1)
+      .max(60_000)
+      .optional()
+      .describe(
+        "Free-form long body, written verbatim by the server: your own ## / ### sections, decision tables, a troubleshooting table, a glossary, fenced code blocks with the expected output. Write it when this session already produced copyable commands, command output, a failed branch or a decision rule — two of those four and the full document is the default. When you write body, leave steps, evidence and pitfalls empty and put the commands and their output here. Do not start it with front matter and do not write a 附件 section: the server owns both",
+      ),
+    verified_scope: text
+      .max(2000)
+      .optional()
+      .describe(
+        "Scope statement, not a global flag: which path was actually run and observed, and which path was not. E.g. 'A 路径已实测；B 路径未验证，仅按文档推断'. Writing 未验证 here is what the field is for and never downgrades the document",
+      ),
+    record_paths: z
+      .array(text.max(300))
+      .max(10)
+      .default([])
+      .describe("Paths of the raw records behind this document: session notes, logs, data drops. Existence is not checked; a file that holds a credential is named here, never read into the body"),
     tags: z.array(text.max(40)).max(12).default([]).describe("Short topic tags, e.g. [x5, gpio, systemd]"),
     date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD; defaults to today"),
     source: text.max(200).optional().describe("Where this came from: session, task or issue"),
     attachments: z.array(attachmentSchema).max(20).default([]),
+    remove_attachments: z
+      .array(text.max(120))
+      .max(20)
+      .default([])
+      .describe("Explicit delete list, honoured on update only: names of attachments already on disk that must leave the document. They are moved to .trash, not unlinked. An attachment that is not named here is kept even when this call sends no attachments at all"),
     update: z.string().optional().describe("Path of an existing document (relative to the knowledge root, as returned by search_knowledge) to replace. Required when the title already exists"),
   })
   .strict();
@@ -125,7 +151,7 @@ export const searchSchema = z
 
 export const pathSchema = z
   .object({
-    path: text.max(300).describe("Document path relative to the knowledge root, exactly as returned by search_knowledge or capture_knowledge, e.g. docs/case/20261212-x5-camera-drop-a1b2c3.md"),
+    path: text.max(300).describe("Document path relative to the knowledge root, exactly as returned by search_knowledge or capture_knowledge, e.g. docs/case/20261212-x5-camera-drop-a1b2c3.md. CAPTURE.md and CAPTURE/<file>.md are also readable: they return the working notes of the capture log"),
   })
   .strict();
 

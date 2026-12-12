@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -201,6 +201,89 @@ describe("knowledge tools through MCP", () => {
       const outside = await client.callTool({ name: "get_knowledge", arguments: { path: "../../etc/passwd" } });
       expect(outside.isError).toBe(true);
       expect(data(outside).error.code).toBe("invalid_input");
+    } finally { await close(); }
+  });
+
+  it("states the two-tier rule where the call site actually reads it", async () => {
+    const { client, close } = await connect();
+    try {
+      const tools = (await client.listTools()).tools;
+      const capture = tools.find((tool) => tool.name === "capture_knowledge")?.description ?? "";
+      const instructions = client.getInstructions() ?? "";
+      // The full document is the default once the session has the material for
+      // it, and the threshold is mechanical rather than a judgement call.
+      for (const text of [capture, instructions]) {
+        expect(text).toContain("any two of a copyable command, command output, a failed branch and a decision rule");
+        expect(text).toContain("body");
+        expect(text).toContain("verified_scope");
+        expect(text).toContain("record_paths");
+      }
+      expect(capture).toContain("remove_attachments");
+      expect(KNOWLEDGE_NUDGE).toContain("body");
+    } finally { await close(); }
+  });
+
+  it("archives a full document with a verbatim body and names the gaps once", async () => {
+    const { client, root, close } = await connect();
+    try {
+      const body = [
+        "## 判定顺序",
+        "",
+        "| 现象 | 走哪条 |",
+        "|---|---|",
+        "| 帧率低 | 采集侧 |",
+        "",
+        "```sh",
+        "v4l2-ctl --stream-mmap",
+        "```",
+      ].join("\n");
+      const captured = data(await client.callTool({
+        name: "capture_knowledge",
+        arguments: { ...document, steps: [], pitfalls: [], evidence: undefined, body },
+      }));
+      expect(captured.gaps).toEqual(["验证范围", "原始记录"]);
+      const stored = readFileSync(join(root, captured.path), "utf8");
+      expect(stored).toContain(body);
+      expect(stored).toContain("> 未记录：验证范围、原始记录");
+      expect(captured.status_downgraded).toBeUndefined();
+
+      const read = data(await client.callTool({ name: "get_knowledge", arguments: { path: captured.path } }));
+      expect(read.body).toContain("## 判定顺序");
+      expect(read.orphan_files).toEqual([]);
+    } finally { await close(); }
+  });
+
+  it("downgrades a verified capture without evidence instead of refusing it", async () => {
+    const { client, close } = await connect();
+    try {
+      const captured = data(await client.callTool({
+        name: "capture_knowledge",
+        arguments: { ...document, steps: [], pitfalls: [], evidence: undefined },
+      }));
+      expect(captured.status).toBe("unverified");
+      expect(captured.status_downgraded).toEqual({ from: "verified", to: "unverified", reason: "no_evidence" });
+      const read = data(await client.callTool({ name: "get_knowledge", arguments: { path: captured.path } }));
+      expect(read.front_matter.status).toBe("unverified");
+    } finally { await close(); }
+  });
+
+  it("reads the capture notes and refuses to delete them", async () => {
+    const { client, close } = await connect();
+    try {
+      await client.callTool({ name: "note_capture", arguments: { label: "事实", content: "v4l2-ctl 输出 18fps，日志 /data/logs/camera.log" } });
+      const notes = data(await client.callTool({ name: "get_knowledge", arguments: { path: "CAPTURE.md" } }));
+      expect(notes.kind).toBe("notes");
+      expect(notes.entries).toHaveLength(1);
+      expect(notes.entries[0].label).toBe("事实");
+
+      const captured = data(await client.callTool({ name: "capture_knowledge", arguments: document }));
+      expect(captured.notes.paths).toContain("CAPTURE.md");
+      expect(captured.notes.entries).toBe(1);
+      // Notes are not documents: they are neither indexed nor removable.
+      expect(data(await client.callTool({ name: "search_knowledge", arguments: { query: "v4l2-ctl 输出" } })).hits.every((hit: { path: string }) => hit.path.startsWith("docs/"))).toBe(true);
+      const removed = await client.callTool({ name: "remove_knowledge", arguments: { path: "CAPTURE.md" } });
+      expect(removed.isError).toBe(true);
+      expect(data(removed).error.code).toBe("invalid_input");
     } finally { await close(); }
   });
 
