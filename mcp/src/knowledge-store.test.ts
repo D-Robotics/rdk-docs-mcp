@@ -49,6 +49,39 @@ const FULL_BODY = [
   "期望输出：30fps。低于 30 就是采集侧。",
 ].join("\n");
 
+/** Every section the full-document spec names, under its canonical heading. */
+const COMPLETE_BODY = [
+  "## 决策与判定顺序",
+  "",
+  "先看采集侧，再看推理侧。",
+  "",
+  "## 命令与期望输出",
+  "",
+  "```sh",
+  "probe --run",
+  "```",
+  "",
+  "期望输出：OK。",
+  "",
+  "## 误判反例",
+  "",
+  "有人把推理侧超时当成采集侧掉帧。",
+  "",
+  "## 理由与注意",
+  "",
+  "不先分离两侧，后面所有数字都读不出意义。",
+  "",
+  "## 兜底与局限",
+  "",
+  "主路径走不通时退回上一版固件。",
+  "",
+  "## 故障速查",
+  "",
+  "不适用。",
+].join("\n");
+
+const SECTION_LABELS = ["决策与判定顺序", "命令与期望输出", "误判反例", "理由与注意", "兜底与局限", "故障速查"];
+
 function codeOf(run: () => unknown): string {
   try {
     run();
@@ -104,12 +137,9 @@ describe("knowledge store", () => {
     expect(document).not.toContain("## 步骤");
     expect(document).not.toContain("## 坑");
     expect(result.missing).toEqual(["steps", "pitfalls", "evidence"]);
-    expect(result.gaps).toEqual(["步骤", "坑", "证据"]);
-    expect(result.gap_fixes).toEqual([
-      "把跑过的命令连同期望输出写进 body",
-      "写清谁在什么时候把什么判错了",
-      "贴实测输出原文，或给出数据／日志路径",
-    ]);
+    expect(result.gaps.map((gap: { label: string }) => gap.label)).toEqual(["步骤", "坑", "证据"]);
+    expect(result.gaps.map((gap: { key: string }) => gap.key)).toEqual(["steps", "pitfalls", "evidence"]);
+    expect(result.gaps[0].how).toContain("body");
     expect(result.report).toContain("未记录 steps、pitfalls、evidence");
     expect(knowledge.documentForUpload(result.path as string).body).toContain("> 未记录：步骤、坑、证据");
   });
@@ -301,10 +331,11 @@ describe("knowledge store", () => {
     expect(document).toContain("## 原始记录\n\n- CAPTURE.md\n- /data/logs/camera.log");
     expect(document.indexOf("## 坑")).toBeLessThan(document.indexOf("## 判定顺序"));
     expect(document.indexOf("## 判定顺序")).toBeLessThan(document.indexOf("## 原始记录"));
-    // Nothing is missing, so nothing is named.
-    expect(result.gaps).toEqual([]);
+    // The synonym 判定顺序 counts as 决策与判定顺序; the five sections this body
+    // has no heading for are named, and the fields are already there.
+    expect(result.gaps.map((gap: { label: string }) => gap.label)).toEqual(SECTION_LABELS.slice(1));
     expect(result.missing).toBeUndefined();
-    expect(document).not.toContain("未记录");
+    expect(document).toContain(`> 未记录：${SECTION_LABELS.slice(1).join("、")}`);
   });
 
   it("keeps a document without a body byte-identical to the 0.6.0 shape", () => {
@@ -362,16 +393,18 @@ describe("knowledge store", () => {
         body: "## 现象\n\n掉帧。\n\n## 处理\n\n换线。",
       }),
     );
-    expect(thin.gaps).toEqual(["验证范围", "原始记录", "可复制命令"]);
-    expect(thin.gap_fixes).toHaveLength(3);
+    // The eight items of the full-document spec: two fields and six sections.
+    expect(thin.gaps.map((gap: { label: string }) => gap.label)).toEqual(["验证范围", "原始记录", ...SECTION_LABELS]);
+    expect(thin.gaps.every((gap: { how: string }) => gap.how.length > 0)).toBe(true);
+    const line = `> 未记录：验证范围、原始记录、${SECTION_LABELS.join("、")}`;
     const stored = readFileSync(join(knowledge.root, thin.path as string), "utf8");
-    expect(stored).toContain("> 未记录：验证范围、原始记录、可复制命令");
-    expect(knowledge.documentForUpload(thin.path as string).body).toContain("> 未记录：验证范围、原始记录、可复制命令");
+    expect(stored).toContain(line);
+    expect(knowledge.documentForUpload(thin.path as string).body).toContain(line);
 
     const full = knowledge.capture(
       content({
         title: "无缺口的一篇",
-        body: FULL_BODY,
+        body: COMPLETE_BODY,
         verified_scope: "采集侧已实测。",
         record_paths: ["CAPTURE.md"],
       }),
@@ -380,6 +413,74 @@ describe("knowledge store", () => {
     const fullDocument = readFileSync(join(knowledge.root, full.path as string), "utf8");
     expect(fullDocument).not.toContain("未记录");
     expect(knowledge.documentForUpload(full.path as string).body).not.toContain("未记录");
+  });
+
+  it("counts a section by its heading, accepts the synonyms and honours 不适用", () => {
+    const knowledge = store();
+    const result = knowledge.capture(
+      content({
+        title: "同义词与不适用",
+        body: [
+          "## 何时用哪条",
+          "",
+          "先看 A，再看 B。",
+          "",
+          "## 命令与判据",
+          "",
+          "```sh",
+          "probe --run",
+          "```",
+          "",
+          "## 常见误判",
+          "",
+          "把 B 当成 A。",
+          "",
+          "## 注意事项",
+          "",
+          "不照做会读错数。",
+          "",
+          "## 局限与边界",
+          "",
+          "换板子不成立。",
+          "",
+          "## 排错",
+          "",
+          "本文不涉及。",
+        ].join("\n"),
+        verified_scope: "A 已实测。",
+        record_paths: ["CAPTURE.md"],
+      }),
+    );
+    // Every section is present under a synonym, and a section that says 不适用
+    // is satisfied rather than reported for ever.
+    expect(result.gaps).toEqual([]);
+    // A word inside a fenced block is not a heading.
+    const commented = knowledge.capture(
+      content({
+        title: "代码块里的注释",
+        body: ["## 决策与判定顺序", "", "```sh", "# 故障速查", "probe --run", "```"].join("\n"),
+        verified_scope: "A 已实测。",
+        record_paths: ["CAPTURE.md"],
+      }),
+    );
+    expect(commented.gaps.map((gap: { label: string }) => gap.label)).toEqual(SECTION_LABELS.slice(1));
+  });
+
+  it("counts the markers the body still carries", () => {
+    const knowledge = store();
+    const marked = knowledge.capture(
+      content({
+        title: "正文还带着补字标记",
+        body: `${COMPLETE_BODY}\n\n内核版本 [补：]，另一处 [补：]。`,
+        verified_scope: "A 已实测。",
+        record_paths: ["CAPTURE.md"],
+      }),
+    );
+    expect(marked.body_gaps).toBe(2);
+    const clean = knowledge.capture(
+      content({ title: "正文没有标记", body: COMPLETE_BODY, verified_scope: "A 已实测。", record_paths: ["CAPTURE.md"] }),
+    );
+    expect(clean.body_gaps).toBeUndefined();
   });
 
   it("refuses a credential in the body or the scope statement", () => {

@@ -1021,6 +1021,34 @@ describe("bundled knowledge-capture Skill", () => {
     }
   });
 
+  it("states the full-document spec, the write-back loop and the blind-read checklist", () => {
+    const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "knowledge-capture", "SKILL.md");
+    const body = readFileSync(path, "utf8");
+    // The eight items of the full document: two fields and six named sections.
+    for (const section of ["## 决策与判定顺序", "## 命令与期望输出", "## 误判反例", "## 理由与注意", "## 兜底与局限", "## 故障速查"]) {
+      expect(body).toContain(section);
+    }
+    expect(body).toContain("verified_scope");
+    expect(body).toContain("record_paths");
+    // A section that does not apply is written as 不适用, not dropped, so a
+    // short document is not nagged for ever.
+    expect(body).toContain("不适用");
+    expect(body).toContain("key, label, how");
+    // Archiving is not the last step: the gaps come back with a fix and the
+    // model is told to fill what it can right away.
+    expect(body).toContain("立刻读回执的 `gaps`");
+    expect(body).toContain("补不了的保留 `[补：]`");
+    // The blind-read questions and the item that answers each one.
+    for (const question of ["适用条件是什么", "第一步做什么", "怎么算成功", "什么时候该停", "哪句话不可信"]) {
+      expect(body).toContain(question);
+    }
+    // The Skill states requirements only: no sample command, output, board or
+    // version may leak into it and be mistaken for a template.
+    for (const sample of ["v4l2-ctl", "RDK X5", "Ubuntu 22.04", "TROS"]) {
+      expect(body).not.toContain(sample);
+    }
+  });
+
   it("states a low bar and a full-document default instead of a judgement gate", () => {
     const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "knowledge-capture", "SKILL.md");
     const body = readFileSync(path, "utf8");

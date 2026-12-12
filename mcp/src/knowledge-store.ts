@@ -161,17 +161,73 @@ function fieldTexts(content: CaptureContent): Array<[string, string]> {
   ];
 }
 
-const FIELD_LABELS: Record<string, string> = { steps: "步骤", pitfalls: "坑", evidence: "证据" };
+/**
+ * One gap the server can decide on its own. This table drives the detection,
+ * the gap line in the document, the receipt and the uploaded body at once, so
+ * the three can never drift apart in wording.
+ */
+export type GapSpec = { key: string; label: string; how: string };
 
-/** What to do about each gap, in the same order and wording as the gap itself. */
-const GAP_FIXES: Record<string, string> = {
-  步骤: "把跑过的命令连同期望输出写进 body",
-  坑: "写清谁在什么时候把什么判错了",
-  证据: "贴实测输出原文，或给出数据／日志路径",
-  验证范围: "补 verified_scope：哪条路径已实测、哪条未验证",
-  原始记录: "补 record_paths：会话笔记、日志、数据落点",
-  可复制命令: "把关键命令放进围栏代码块",
+/** The gaps of a document that has no body: the structured fields it left out. */
+const FIELD_GAPS: Record<string, GapSpec> = {
+  steps: { key: "steps", label: "步骤", how: "把跑过的命令连同期望输出写进 body" },
+  pitfalls: { key: "pitfalls", label: "坑", how: "写清谁在什么时候把什么判错了" },
+  evidence: { key: "evidence", label: "证据", how: "贴实测输出原文，或给出数据／日志路径" },
+  verified_scope: { key: "verified_scope", label: "验证范围", how: "补 verified_scope：哪条路径已实测、哪条未验证" },
+  record_paths: { key: "record_paths", label: "原始记录", how: "补 record_paths：会话笔记、日志、数据落点" },
 };
+
+/**
+ * The six sections a full document carries, with the canonical heading and the
+ * wordings that count as the same section. Detection is a plain `includes` on
+ * the heading text — no semantic matching, so the answer is deterministic. A
+ * section that exists and says 不适用 is satisfied: a short document that has
+ * no failure mode to look up must not be nagged for ever.
+ */
+const BODY_SECTIONS: Array<GapSpec & { names: string[] }> = [
+  {
+    key: "decision_order",
+    label: "决策与判定顺序",
+    how: "在 body 加一节「## 决策与判定顺序」：先看什么、再看什么、什么条件走哪条",
+    names: ["决策与判定顺序", "判定顺序", "何时用哪条"],
+  },
+  {
+    key: "command_output",
+    label: "命令与期望输出",
+    how: "在 body 加一节「## 命令与期望输出」：每条命令跑完应该输出什么、输出不对意味着什么",
+    names: ["命令与期望输出", "命令与判据", "验证命令"],
+  },
+  {
+    key: "misjudgement",
+    label: "误判反例",
+    how: "在 body 加一节「## 误判反例」：谁在什么时候把什么判错了、错在哪",
+    names: ["误判反例", "常见误判", "反例"],
+  },
+  {
+    key: "reasons",
+    label: "理由与注意",
+    how: "在 body 加一节「## 理由与注意」：关键步骤为什么不能省、不照做会怎样",
+    names: ["理由与注意", "注意事项", "为什么"],
+  },
+  {
+    key: "fallback",
+    label: "兜底与局限",
+    how: "在 body 加一节「## 兜底与局限」：主路径走不通怎么办、这套做法何时不成立",
+    names: ["兜底与局限", "局限与边界", "何时该停"],
+  },
+  {
+    key: "troubleshooting",
+    label: "故障速查",
+    how: "在 body 加一节「## 故障速查」：现象 → 原因 → 处理；这篇确实没有可查的故障就写「不适用」",
+    names: ["故障速查", "排错", "常见故障"],
+  },
+];
+
+/** Headings of a body, with fenced code removed so a shell comment is not a heading. */
+function bodyHeadings(body: string): string[] {
+  const withoutCode = body.replace(/```[\s\S]*?```/g, "\n");
+  return [...withoutCode.matchAll(/^#{1,6}[ \t]+(.+)$/gm)].map((match) => match[1].trim());
+}
 
 /**
  * Which of the fields a reader needs to act on are absent. A free-form body
@@ -187,18 +243,26 @@ export function missingFields(content: CaptureContent): string[] {
 }
 
 /**
- * The gaps named in the document, in the receipt and in the uploaded body —
- * one source, one wording. Without a body these are the missing fields; with a
- * body they are the structural gaps the server can decide on its own: no scope
- * statement, no raw record path, no copyable command.
+ * The gaps named in the document, in the receipt and in the uploaded body.
+ * Without a body these are the missing fields; with a body they are the eight
+ * items of the full-document spec: the two fields and the six sections.
  */
-export function gapFields(content: CaptureContent): string[] {
-  if (!content.body) return missingFields(content).map((field) => FIELD_LABELS[field] ?? field);
-  const gaps: string[] = [];
-  if (!content.verified_scope) gaps.push("验证范围");
-  if ((content.record_paths ?? []).length === 0) gaps.push("原始记录");
-  if (!/```/.test(content.body)) gaps.push("可复制命令");
+export function gapFields(content: CaptureContent): GapSpec[] {
+  if (!content.body) return missingFields(content).map((field) => FIELD_GAPS[field]);
+  const gaps: GapSpec[] = [];
+  if (!content.verified_scope) gaps.push(FIELD_GAPS.verified_scope);
+  if ((content.record_paths ?? []).length === 0) gaps.push(FIELD_GAPS.record_paths);
+  const headings = bodyHeadings(content.body);
+  for (const section of BODY_SECTIONS) {
+    if (headings.some((heading) => section.names.some((name) => heading.includes(name)))) continue;
+    gaps.push({ key: section.key, label: section.label, how: section.how });
+  }
   return gaps;
+}
+
+/** How many places in the body still say a value has to be filled in. */
+function bodyGapCount(content: CaptureContent): number {
+  return content.body ? (content.body.match(/\[补：\]/g) ?? []).length : 0;
 }
 
 type AttachmentEntry = { name: string; purpose: string };
@@ -253,7 +317,7 @@ function renderBody(content: CaptureContent): string {
     blocks.push(`## 原始记录\n\n${content.record_paths.map((path) => `- ${path.trim()}`).join("\n")}`);
   }
   const gaps = gapFields(content);
-  if (gaps.length > 0) blocks.push(`> 未记录：${gaps.join("、")}`);
+  if (gaps.length > 0) blocks.push(`> 未记录：${gaps.map((gap) => gap.label).join("、")}`);
   return blocks.join("\n\n");
 }
 
@@ -565,10 +629,11 @@ export class KnowledgeStore {
     const index = this.rebuildIndex();
     const missing = missingFields(content);
     const gaps = gapFields(content);
+    const bodyGaps = bodyGapCount(content);
     const relativeDirectory = this.relative(directory);
     const clauses: string[] = [];
     if (missing.length > 0) clauses.push(`未记录 ${missing.join("、")}`);
-    else if (gaps.length > 0) clauses.push(`未记录 ${gaps.join("、")}`);
+    else if (gaps.length > 0) clauses.push(`未记录 ${gaps.map((gap) => gap.label).join("、")}`);
     if (verdict.downgraded) {
       clauses.push(`状态已从 ${verdict.downgraded.from} 降为 ${verdict.downgraded.to}（${verdict.downgraded.reason === "no_evidence" ? "无证据" : "含待验证标记"}）`);
     }
@@ -589,7 +654,7 @@ export class KnowledgeStore {
       updated: Boolean(content.update),
       ...(missing.length > 0 ? { missing } : {}),
       gaps,
-      gap_fixes: gaps.map((gap) => GAP_FIXES[gap] ?? "补齐这一项"),
+      ...(bodyGaps > 0 ? { body_gaps: bodyGaps } : {}),
       ...(verdict.downgraded ? { status_downgraded: verdict.downgraded } : {}),
       notes: this.notes(),
       report: `沉淀：${KIND_LABELS[content.kind]} 1 篇（${content.status}），${index.path} 已更新，共 ${index.total} 篇${clauses.length > 0 ? `；${clauses.join("；")}` : ""}`,

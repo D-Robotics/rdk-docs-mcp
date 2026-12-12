@@ -241,10 +241,16 @@ describe("knowledge tools through MCP", () => {
         name: "capture_knowledge",
         arguments: { ...document, steps: [], pitfalls: [], evidence: undefined, body },
       }));
-      expect(captured.gaps).toEqual(["验证范围", "原始记录"]);
+      // Two fields and the sections this body has no heading for; 判定顺序 is a
+      // synonym of 决策与判定顺序, so that one is not reported.
+      expect(captured.gaps.map((gap: { label: string }) => gap.label)).toEqual([
+        "验证范围", "原始记录", "命令与期望输出", "误判反例", "理由与注意", "兜底与局限", "故障速查",
+      ]);
+      expect(captured.gaps[0]).toMatchObject({ key: "verified_scope" });
+      expect(typeof captured.gaps[0].how).toBe("string");
       const stored = readFileSync(join(root, captured.path), "utf8");
       expect(stored).toContain(body);
-      expect(stored).toContain("> 未记录：验证范围、原始记录");
+      expect(stored).toContain("> 未记录：验证范围、原始记录、命令与期望输出、误判反例、理由与注意、兜底与局限、故障速查");
       expect(captured.status_downgraded).toBeUndefined();
 
       const read = data(await client.callTool({ name: "get_knowledge", arguments: { path: captured.path } }));
