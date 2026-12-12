@@ -24,7 +24,10 @@ import {
  */
 
 export const DOCS_DIR = "docs";
-export const INDEX_FILE = join(DOCS_DIR, "INDEX.md");
+// A literal, not join(): this string is returned to the model as the document
+// path, and a backslash from a Windows build is not a path the model can pass
+// back. join(this.root, INDEX_FILE) still resolves on Windows.
+export const INDEX_FILE = `${DOCS_DIR}/INDEX.md`;
 export const CAPTURE_FILE = "CAPTURE.md";
 const MIN_BODY_CHARS = 40;
 const MAX_ATTACHMENT_BYTES = 1_000_000;

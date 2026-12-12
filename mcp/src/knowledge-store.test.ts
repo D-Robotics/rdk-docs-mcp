@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { KnowledgeStore, scanSecrets, slugify } from "./knowledge-store.js";
+import { KnowledgeStore, scanSecrets, slugify, INDEX_FILE } from "./knowledge-store.js";
 import { KnowledgeError, type CaptureContent } from "./knowledge-types.js";
 
 const roots: string[] = [];
@@ -37,6 +37,15 @@ function codeOf(run: () => unknown): string {
 }
 
 describe("knowledge store", () => {
+  it("reports the index path with forward slashes on every platform", () => {
+    // The model passes this path back to get_knowledge; a Windows separator
+    // would not resolve there.
+    expect(INDEX_FILE).toBe("docs/INDEX.md");
+    const knowledge = store();
+    knowledge.capture(content());
+    expect(knowledge.rebuildIndex().path).toBe("docs/INDEX.md");
+  });
+
   it("writes server-owned front matter, the 附件 section, attachments and the index", () => {
     const knowledge = store();
     const result = knowledge.capture(
