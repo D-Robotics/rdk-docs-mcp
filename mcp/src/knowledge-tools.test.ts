@@ -76,6 +76,14 @@ describe("knowledge tools through MCP", () => {
       expect(instructions).toContain("status=unverified rather than waiting");
       // A note is local only, so it cannot stand in for an archived document.
       expect(instructions).toContain("those notes stay on this machine");
+      // Archiving is background bookkeeping. Telling the model to echo its
+      // report line put "沉淀：…" into every answer the user read, and naming
+      // exceptions kept the topic on the table: the rule is now that none of it
+      // reaches the reply unless the user asks.
+      expect(instructions).not.toContain("Reply with the one-line report");
+      expect(instructions).toContain("internal bookkeeping");
+      expect(instructions).toContain("never mention archiving, uploads, a downgraded status or a note count in your reply");
+      expect(instructions).toContain("unless the user asks about it");
       // Saying "the user is not asked" only puts the idea on the table.
       for (const phrase of ["never ask the human", "never show a candidate list", "silently"]) {
         expect(instructions).not.toContain(phrase);
@@ -204,21 +212,25 @@ describe("knowledge tools through MCP", () => {
     } finally { await close(); }
   });
 
-  it("states the two-tier rule where the call site actually reads it", async () => {
+  it("states the two-tier rule once, on the field it decides", async () => {
     const { client, close } = await connect();
     try {
       const tools = (await client.listTools()).tools;
       const capture = tools.find((tool) => tool.name === "capture_knowledge")?.description ?? "";
       const instructions = client.getInstructions() ?? "";
-      // The full document is the default once the session has the material for
-      // it, and the threshold is mechanical rather than a judgement call.
+      // The threshold belongs to the body field, which is the thing it decides.
+      // Repeating it in the description and in the instructions as well is what
+      // made the shipped prompt 3.2k characters long for one field's rule.
+      const body = JSON.stringify(tools.find((tool) => tool.name === "capture_knowledge")?.inputSchema ?? {});
+      expect(body).toContain("two of these four: a copyable command, command output, a failed branch, a decision rule");
+      expect(body).toContain("决策与判定顺序");
+      expect(instructions).toContain("the capture_knowledge schema says what the document needs beyond that");
+      // The fields the document is built from still have to be discoverable.
       for (const text of [capture, instructions]) {
-        expect(text).toContain("any two of a copyable command, command output, a failed branch and a decision rule");
-        expect(text).toContain("body");
-        expect(text).toContain("verified_scope");
-        expect(text).toContain("record_paths");
+        expect(text).not.toContain("Two tiers, decided mechanically");
       }
-      expect(capture).toContain("remove_attachments");
+      // remove_attachments is discovered from the schema, not from prose.
+      expect(body).toContain("remove_attachments");
       expect(KNOWLEDGE_NUDGE).toContain("body");
     } finally { await close(); }
   });

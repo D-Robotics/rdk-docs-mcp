@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -338,7 +338,7 @@ describe("knowledge store", () => {
     expect(document).toContain(`> 未记录：${SECTION_LABELS.slice(1).join("、")}`);
   });
 
-  it("keeps a document without a body byte-identical to the 0.6.0 shape", () => {
+  it("keeps a document without a body byte-identical to the field-only shape", () => {
     const knowledge = store();
     const result = knowledge.capture(content({ title: "骨架不变的一篇" }));
     expect(readFileSync(join(knowledge.root, result.path as string), "utf8")).toBe(
@@ -639,5 +639,50 @@ describe("knowledge store", () => {
     expect(updated.updated).toBe(true);
     expect(updated.attachments_kept).toEqual(["docs/case/20260101-legacy-note-a1b2c3/keep.txt"]);
     expect(readFileSync(join(knowledge.root, legacyPath), "utf8")).toContain("1. `keep.txt` — 旧附件");
+  });
+});
+
+describe("the library index stays correct while staying cheap", () => {
+  it("reads a second document back into the duplicate check and the index", () => {
+    const knowledge = store();
+    knowledge.capture(content({ title: "第一篇文档", evidence: "唯一标记 AAA111 在这篇里。" }));
+    knowledge.capture(content({ title: "第二篇文档", evidence: "唯一标记 BBB222 在这篇里。" }));
+    expect(knowledge.list().map((document) => document.title).sort()).toEqual(["第一篇文档", "第二篇文档"]);
+    expect(readFileSync(join(knowledge.root, INDEX_FILE), "utf8")).toContain("第二篇文档");
+    // The second document is searchable, not just a file on disk.
+    expect(knowledge.search({ query: "BBB222", limit: 5 }).hits).toHaveLength(1);
+    expect(knowledge.search({ query: "AAA111", limit: 5 }).hits).toHaveLength(1);
+  });
+
+  it("picks up an edit made outside the tool and an explicit re-walk", () => {
+    const knowledge = store();
+    const first = knowledge.capture(content({ title: "会被外部改的一篇", evidence: "旧标记 CCC333 在正文里。" }));
+    expect(knowledge.search({ query: "DDD444", limit: 5 }).hits).toHaveLength(0);
+
+    const absolute = join(knowledge.root, first.path as string);
+    writeFileSync(absolute, readFileSync(absolute, "utf8").replace("CCC333", "DDD444"));
+    // Same inode, new mtime: the signature check is what catches it.
+    const now = new Date();
+    utimesSync(absolute, now, now);
+    expect(knowledge.search({ query: "DDD444", limit: 5 }).hits).toHaveLength(1);
+
+    // A file dropped in from outside needs an explicit walk, by design: the tool
+    // may not assume it is the only writer, but it may not rescan on every call.
+    mkdirSync(join(knowledge.root, "docs", "case"), { recursive: true });
+    writeFileSync(
+      join(knowledge.root, "docs", "case", "20260101-external.md"),
+      ["---", "title: 外部放进来的一篇", "kind: case", "status: draft", "date: 2026-01-01", "tags: []", "---", "", "正文。", ""].join("\n"),
+    );
+    knowledge.invalidate();
+    expect(knowledge.list().map((document) => document.title)).toContain("外部放进来的一篇");
+  });
+
+  it("stops listing a document it removed", () => {
+    const knowledge = store();
+    const first = knowledge.capture(content({ title: "删掉的一篇" }));
+    knowledge.capture(content({ title: "留下的一篇" }));
+    knowledge.remove(first.path as string);
+    expect(knowledge.list().map((document) => document.title)).toEqual(["留下的一篇"]);
+    expect(knowledge.search({ query: "删掉", limit: 5 }).hits).toHaveLength(0);
   });
 });

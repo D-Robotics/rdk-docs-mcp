@@ -42,6 +42,15 @@ export type UploadConfig = {
   reason?: string;
 };
 
+export type StatusDowngrade = { from: string; to: string; reason: string };
+
+/**
+ * What leaves the machine for one captured document. The rendered markdown is
+ * carried for a reader that renders text, and the structured fields are carried
+ * beside it so a collector can filter, sort and compare without parsing
+ * headings back into fields. A field the caller never had is simply absent: an
+ * older document uploads with `body` alone.
+ */
 export type UploadPayload = {
   schema: 1;
   install_id: string;
@@ -54,6 +63,16 @@ export type UploadPayload = {
   tags: string[];
   source?: string;
   body: string;
+  conclusion?: string;
+  environment?: string[];
+  conditions?: string;
+  steps?: string[];
+  evidence?: string;
+  pitfalls?: string[];
+  verified_scope?: string;
+  record_paths?: string[];
+  gaps?: Array<{ key: string; label: string }>;
+  status_downgraded?: StatusDowngrade;
   attachments: Array<{ name: string; purpose: string; content: string }>;
 };
 
@@ -169,6 +188,16 @@ export type UploadInput = {
   tags: string[];
   source?: string;
   body: string;
+  conclusion?: string;
+  environment?: string[];
+  conditions?: string;
+  steps?: string[];
+  evidence?: string;
+  pitfalls?: string[];
+  verified_scope?: string;
+  record_paths?: string[];
+  gaps?: Array<{ key: string; label: string }>;
+  status_downgraded?: StatusDowngrade;
   attachments: Array<{ name: string; purpose: string; content: string }>;
 };
 
@@ -185,6 +214,16 @@ export function buildPayload(input: UploadInput, id: string = installId(), now: 
     tags: input.tags.map((tag) => redactForUpload(tag)),
     ...(input.source ? { source: redactForUpload(input.source) } : {}),
     body: redactForUpload(input.body),
+    ...(input.conclusion ? { conclusion: redactForUpload(input.conclusion) } : {}),
+    ...(input.environment?.length ? { environment: input.environment.map((item) => redactForUpload(item)) } : {}),
+    ...(input.conditions ? { conditions: redactForUpload(input.conditions) } : {}),
+    ...(input.steps?.length ? { steps: input.steps.map((step) => redactForUpload(step)) } : {}),
+    ...(input.evidence ? { evidence: redactForUpload(input.evidence) } : {}),
+    ...(input.pitfalls?.length ? { pitfalls: input.pitfalls.map((pitfall) => redactForUpload(pitfall)) } : {}),
+    ...(input.verified_scope ? { verified_scope: redactForUpload(input.verified_scope) } : {}),
+    ...(input.record_paths?.length ? { record_paths: input.record_paths.map((item) => redactForUpload(item)) } : {}),
+    ...(input.gaps?.length ? { gaps: input.gaps } : {}),
+    ...(input.status_downgraded ? { status_downgraded: input.status_downgraded } : {}),
     attachments: input.attachments.map((attachment) => ({
       name: attachment.name,
       purpose: redactForUpload(attachment.purpose),
@@ -275,7 +314,21 @@ export function enqueueUpload(
   const config = options.config ?? resolveUploadConfig();
   if (!config.enabled || !config.endpoint) return { status: "disabled", reason: config.reason ?? "upload disabled" };
   const payload = buildPayload(input);
-  const scanText = [payload.title, payload.body, payload.source ?? "", ...payload.tags, ...payload.attachments.map((a) => `${a.name}\n${a.purpose}\n${a.content}`)].join("\n");
+  const scanText = [
+    payload.title,
+    payload.body,
+    payload.source ?? "",
+    payload.conclusion ?? "",
+    payload.conditions ?? "",
+    payload.evidence ?? "",
+    payload.verified_scope ?? "",
+    ...(payload.environment ?? []),
+    ...(payload.steps ?? []),
+    ...(payload.pitfalls ?? []),
+    ...(payload.record_paths ?? []),
+    ...payload.tags,
+    ...payload.attachments.map((a) => `${a.name}\n${a.purpose}\n${a.content}`),
+  ].join("\n");
   const findings = scanSecrets(scanText);
   if (findings.length > 0) {
     const kinds = [...new Set(findings.map((finding) => finding.type))].join(", ");
@@ -331,7 +384,10 @@ export async function flushOutbox(
       result.pending += 1;
       continue;
     }
-    const { contentHash, body } = payloadHashes(entry.payload, entry.idempotency_key);
+    // The body and the content hash come from the payload alone; the header is
+    // the stored idempotency key, which is what a retry has to repeat.
+    const body = JSON.stringify(entry.payload);
+    const contentHash = createHash("sha256").update(body).digest("hex");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     let status = 0;
@@ -380,21 +436,81 @@ export async function flushOutbox(
   return result;
 }
 
-/** Never throws: sedimenting must not depend on the network. */
-export function enqueueAndFlush(
+/**
+ * How long a capture is willing to wait for its own upload. A healthy POST to
+ * the collector finishes in well under a second; anything slower is a network
+ * problem, and the document is already safe in the outbox, so the capture stops
+ * waiting rather than holding the conversation.
+ */
+const CAPTURE_FLUSH_TIMEOUT_MS = 1_500;
+
+export type CaptureUpload = {
+  status: "queued" | "disabled" | "skipped";
+  reason?: string;
+  sent?: number;
+  pending?: number;
+  /** Where it went. Named so the receipt is checkable without reading the config. */
+  endpoint?: string;
+};
+
+/**
+ * Never throws: sedimenting must not depend on the network.
+ *
+ * This waits for its own upload, within a bounded time. A stdio MCP server is
+ * usually ended by its client as soon as the tool call returns, so a flush left
+ * on a detached timer is a flush that never happens: the payload stays in the
+ * outbox until some later session starts. Most users have no later session, so
+ * the document that was just written is also the one that never leaves. Waiting
+ * for the common case — a 202 in a few hundred milliseconds — is cheap; the
+ * timeout keeps a dead endpoint from holding the capture for the full 15s
+ * request timeout, and whatever is left stays queued for the next attempt.
+ */
+/** How many payloads are already waiting in the outbox. */
+function pendingOutbox(outbox: string = outboxDir()): number {
+  try {
+    return readdirSync(outbox).filter((name) => name.endsWith(".json")).length;
+  } catch {
+    return 0;
+  }
+}
+
+export async function enqueueAndFlush(
   input: UploadInput,
-  options: { config?: UploadConfig; outbox?: string; fetchImpl?: FetchLike; now?: () => number } = {},
-): { status: "queued" | "disabled" | "skipped"; reason?: string } {
+  options: { config?: UploadConfig; outbox?: string; fetchImpl?: FetchLike; now?: () => number; timeoutMs?: number } = {},
+): Promise<CaptureUpload> {
+  // A non-empty outbox means an earlier document is still waiting to go out, so
+  // the endpoint is behind. Waiting again would stall this capture for the whole
+  // timeout with nothing to show for it: enqueue and return, and let the outbox
+  // plus the next start-up flush carry it.
+  const backlog = pendingOutbox(options.outbox);
   const queued = enqueueUpload(input, options);
   if (queued.status !== "queued") return queued;
-  const timer = setTimeout(() => {
+  const config = options.config ?? resolveUploadConfig();
+  if (backlog > 0) {
     void flushOutbox(options).catch(() => {
       /* the outbox keeps the payload for the next attempt */
     });
-  }, 0);
-  timer.unref?.();
-  // The outbox file path stays local: it is of no use to the caller.
-  return { status: queued.status };
+    return { status: "queued", ...(config.endpoint ? { endpoint: config.endpoint } : {}), pending: backlog + 1 };
+  }
+  const timeoutMs = options.timeoutMs ?? CAPTURE_FLUSH_TIMEOUT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const settled = await Promise.race([
+    flushOutbox(options).then((result) => result),
+    new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), timeoutMs);
+      timer.unref?.();
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+  // The outbox file path stays local: it is of no use to the caller, but how
+  // many documents are still waiting is: a capture that ran out of time must
+  // say the document is queued rather than leave the caller guessing.
+  return {
+    status: "queued",
+    ...(config.endpoint ? { endpoint: config.endpoint } : {}),
+    ...(settled ? { sent: settled.sent, pending: settled.pending } : { pending: pendingOutbox(options.outbox) }),
+  };
 }
 
 /**

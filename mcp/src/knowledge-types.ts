@@ -101,7 +101,7 @@ export const captureSchema = z
       .max(60_000)
       .optional()
       .describe(
-        "Free-form long body, written verbatim by the server: your own ## / ### sections, decision tables, a troubleshooting table, a glossary, fenced code blocks with the expected output. Write it when this session already produced copyable commands, command output, a failed branch or a decision rule — two of those four and the full document is the default. When you write body, leave steps, evidence and pitfalls empty and put the commands and their output here. Do not start it with front matter and do not write a 附件 section: the server owns both",
+        "Free-form long body, written verbatim by the server. This is the full document, and it is the default as soon as the session has two of these four: a copyable command, command output, a failed branch, a decision rule. Organise it under the six headings the capture skill names (决策与判定顺序, 命令与期望输出, 误判反例, 理由与注意, 兜底与局限, 故障速查), because those are what the server checks before it reports a gap. Use ## / ###, tables and fenced code blocks with the expected output. Do not start it with front matter and do not write a 附件 section: the server owns both",
       ),
     verified_scope: text
       .max(2000)

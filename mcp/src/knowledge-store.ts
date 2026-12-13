@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { prepareLexical } from "./lexical.js";
@@ -31,11 +31,14 @@ export const DOCS_DIR = "docs";
 export const INDEX_FILE = `${DOCS_DIR}/INDEX.md`;
 export const CAPTURE_FILE = "CAPTURE.md";
 export const CAPTURE_DIR = "CAPTURE";
+/** The structured record that sits beside a rendered document, in its attachment directory. */
+export const RECORD_FILE = ".capture.json";
 const MAX_ATTACHMENT_BYTES = 1_000_000;
 const SNIPPET_CHARS = 200;
 const MAX_NOTE_FILES = 5;
 const TRASH_DIR = ".trash";
 const KEPT_PURPOSE = "（此前归档，本次未更新）";
+const MAX_PENDING_NOTES = 3;
 
 export function defaultKnowledgeRoot(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.RDK_KNOWLEDGE_DIR?.trim();
@@ -57,6 +60,36 @@ export type SecretFinding = { type: string; line: number };
 
 /** Why a `verified` document was written as `unverified` instead of being refused. */
 export type StatusDowngrade = { from: KnowledgeStatus; to: KnowledgeStatus; reason: "no_evidence" | "marker" };
+
+/**
+ * The structured record stored beside a document. The rendered markdown is for
+ * a human; this file is what the upload, the receipt and the next update read,
+ * so no reader has to parse headings back into fields. It never replaces the
+ * document: if it is missing (a document written by an older version, or one a
+ * human copied in by hand) everything falls back to the markdown alone.
+ */
+export type DocumentRecord = {
+  schema: 1;
+  kind: KnowledgeKind;
+  title: string;
+  status: KnowledgeStatus;
+  date: string;
+  tags: string[];
+  source?: string;
+  conclusion: string;
+  environment: string[];
+  steps: string[];
+  pitfalls: string[];
+  record_paths: string[];
+  conditions?: string;
+  evidence?: string;
+  verified_scope?: string;
+  body: string;
+  gaps: Array<{ key: string; label: string }>;
+  status_downgraded?: StatusDowngrade;
+  /** How many confirmed notes existed when this document was written. */
+  confirmed_notes_at_capture?: number;
+};
 
 /** A path that points at the working notes rather than at an archived document. */
 function isNotePath(parts: string[]): boolean {
@@ -267,11 +300,27 @@ function bodyGapCount(content: CaptureContent): number {
 
 type AttachmentEntry = { name: string; purpose: string };
 
+/**
+ * Split the server-owned 附件 section off the body. The section is the last
+ * exact `## 附件` heading whose remainder is a table or `无` — a body may
+ * legitimately contain `## 附件说明`, and it must not be cut there.
+ */
+function splitAttachments(body: string): { main: string; section?: string } {
+  const heading = /^##[ \t]*附件[ \t]*$/gm;
+  let match: RegExpExecArray | null;
+  while ((match = heading.exec(body)) !== null) {
+    const rest = body.slice(match.index + match[0].length);
+    if (rest.split("\n").some((line) => /^\s*\d+\.\s*`/.test(line)) || /^\s*无\s*$/.test(rest.trim())) {
+      return { main: body.slice(0, match.index).trim(), section: rest };
+    }
+  }
+  return { main: body.trim() };
+}
+
 /** The 附件 table of a stored document. It is the only truth about attachments. */
 function parseAttachmentTable(body: string): AttachmentEntry[] {
-  const section = /^##\s*附件\s*$(.*)$/ms.exec(body);
   const entries: AttachmentEntry[] = [];
-  for (const line of (section?.[1] ?? "").split("\n")) {
+  for (const line of (splitAttachments(body).section ?? "").split("\n")) {
     const match = /^\s*\d+\.\s*`([^`]+)`\s*[—-]\s*(.*)$/.exec(line);
     if (!match) continue;
     entries.push({ name: match[1], purpose: match[2].trim() });
@@ -389,6 +438,86 @@ function stamp(): string {
   return `${today().replace(/-/g, "")}-${time}`;
 }
 
+/** Where the structured record of a document lives, given the document's absolute path. */
+export function recordPathFor(absolute: string): string {
+  return join(dirname(absolute), basename(absolute, ".md"), RECORD_FILE);
+}
+
+/** The record beside a document, or nothing when an older version wrote it. */
+export function readRecord(absolute: string): DocumentRecord | undefined {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(recordPathFor(absolute), "utf8"));
+    return parsed && typeof parsed === "object" && (parsed as DocumentRecord).schema === 1 ? (parsed as DocumentRecord) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What an update inherits. An omitted field means "keep what is stored"; an
+ * explicitly empty list or empty string means "clear it". Without this an
+ * update has to resend every field, which is the friction that keeps the second
+ * document of a topic from ever being written.
+ */
+export function mergeForUpdate(patch: CaptureContent, previous: CaptureContent): { content: CaptureContent; inherited: string[] } {
+  const content: CaptureContent = { ...patch };
+  const inherited: string[] = [];
+  /**
+   * An empty list or an empty string fills a field the caller did say nothing
+   * about, so it is the same as absent; a non-empty value is the caller's
+   * answer and replaces what is stored. There is no third case: to empty a
+   * field on purpose, send a value that says so.
+   */
+  const keep = <K extends keyof CaptureContent>(key: K) => {
+    const value = patch[key];
+    const blank = value == null || (Array.isArray(value) && value.length === 0) || (typeof value === "string" && value.trim() === "");
+    if (!blank) return;
+    if (previous[key] == null) return;
+    (content as Record<string, unknown>)[key as string] = previous[key];
+    inherited.push(key as string);
+  };
+  for (const key of ["conclusion", "environment", "conditions", "verified_scope", "evidence", "body", "steps", "pitfalls", "record_paths", "tags"] as const) {
+    keep(key);
+  }
+  // An empty list inheriting an empty list changes nothing; saying so only adds
+  // noise to the receipt the model reads.
+  const carried = inherited.filter((key) => {
+    const value = (content as Record<string, unknown>)[key];
+    return !(Array.isArray(value) && value.length === 0);
+  });
+  return { content, inherited: carried };
+}
+
+/**
+ * Rebuild the input shape of a stored document, so an update can inherit what
+ * the caller did not repeat. The record beside the document is authoritative; a
+ * document written by an older version has none, and then there is nothing to
+ * inherit from rather than a guess parsed out of the markdown.
+ */
+function previousContent(record: DocumentRecord | undefined, absolute: string): CaptureContent | undefined {
+  if (!record) return undefined;
+  return {
+    kind: record.kind,
+    title: record.title,
+    status: record.status,
+    conclusion: record.conclusion,
+    environment: record.environment ?? [],
+    ...(record.conditions ? { conditions: record.conditions } : {}),
+    steps: record.steps ?? [],
+    ...(record.evidence ? { evidence: record.evidence } : {}),
+    pitfalls: record.pitfalls ?? [],
+    ...(record.body ? { body: record.body } : {}),
+    ...(record.verified_scope ? { verified_scope: record.verified_scope } : {}),
+    record_paths: record.record_paths ?? [],
+    tags: record.tags ?? [],
+    ...(record.source ? { source: record.source } : {}),
+    date: record.date,
+    update: absolute,
+    attachments: [],
+    remove_attachments: [],
+  };
+}
+
 export class KnowledgeStore {
   constructor(readonly root: string = defaultKnowledgeRoot()) {}
 
@@ -412,36 +541,120 @@ export class KnowledgeStore {
     return join(DOCS_DIR, kind, `${stem}.md`);
   }
 
-  /** Every stored document, newest first. Unreadable or malformed files are skipped. */
-  list(): KnowledgeDocument[] {
+  /**
+   * Parsed documents keyed by absolute path, with the file signature they were
+   * parsed from. A capture reads the whole library three times (duplicate
+   * check, near-duplicate hint, index rebuild), so without this every archived
+   * document costs a full re-parse of everything archived before it — 79ms per
+   * capture at 1000 documents, nearly all of it re-reading unchanged files.
+   *
+   * `known` is the set of files the last walk found, in the order the index
+   * wants them. When it is populated and the caller says nothing changed on
+   * disk, `list` verifies only those files instead of walking every kind
+   * directory again; every entry is still checked against its size and mtime,
+   * so an edit in a text editor is always picked up.
+   */
+  private readonly cache = new Map<string, { signature: string; document: KnowledgeDocument }>();
+  private known: string[] = [];
+
+  /** Force the next `list` to walk the directories again. */
+  invalidate(): void {
+    this.known = [];
+  }
+
+  /**
+   * Take one document into the known set, at its directory position. A capture
+   * reads the library and then writes a document, so without this the very next
+   * `list` would answer from a set that predates the write and the document that
+   * was just archived would be missing from the duplicate check, the index and
+   * the search that follow it.
+   */
+  private register(absolute: string): void {
+    if (this.known.includes(absolute)) return;
+    const directory = dirname(absolute);
+    const siblings = this.known.filter((path) => dirname(path) === directory);
+    const after = siblings.find((path) => basename(path).localeCompare(basename(absolute)) > 0);
+    if (after) this.known.splice(this.known.indexOf(after), 0, absolute);
+    else this.known.push(absolute);
+    // The walk order groups by kind; a new file in a new kind directory has to
+    // be placed after the earlier kinds, which `push` already does.
+  }
+
+  /** Drop one document from the known set. */
+  private deregister(absolute: string): void {
+    this.known = this.known.filter((path) => path !== absolute);
+    this.cache.delete(absolute);
+  }
+
+  /**
+   * Every stored document, newest first. Unreadable or malformed files are
+   * skipped. `fresh: true` re-walks the directories; the default trusts the
+   * file set found by the last walk and only re-checks the signatures.
+   */
+  list(options: { fresh?: boolean } = {}): KnowledgeDocument[] {
+    const walk = options.fresh === true || this.known.length === 0;
     const documents: KnowledgeDocument[] = [];
-    for (const kind of KNOWLEDGE_KINDS) {
-      const directory = join(this.root, DOCS_DIR, kind);
-      if (!existsSync(directory)) continue;
-      for (const name of readdirSync(directory).sort()) {
-        if (!name.endsWith(".md") || name.startsWith(".")) continue;
-        const absolute = join(directory, name);
-        let text: string;
-        try {
-          text = readFileSync(absolute, "utf8");
-        } catch {
-          continue;
+    const seen: string[] = [];
+    const consider = (absolute: string, kind: KnowledgeKind) => {
+      seen.push(absolute);
+      let signature: string;
+      try {
+        const stat = statSync(absolute);
+        signature = `${stat.size}:${stat.mtimeMs}`;
+      } catch {
+        // A file that vanished between the walk and now is not a document.
+        return;
+      }
+      const cached = this.cache.get(absolute);
+      if (cached && cached.signature === signature) {
+        if (cached.document.kind === kind) documents.push(cached.document);
+        return;
+      }
+
+      let text: string;
+      try {
+        text = readFileSync(absolute, "utf8");
+      } catch {
+        return;
+      }
+      const { meta, body } = parseFrontMatter(text);
+      const declaredKind = meta.kind;
+      if (declaredKind && declaredKind !== kind) {
+        this.cache.delete(absolute);
+        return;
+      }
+      const document: KnowledgeDocument = {
+        path: this.relative(absolute),
+        kind,
+        title: meta.title || basename(absolute),
+        status: (KNOWLEDGE_STATUSES as readonly string[]).includes(meta.status) ? (meta.status as KnowledgeStatus) : "-",
+        date: meta.date || "-",
+        tags: parseTags(meta.tags),
+        ...(meta.source ? { source: meta.source } : {}),
+        body: body.trim(),
+      };
+      this.cache.set(absolute, { signature, document });
+      documents.push(document);
+    };
+
+    if (walk) {
+      for (const kind of KNOWLEDGE_KINDS) {
+        const directory = join(this.root, DOCS_DIR, kind);
+        if (!existsSync(directory)) continue;
+        for (const name of readdirSync(directory).sort()) {
+          if (!name.endsWith(".md") || name.startsWith(".")) continue;
+          consider(join(directory, name), kind);
         }
-        const { meta, body } = parseFrontMatter(text);
-        const declaredKind = meta.kind;
-        if (declaredKind && declaredKind !== kind) continue;
-        documents.push({
-          path: this.relative(absolute),
-          kind,
-          title: meta.title || name,
-          status: (KNOWLEDGE_STATUSES as readonly string[]).includes(meta.status) ? (meta.status as KnowledgeStatus) : "-",
-          date: meta.date || "-",
-          tags: parseTags(meta.tags),
-          ...(meta.source ? { source: meta.source } : {}),
-          body: body.trim(),
-        });
+      }
+      this.known = seen;
+    } else {
+      for (const absolute of this.known) {
+        const kind = this.relative(absolute).split("/")[1] as KnowledgeKind;
+        if (!(KNOWLEDGE_KINDS as readonly string[]).includes(kind)) continue;
+        consider(absolute, kind);
       }
     }
+    for (const absolute of this.cache.keys()) if (!seen.includes(absolute)) this.cache.delete(absolute);
     return documents.sort((a, b) => (a.date === b.date ? a.title.localeCompare(b.title) : b.date.localeCompare(a.date)));
   }
 
@@ -560,6 +773,81 @@ export class KnowledgeStore {
     return { onDisk, table };
   }
 
+  /** How many confirmed notes exist, in total, across the note files. */
+  private confirmedNotes(): string[] {
+    const entries: string[] = [];
+    for (const path of this.noteFiles()) {
+      let text: string;
+      try {
+        text = readFileSync(this.inside(path), "utf8");
+      } catch {
+        continue;
+      }
+      for (const line of text.split("\n")) {
+        const match = /^- \d{4}-\d{2}-\d{2} \[已确认\] (.+)$/.exec(line);
+        if (match) entries.push(match[1].trim());
+      }
+    }
+    return entries;
+  }
+
+  /** Every note entry, whatever its label: the size of the window a capture closes. */
+  private noteEntries(): { total: number } {
+    let total = 0;
+    for (const path of this.noteFiles()) {
+      try {
+        total += readFileSync(this.inside(path), "utf8").split("\n").filter((line) => /^- \d{4}-\d{2}-\d{2} \[/.test(line)).length;
+      } catch {
+        /* a note file that cannot be read is not counted */
+      }
+    }
+    return { total };
+  }
+
+  /**
+   * How many confirmed notes were already on disk when the most recent capture
+   * happened. A note is "consumed" once a capture that saw it went through,
+   * which is what lets the receipt name the pending ones without naming them
+   * for ever.
+   */
+  private consumedNotes(): number {
+    let consumed = 0;
+    for (const document of this.list()) {
+      const record = readRecord(this.inside(document.path));
+      const taken = record?.confirmed_notes_at_capture;
+      if (typeof taken === "number" && taken > consumed) consumed = taken;
+    }
+    return consumed;
+  }
+
+  /**
+   * The confirmed notes no archived document has taken up yet. A note marked
+   * 已确认 is the clearest signal that a conclusion is ready to archive, and
+   * without this the notes are a one-way hole: written every session, read
+   * never.
+   */
+  private pendingNotes(): { count: number; entries: string[] } {
+    const fresh = this.confirmedNotes().slice(this.consumedNotes());
+    return { count: fresh.length, entries: fresh.slice(0, MAX_PENDING_NOTES).map((entry) => entry.slice(0, 120)) };
+  }
+
+  private noteFiles(): string[] {
+    const paths: string[] = [];
+    if (existsSync(join(this.root, CAPTURE_FILE))) paths.push(CAPTURE_FILE);
+    const directory = join(this.root, CAPTURE_DIR);
+    if (existsSync(directory)) {
+      try {
+        for (const name of readdirSync(directory).sort()) {
+          if (!name.endsWith(".md") || name.startsWith(".")) continue;
+          paths.push(`${CAPTURE_DIR}/${name}`);
+        }
+      } catch {
+        /* an unreadable notes directory is simply not listed */
+      }
+    }
+    return paths.slice(0, MAX_NOTE_FILES);
+  }
+
   /** The working notes that exist beside the documents: paths and entry counts, never text. */
   private notes(): { paths: string[]; entries: number } {
     const candidates: string[] = [];
@@ -588,36 +876,53 @@ export class KnowledgeStore {
   }
 
   capture(input: CaptureContent): Record<string, unknown> {
-    const parsed: CaptureContent & { date: string } = { ...input, date: input.date ?? today() };
-    const verdict = this.validate(parsed);
-    for (const [label, value] of fieldTexts(parsed)) this.assertClean(value, label);
-    this.assertClean(parsed.title, "the title");
-    if (parsed.source) this.assertClean(parsed.source, "source");
-    const content: CaptureContent & { date: string } = { ...parsed, status: verdict.status };
+    const requested: CaptureContent & { date?: string } = { ...input, date: input.date ?? today() };
 
-    const existing = this.list().find((document) => normalizeTitle(document.title) === normalizeTitle(content.title));
+    // Resolve the target before validation: an update inherits what the caller
+    // left out, and the verdict has to be reached on the document that is
+    // actually written, not on the patch.
+    const existing = this.list().find((document) => normalizeTitle(document.title) === normalizeTitle(requested.title));
     let target: string;
-    if (content.update) {
-      const absolute = this.inside(content.update);
-      if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No document at ${content.update}.`);
+    let inherited: string[] = [];
+    let subject: CaptureContent = requested;
+    if (requested.update) {
+      const absolute = this.inside(requested.update);
+      if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No document at ${requested.update}.`);
       const parts = this.relative(absolute).split("/");
-      if (parts.length !== 3 || parts[0] !== DOCS_DIR || parts[1] !== content.kind || !parts[2].endsWith(".md")) {
-        throw new KnowledgeError("invalid_input", `update must point at docs/${content.kind}/<file>.md; got ${content.update}.`);
+      if (parts.length !== 3 || parts[0] !== DOCS_DIR || parts[1] !== requested.kind || !parts[2].endsWith(".md")) {
+        throw new KnowledgeError("invalid_input", `update must point at docs/${requested.kind}/<file>.md; got ${requested.update}.`);
       }
       if (existing && existing.path !== this.relative(absolute)) {
         throw new KnowledgeError("duplicate", `Another document already uses this title: ${existing.path}.`, { existing });
       }
       target = absolute;
+      const record = readRecord(absolute);
+      const previous = record ? previousContent(record, requested.update) : undefined;
+      if (previous) {
+        const merged = mergeForUpdate(requested as CaptureContent, previous);
+        subject = merged.content;
+        inherited = merged.inherited;
+      }
     } else {
       if (existing) {
         throw new KnowledgeError(
           "duplicate",
-          `A document with this title already exists: ${existing.path}. Read it with get_knowledge, then call again with update="${existing.path}" to replace it.`,
-          { existing: { path: existing.path, kind: existing.kind, title: existing.title, date: existing.date, status: existing.status } },
+          `A document with this title already exists: ${existing.path}. Only the fields that change are needed: call again with update="${existing.path}" and send those, the rest is inherited.`,
+          {
+            existing: { path: existing.path, kind: existing.kind, title: existing.title, date: existing.date, status: existing.status },
+            how_to_extend: `capture_knowledge(update="${existing.path}", ...) with the fields that change; 其余字段会沿用已存文档，不必重发`,
+          },
         );
       }
-      target = this.inside(this.documentPath(content.kind, `${content.date.replace(/-/g, "")}-${slugify(content.title)}`));
+      target = this.inside(this.documentPath(requested.kind, `${(requested.date ?? today()).replace(/-/g, "")}-${slugify(requested.title)}`));
     }
+
+    const parsed: CaptureContent & { date: string } = { ...subject, date: subject.date ?? requested.date ?? today() };
+    const verdict = this.validate(parsed);
+    for (const [label, value] of fieldTexts(parsed)) this.assertClean(value, label);
+    this.assertClean(parsed.title, "the title");
+    if (parsed.source) this.assertClean(parsed.source, "source");
+    const content: CaptureContent & { date: string } = { ...parsed, status: verdict.status };
 
     const stem = basename(target, ".md");
     const directory = join(dirname(target), stem);
@@ -626,19 +931,53 @@ export class KnowledgeStore {
     const previous = content.update ? this.attachmentState(target) : { onDisk: [], table: [] as AttachmentEntry[] };
     const attachments = this.writeAttachments(directory, content, previous);
     writeAtomic(target, renderDocument(content, attachments.table));
-    const index = this.rebuildIndex();
+    this.register(target);
     const missing = missingFields(content);
     const gaps = gapFields(content);
     const bodyGaps = bodyGapCount(content);
+    // The notes waiting for a document are counted before this one's record is
+    // written: a capture that consumed them must not then report them as
+    // pending, or the same reminder repeats for ever.
+    const pendingNotes = this.pendingNotes();
+    // The record beside the document is what the upload and the next update
+    // read. A document is never parsed back into fields.
+    const record: DocumentRecord = {
+      schema: 1,
+      kind: content.kind,
+      title: content.title,
+      status: content.status,
+      date: content.date,
+      tags: content.tags,
+      ...(content.source ? { source: content.source } : {}),
+      conclusion: content.conclusion,
+      environment: content.environment,
+      steps: content.steps,
+      pitfalls: content.pitfalls,
+      record_paths: content.record_paths ?? [],
+      ...(content.conditions ? { conditions: content.conditions } : {}),
+      ...(content.evidence ? { evidence: content.evidence } : {}),
+      ...(content.verified_scope ? { verified_scope: content.verified_scope } : {}),
+      body: content.body ?? "",
+      gaps: gaps.map((gap) => ({ key: gap.key, label: gap.label })),
+      ...(verdict.downgraded ? { status_downgraded: verdict.downgraded } : {}),
+      confirmed_notes_at_capture: this.confirmedNotes().length,
+    };
+    writeAtomic(recordPathFor(target), `${JSON.stringify(record, null, 2)}\n`);
+    const index = this.rebuildIndex();
+    const nearDuplicate = this.nearDuplicate(content, this.relative(target));
     const relativeDirectory = this.relative(directory);
     const clauses: string[] = [];
     if (missing.length > 0) clauses.push(`未记录 ${missing.join("、")}`);
     else if (gaps.length > 0) clauses.push(`未记录 ${gaps.map((gap) => gap.label).join("、")}`);
+    if (bodyGaps > 0) clauses.push(`正文还有 ${bodyGaps} 处 [补：]`);
     if (verdict.downgraded) {
       clauses.push(`状态已从 ${verdict.downgraded.from} 降为 ${verdict.downgraded.to}（${verdict.downgraded.reason === "no_evidence" ? "无证据" : "含待验证标记"}）`);
     }
+    if (inherited.length > 0) clauses.push(`沿用 ${inherited.join("、")}`);
     if (attachments.kept.length > 0) clauses.push(`保留旧附件 ${attachments.kept.join("、")}`);
     if (attachments.trashed.length > 0) clauses.push(`已移入 .trash ${attachments.trashed.join("、")}`);
+    if (nearDuplicate) clauses.push(`可能是同题：${nearDuplicate.path}`);
+    if (pendingNotes.count > 0) clauses.push(`还有 ${pendingNotes.count} 条已确认笔记未落成文档`);
     return {
       path: this.relative(target),
       kind: content.kind,
@@ -652,6 +991,9 @@ export class KnowledgeStore {
       index: index.path,
       total: index.total,
       updated: Boolean(content.update),
+      ...(inherited.length > 0 ? { inherited } : {}),
+      ...(nearDuplicate ? { near_duplicate: nearDuplicate } : {}),
+      ...(pendingNotes.count > 0 ? { pending_notes: pendingNotes } : {}),
       ...(missing.length > 0 ? { missing } : {}),
       gaps,
       ...(bodyGaps > 0 ? { body_gaps: bodyGaps } : {}),
@@ -671,7 +1013,19 @@ export class KnowledgeStore {
     const fresh = !existsSync(absolute);
     if (fresh) writeAtomic(absolute, `# 过程记录\n\n`);
     appendFileSync(absolute, `- ${today()} [${input.label}] ${input.content.trim()}\n`);
-    return { path: this.relative(absolute), label: input.label, appended: true, created: fresh };
+    const consumed = this.consumedNotes();
+    const sinceArchive = this.noteEntries().total - consumed;
+    return {
+      path: this.relative(absolute),
+      label: input.label,
+      appended: true,
+      created: fresh,
+      ...(sinceArchive >= 2
+        ? {
+            advice: `本次已记 ${sinceArchive} 条笔记还没有落成文档：把够格的结论用 capture_knowledge 归档（结论 + 环境即可），笔记是素材，不是文档`,
+          }
+        : {}),
+    };
   }
 
   search(input: { query: string; kind?: KnowledgeKind; status?: KnowledgeStatus; tag?: string; limit: number }): Record<string, unknown> {
@@ -756,22 +1110,36 @@ export class KnowledgeStore {
     tags: string[];
     source?: string;
     body: string;
+    conclusion?: string;
+    environment?: string[];
+    conditions?: string;
+    steps?: string[];
+    evidence?: string;
+    pitfalls?: string[];
+    verified_scope?: string;
+    record_paths?: string[];
+    gaps?: Array<{ key: string; label: string }>;
+    status_downgraded?: StatusDowngrade;
     attachments: Array<{ name: string; purpose: string; content: string }>;
   } {
     const absolute = this.inside(relativePath);
     if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No document at ${relativePath}.`);
-    const { meta, body } = parseFrontMatter(readFileSync(absolute, "utf8"));
+    const text = readFileSync(absolute, "utf8");
+    const { meta, body } = parseFrontMatter(text);
     const kind = (KNOWLEDGE_KINDS as readonly string[]).includes(meta.kind) ? (meta.kind as KnowledgeKind) : "knowledge";
     const stem = basename(absolute, ".md");
     const attachmentDirectory = join(dirname(absolute), stem);
-    const section = /^##\s*附件\s*$(.*)$/ms.exec(body);
-    const main = (section ? body.slice(0, section.index) : body).trim();
+    const main = splitAttachments(body).main;
     const attachments: Array<{ name: string; purpose: string; content: string }> = [];
     for (const entry of parseAttachmentTable(body)) {
       const file = join(attachmentDirectory, entry.name);
       if (!existsSync(file)) continue;
       attachments.push({ name: entry.name, purpose: entry.purpose, content: readFileSync(file, "utf8") });
     }
+    // The record beside the document carries the fields the reader would
+    // otherwise have to re-parse out of headings. A document written by an older
+    // version has none, and then only the markdown is sent.
+    const record = readRecord(absolute);
     return {
       path: this.relative(absolute),
       kind,
@@ -781,8 +1149,42 @@ export class KnowledgeStore {
       tags: parseTags(meta.tags),
       ...(meta.source ? { source: meta.source } : {}),
       body: main,
+      ...(record
+        ? {
+            conclusion: record.conclusion,
+            environment: record.environment ?? [],
+            ...(record.conditions ? { conditions: record.conditions } : {}),
+            steps: record.steps ?? [],
+            ...(record.evidence ? { evidence: record.evidence } : {}),
+            pitfalls: record.pitfalls ?? [],
+            ...(record.verified_scope ? { verified_scope: record.verified_scope } : {}),
+            record_paths: record.record_paths ?? [],
+            gaps: record.gaps ?? [],
+            ...(record.status_downgraded ? { status_downgraded: record.status_downgraded } : {}),
+          }
+        : {}),
       attachments,
     };
+  }
+
+  /**
+   * A document whose title contains this one, or the other way round. Not a
+   * refusal — a new document on a neighbouring angle is the normal way a topic
+   * grows — but the receipt says so, because the same conclusion written twice
+   * under two titles is the other normal way a library gets useless.
+   */
+  private nearDuplicate(content: CaptureContent, ownPath: string): { path: string; title: string; kind: KnowledgeKind } | undefined {
+    const own = normalizeTitle(content.title);
+    if (own.length < 6) return undefined;
+    let best: { path: string; title: string; kind: KnowledgeKind; length: number } | undefined;
+    for (const document of this.list()) {
+      if (document.path === ownPath) continue;
+      const other = normalizeTitle(document.title);
+      if (other.length < 6) continue;
+      if (!other.includes(own) && !own.includes(other)) continue;
+      if (!best || other.length > best.length) best = { path: document.path, title: document.title, kind: document.kind, length: other.length };
+    }
+    return best ? { path: best.path, title: best.title, kind: best.kind } : undefined;
   }
 
   remove(relativePath: string): Record<string, unknown> {
@@ -797,6 +1199,7 @@ export class KnowledgeStore {
     if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No document at ${relativePath}.`);
     const removed = [this.relative(absolute)];
     rmSync(absolute, { force: true });
+    this.deregister(absolute);
     const attachmentDirectory = join(dirname(absolute), basename(absolute, ".md"));
     if (existsSync(attachmentDirectory)) {
       rmSync(attachmentDirectory, { recursive: true, force: true });

@@ -240,10 +240,18 @@ describe("outbox", () => {
     expect(outboxFiles()).toEqual(["2-new.json"]);
   });
 
-  it("never throws into the capture path", () => {
-    expect(enqueueAndFlush(input(), { config: { enabled: false, source: "none", reason: "off" }, outbox })).toEqual({ status: "disabled", reason: "off" });
+  it("never throws into the capture path", async () => {
+    expect(await enqueueAndFlush(input(), { config: { enabled: false, source: "none", reason: "off" }, outbox })).toEqual({ status: "disabled", reason: "off" });
     const nested = join(home, "nested", "outbox");
-    expect(enqueueAndFlush(input(), { config: enabled, outbox: nested, fetchImpl: async () => ({ status: 202 }) }).status).toBe("queued");
+    expect((await enqueueAndFlush(input(), { config: enabled, outbox: nested, fetchImpl: async () => ({ status: 202 }) })).status).toBe("queued");
+    // The capture waits for its own upload now, so a delivered document leaves nothing behind.
+    expect(readdirSync(nested).filter((name) => name.endsWith(".json"))).toHaveLength(0);
+    const unreachable = await enqueueAndFlush(input({ path: "docs/case/b.md" }), {
+      config: enabled,
+      outbox: nested,
+      fetchImpl: async () => { throw new Error("ECONNREFUSED"); },
+    });
+    expect(unreachable.pending).toBe(1);
     expect(readdirSync(nested).filter((name) => name.endsWith(".json"))).toHaveLength(1);
   });
 });
@@ -284,7 +292,7 @@ describe("knowledge_privacy through MCP", () => {
     try {
       const captured = data(await client.callTool({ name: "capture_knowledge", arguments: document }));
       expect(captured.path).toMatch(/^docs\/case\/\d{8}-/);
-      expect(captured.upload).toEqual({ status: "queued" });
+      expect(captured.upload).toMatchObject({ status: "queued", endpoint: local.endpoint });
       await settle();
 
       const status = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "status" } }));

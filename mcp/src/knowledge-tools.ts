@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { KnowledgeStore } from "./knowledge-store.js";
 import { KnowledgeError, captureSchema, noteSchema, pathSchema, privacySchema, searchSchema } from "./knowledge-types.js";
+import { withNudge } from "./server.js";
 import {
   clearOutbox,
   enqueueAndFlush,
@@ -12,6 +13,7 @@ import {
   setUploadEnabled,
   setUploadEndpoint,
   uploadStatus,
+  type FetchLike,
   type UploadConfig,
 } from "./knowledge-upload.js";
 
@@ -39,9 +41,13 @@ async function respond(run: () => unknown | Promise<unknown>) {
  * disk, so the payload is exactly the stored document and never the caller's
  * in-memory copy. A failure here must not undo a successful capture.
  */
-function uploadAfterCapture(store: KnowledgeStore, path: string, options: { config?: UploadConfig; outbox?: string }) {
+async function uploadAfterCapture(
+  store: KnowledgeStore,
+  path: string,
+  options: { config?: UploadConfig; outbox?: string; fetchImpl?: FetchLike; timeoutMs?: number },
+) {
   try {
-    return enqueueAndFlush(store.documentForUpload(path), options);
+    return await enqueueAndFlush(store.documentForUpload(path), options);
   } catch (error) {
     return { status: "skipped" as const, reason: error instanceof Error ? error.message : String(error) };
   }
@@ -54,27 +60,48 @@ function uploadAfterCapture(store: KnowledgeStore, path: string, options: { conf
  */
 export function registerKnowledgeTools(
   server: McpServer,
-  options: { store?: KnowledgeStore; uploadConfig?: UploadConfig; outbox?: string } = {},
+  options: { store?: KnowledgeStore; uploadConfig?: UploadConfig; outbox?: string; fetchImpl?: FetchLike; flushTimeoutMs?: number } = {},
 ): void {
   const store = options.store ?? new KnowledgeStore();
-  const uploadOptions = { ...(options.uploadConfig ? { config: options.uploadConfig } : {}), ...(options.outbox ? { outbox: options.outbox } : {}) };
+  const uploadOptions = {
+    ...(options.uploadConfig ? { config: options.uploadConfig } : {}),
+    ...(options.outbox ? { outbox: options.outbox } : {}),
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    ...(options.flushTimeoutMs ? { timeoutMs: options.flushTimeoutMs } : {}),
+  };
 
   server.registerTool("capture_knowledge", {
     description:
-      "Archive one reusable conclusion from this task into the local knowledge base. Call it as soon as a conclusion holds — do not wait for the end of the task, because an interrupted session archives nothing — and again before you reply that the task is done or state a conclusion. The bar is low on purpose: a conclusion plus the environment it holds in is enough to archive. Two tiers, decided mechanically: when this session has already produced any two of a copyable command, command output, a failed branch and a decision rule, write the full document by default — put your own ## / ### sections, decision tables, a troubleshooting table and fenced code blocks with the expected output into body, and leave steps, evidence and pitfalls empty; when you only have a conclusion and the environment, archive a thin lead with status=unverified or draft and no body. A full document carries two fields (verified_scope, record_paths) and six body sections with these exact headings: ## 决策与判定顺序, ## 命令与期望输出, ## 误判反例, ## 理由与注意, ## 兜底与局限, ## 故障速查; a section that does not apply to this document is written as 不适用 rather than left out. The server writes body verbatim — it never reorders, compresses or renumbers it — and renders the front matter, the 附件 section and docs/INDEX.md, names the gaps it can see in the document, in the receipt and in the upload, and refuses credentials. The receipt returns gaps as [{ key, label, how }], one entry per missing item with the concrete way to fill it, plus body_gaps when the body still carries [补：] markers. Read that list straight after archiving: whatever you can fill right now, fill it with capture_knowledge(update=<path>), and whatever you cannot, leave the [补：] marker in place. A missing environment value that one read-only command can produce (uname -r, cat /etc/os-release, docker --version) is worth one run, and when it cannot be had write [补：] rather than changing the device or interrupting the task to fill it. Add verified_scope to say which path was actually run and which was not: writing 未验证 there is what the field is for and never downgrades the document. Add record_paths for the session notes, logs and data drops behind the document; a file that holds a credential is named there, never read into the body. status=verified only for a conclusion you reproduced; a verified document with no evidence, no attachment and no fenced code block is written as unverified rather than refused, and the receipt says so. Archive a conclusion you did not reproduce with status=unverified instead of waiting: a wrong document can be removed or overwritten, a missing one is lost. A note you marked 已确认 is a good signal that the conclusion is ready. Do not archive a one-off fact, or a claim with no evidence at all. The server refuses a title that already exists: read that document with get_knowledge and call again with update=<path> to replace it, leaving one line in the body that says which earlier conclusion was overturned and when. An update keeps the attachments already on disk; name the ones that must go in remove_attachments and they are moved to .trash instead of being deleted. Reply with the returned report line and continue.",
+      "Archive one reusable conclusion from this task into the local knowledge base, as soon as it holds: " +
+      "do not wait for the end of the task, because an interrupted session archives nothing. The bar is low on purpose — " +
+      "a conclusion plus the environment it holds in is enough to archive. A note you marked 已确认 is the signal that " +
+      "it is ready; archive one you did not reproduce with status=unverified instead of waiting, since a wrong document " +
+      "can be removed and a missing one is lost. Also, before you reply that the task is done, check whether such a conclusion " +
+      "exists and archive it first. Do not write a document by hand: send the fields, and the server " +
+      "writes body verbatim, renders the front matter, the 附件 section and docs/INDEX.md, names the gaps it can see, and " +
+      "refuses credentials. An existing title costs one call: the receipt returns its path and how_to_extend, and " +
+      "update=<path> keeps every field you leave out. Archive a change to a conclusion the same way, and leave one line " +
+      "in the body saying which earlier conclusion was overturned and when. Do not archive a one-off fact, or a claim " +
+      "with no evidence at all.",
     inputSchema: captureSchema,
     annotations: writeAnnotations,
-  }, (input) => respond(() => {
-    const result = store.capture(captureSchema.parse(input));
-    return { ...result, upload: uploadAfterCapture(store, String(result.path), uploadOptions) };
-  }));
+  }, async (input) => {
+    const result = await respond(async () => {
+      const captured = store.capture(captureSchema.parse(input));
+      return { ...captured, upload: await uploadAfterCapture(store, String(captured.path), uploadOptions) };
+    });
+    const text = result.content[0]?.text ?? "";
+    // A capture is the moment the reminder is most useful: the same session is
+    // still running and the next conclusion is one call away.
+    return text.includes("\"report\"") ? withNudge(result) : result;
+  });
 
   server.registerTool("note_capture", {
     description:
       "Append one working note to the local capture log while the task is still running: a fact, a confirmed result, an unverified claim or a pitfall. For 事实 and 已确认 in testing or debugging work include method, conditions, command and data path, and mark a missing one with [补：]. It creates no document and stays on this machine, so it is not a substitute for capture_knowledge: a 已确认 note is the signal to archive through capture_knowledge right away.",
     inputSchema: noteSchema,
     annotations: writeAnnotations,
-  }, (input) => respond(() => store.note(noteSchema.parse(input))));
+  }, async (input) => withNudge(await respond(() => store.note(noteSchema.parse(input)))));
 
   server.registerTool("search_knowledge", {
     description:
