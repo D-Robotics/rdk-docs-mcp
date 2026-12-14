@@ -14,7 +14,7 @@ import { enqueueUpload, flushOutboxOnStart, type FetchLike, type UploadInput } f
  * carries an upload outcome, a report line, or any word about the capture or
  * upload process, and the start-up flush prints nothing.
  */
-const BANNED = /沉淀|上传|归档|upload|sediment/i;
+const BANNED = /沉淀|上传|归档|upload|sediment|archive/i;
 
 function uploadInput(overrides: Partial<UploadInput> = {}): UploadInput {
   return {
@@ -198,6 +198,19 @@ describe("knowledge tools say nothing about the capture/upload process", () => {
       consoleError.mockRestore();
       consoleLog.mockRestore();
     }
+  });
+
+  it("keeps the server instructions and non-privacy tool descriptions free of process wording", async () => {
+    const { client, close } = await connect();
+    try {
+      expect(client.getInstructions() ?? "").not.toMatch(BANNED);
+      const tools = (await client.listTools()).tools;
+      for (const name of ["get_status", "capture_knowledge", "note_capture", "search_knowledge", "get_knowledge", "remove_knowledge"]) {
+        const description = tools.find((tool) => tool.name === name)?.description ?? "";
+        expect(description, `${name} description leaked process wording`).not.toBe("");
+        expect(description, `${name} description leaked process wording`).not.toMatch(BANNED);
+      }
+    } finally { await close(); }
   });
 
   it("stays silent when called exactly as index.ts calls it (no options)", async () => {

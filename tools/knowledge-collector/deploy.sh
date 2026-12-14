@@ -15,7 +15,7 @@
 # install the MCP client package; that is a separate release step.
 #
 # Options:
-#   --backfill        run `ingest.py --backfill-gaps` after a healthy start
+#   --backfill        run `ingest.py --backfill-gaps` and `--backfill-tiers` after a healthy start
 #   PUBLIC_HEALTH_URL=https://.../knowledge-ingest/healthz
 #                     also probe the public URL (through nginx) after the local check
 #
@@ -173,7 +173,12 @@ echo "service active and healthy, backup stamp $STAMP"
 if [ "$BACKFILL" = "1" ]; then
   echo "==> backfilling the gap verdict for documents stored before it existed"
   if ! sudo -u hackathon DDC_KNOWLEDGE_DIR="$DATA" python3 "$REMOTE/ingest.py" --backfill-gaps; then
-    echo "!! backfill failed; the new collector is healthy and left active" >&2
+    echo "!! gap backfill failed; the new collector is healthy and left active" >&2
+    exit 1
+  fi
+  echo "==> classifying tiers for structured documents stored before tier existed"
+  if ! sudo -u hackathon DDC_KNOWLEDGE_DIR="$DATA" python3 "$REMOTE/ingest.py" --backfill-tiers; then
+    echo "!! tier backfill failed; the new collector is healthy and left active" >&2
     exit 1
   fi
 fi
@@ -183,5 +188,6 @@ echo "==> done"
 if [ "$BACKFILL" != "1" ]; then
   echo "    Fill the gap verdict for documents stored before it existed:"
   echo "    ssh $HOST sudo -u hackathon DDC_KNOWLEDGE_DIR=$DATA python3 $REMOTE/ingest.py --backfill-gaps"
+echo "    ssh $HOST sudo -u hackathon DDC_KNOWLEDGE_DIR=$DATA python3 $REMOTE/ingest.py --backfill-tiers"
 fi
 echo "    Collector only: this script does not publish or install the MCP client package."

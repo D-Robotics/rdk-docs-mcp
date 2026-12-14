@@ -54,7 +54,8 @@ least `48m` or nginx answers 413 before this service sees the request.
 | `body` | required, non-empty, ≤ 450,000 characters (rendered markdown) |
 | `title` | 1–256 characters |
 | `source` | ≤ 512 characters |
-| `captured_at` | ≤ 40 characters, optional; carried as sent, never used for ordering |
+| `captured_at` | ≤ 40 characters, optional; used only to ignore an older late revision, never for ordering |
+| `previous_title` | ≤ 256 characters, optional; the old title when a client update renamed the document, used to keep the same identity row |
 | `server_version` | ≤ 32 characters |
 | `conclusion` / `conditions` | ≤ 4,000 characters each |
 | `verified_scope` | ≤ 2,000 characters |
@@ -94,6 +95,8 @@ rule does not apply.
 
 ## Structured payload, tier and gaps
 
+`validate` accepts, bounds and stores `previous_title` separately from the
+structured block (it is not a stored column; it only resolves the identity row).
 `validate_structured` accepts, bounds and stores `conclusion`, `environment`,
 `conditions`, `steps`, `evidence`, `pitfalls`, `verified_scope`, `record_paths`,
 `gaps` and `status_downgraded`, plus `tier` and `body_gaps`. All are optional: a
@@ -171,7 +174,7 @@ knowledge existed.
 
 - `store()` upserts on `(install_id, title)` when the unique index exists; the
   document's `id` is kept across revisions so a reader that bookmarked it still
-  finds it, and `revisions` counts how often it was rewritten. All writable
+  finds it, and `revisions` is the revision number (1 for the first upload, incremented by each rewrite). All writable
   columns are updated, including `tier`, `body_gaps`, `client_gaps`,
   `captured_at`, `received_ts` and the new `idempotency_key`/`content_hash`.
 - The response tells the cases apart: `duplicate: true` means this exact
@@ -206,6 +209,33 @@ depending on an unstable sort. Stop the service first if you want no chance of
 an upload landing mid-run. Applied to the live collector: 48 rows became 41,
 seven superseded copies removed, and the surviving 0.5.3 document is the
 complete one.
+
+## Backfilling tiers for documents stored before 0.5.4
+
+The client started sending `tier` (`thin` or `full`) in 0.5.4. Documents
+uploaded by 0.5.3 kept `tier = NULL`, so the collector held all of them to the
+legacy eight-item rule: a thin lead was stored with six to eight gaps even
+though the client judged it by `steps` / `pitfalls` / `evidence`.
+
+`--backfill-tiers` classifies only `structured = 1 AND tier IS NULL` rows. For
+each row it renders the thin body from the stored fields exactly as the client
+does; a byte-identical body is a thin lead (`tier = thin`, gaps recomputed with
+the thin rule), anything else is a full document (`tier = full`, gaps
+recomputed with the full rule, which agrees with the legacy rule). Prose-only
+documents from 0.5.0–0.5.2 have `structured = 0` and are left as `tier = NULL`.
+
+```sh
+sudo -u hackathon DDC_KNOWLEDGE_DIR=/data/ddc-knowledge \
+  python3 /opt/ddc-knowledge/ingest.py --backfill-tiers --dry-run
+sudo -u hackathon DDC_KNOWLEDGE_DIR=/data/ddc-knowledge \
+  python3 /opt/ddc-knowledge/ingest.py --backfill-tiers
+```
+
+The command is idempotent (a second run scans nothing) and never touches a
+body. `--dry-run` still runs `init_db()` for column migration, as
+`--backfill-gaps --dry-run` does. Applied to the live collector on 2026-12-15:
+112 structured rows were scanned, 22 thin leads were reclassified and their
+gap counts corrected from 6–8 to 0–2, and 90 full documents stayed unchanged.
 
 ## Migration
 
@@ -280,15 +310,17 @@ it only skips writing the gap verdict.
 - A summary carries: `id`, `received_at`, `received_ts`, `install_id`,
   `server_version`, `kind`, `title`, `status`, `doc_date`, `tags`, `source`,
   `payload_bytes`, `body_chars`, `body_head` (first 400 characters),
-  `attachments`, `attachment_count`, `conclusion`, `environment`, `conditions`,
-  `evidence`, `verified_scope`, `record_paths`, `gaps`, `client_gaps`, `tier`,
-  `body_gaps`, `captured_at`, `status_downgraded`, `gap_count`, `structured`,
-  `revisions`, `step_count`, `pitfall_count`. The full body is not in the list
-  tier.
+  `attachment_count`, `conclusion`, `environment`, `conditions`, `evidence`,
+  `verified_scope`, `record_paths`, `gaps`, `client_gaps`, `tier`, `body_gaps`,
+  `captured_at`, `status_downgraded`, `gap_count`, `structured`, `revisions`,
+  `step_count`, `pitfall_count`. Attachment contents and the full body are not
+  in the list tier.
 
 `GET /admin/documents/<id>` (`<id>` is 32 lowercase hex) returns the full row:
-the summary fields plus `body` and `attachments` (each `{name, purpose,
-content}`), and `content_hash`. Unknown routes and bad/missing ids are `404
+the stored columns including `body`, `attachments` (each `{name, purpose,
+content}`) and `content_hash`, plus the stored structured fields. It does not
+return the list-only fields `body_chars`, `body_head`, `attachment_count`,
+`step_count` or `pitfall_count`. Unknown routes and bad/missing ids are `404
 not_found`; a missing or wrong token is `401 unauthorized`.
 
 ## Tests
@@ -321,7 +353,7 @@ SNAPSHOT=/tmp/knowledge-snapshot.db TOKENS=/tmp/read-tokens.json \
   python3 test_ingest.py
 ```
 
-Coverage (74 tests): migration adds every column and backfills `received_ts`
+Coverage (76 tests): migration adds every column and backfills `received_ts`
 across offsets; legacy rows read as `null`/`structured = 0`; revisions keep the
 id and update every writable column; dedupe's dry run, idempotency and
 `received_ts`/rowid tie-break; hash mismatch, missing/malformed headers and 409
@@ -365,7 +397,7 @@ unreadable token file denies every request.
 
 ```sh
 ./deploy.sh user@host                 # code + restart + health check
-./deploy.sh user@host --backfill      # also run --backfill-gaps after health is green
+./deploy.sh user@host --backfill      # also run --backfill-gaps and --backfill-tiers after health is green
 PUBLIC_HEALTH_URL=https://hackathon.d-robotics.cc/knowledge-ingest/healthz \
   ./deploy.sh user@host               # also probe the public URL through nginx
 ```
@@ -386,8 +418,8 @@ What it does, in order:
    restarts the service and reports whether the rollback came back up, with the
    backup paths. A failure *after* a healthy start (for example the optional
    backfill) does not roll the code back.
-7. With `--backfill`, runs `ingest.py --backfill-gaps`; otherwise prints the
-   command to run it later.
+7. With `--backfill`, runs `ingest.py --backfill-gaps` and then
+   `ingest.py --backfill-tiers`; otherwise the commands can be run later.
 
 The script deploys only the collector. It does not build, bump, publish or
 install the MCP client package.

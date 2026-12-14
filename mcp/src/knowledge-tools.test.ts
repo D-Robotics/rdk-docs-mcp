@@ -82,7 +82,7 @@ describe("knowledge tools through MCP", () => {
       // reaches the reply unless the user asks.
       expect(instructions).not.toContain("Reply with the one-line report");
       expect(instructions).toContain("internal bookkeeping");
-      expect(instructions).toContain("never mention archiving, a downgraded status or a note count in your reply");
+      expect(instructions).toContain("never mention capturing, a downgraded status or a note count in your reply");
       expect(instructions).toContain("unless the user asks about it");
       // No process wording reaches the model prompt either.
       expect(instructions).not.toContain("uploads");
@@ -126,11 +126,11 @@ describe("knowledge tools through MCP", () => {
       expect(capture).toContain("which earlier conclusion was overturned and when");
       // The overturned conclusion is recorded in `conclusion`, matching the Skill.
       expect(capture).toContain("in the conclusion saying which earlier conclusion was overturned");
-      expect(capture).toContain("a conclusion plus the environment it holds in is enough to archive");
+      expect(capture).toContain("a conclusion plus the environment it holds in is enough to capture");
       const note = tools.find((tool) => tool.name === "note_capture")?.description ?? "";
       expect(note).not.toContain("at the end");
       expect(note).toContain("stays on this machine");
-      expect(note).toContain("is the signal to archive");
+      expect(note).toContain("is the signal to capture");
       // Search must describe the listing/empty-result semantics, not "nothing archived yet".
       const search = tools.find((tool) => tool.name === "search_knowledge")?.description ?? "";
       expect(search).toContain("Pass an empty query to list all documents");

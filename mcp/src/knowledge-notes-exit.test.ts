@@ -143,7 +143,7 @@ describe("the working notes have a way out", () => {
     try {
       const first = await call("note_capture", { label: "事实", content: "会话里的第一条观察。", session: "s-42", topic: "camera" });
       const second = await call("note_capture", { label: "坑", content: "会话里的第二条观察。", session: "s-42", topic: "camera" });
-      expect(first.data.path).toMatch(/^CAPTURE\/camera-[a-z0-9]+_s-42\.md$/);
+      expect(first.data.path).toMatch(/^CAPTURE\/camera-[a-z0-9]+_s-42-[a-z0-9]+\.md$/);
       expect(second.data.path).toBe(first.data.path);
       expect(first.data.created).toBe(true);
       expect(second.data.created).toBe(false);

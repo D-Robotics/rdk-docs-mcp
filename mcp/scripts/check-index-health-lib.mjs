@@ -118,7 +118,8 @@ export async function fetchDocCommit(source, { token = "", fetchImpl = fetch, ti
     },
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (res.status === 409) return { state: "empty" }; // 空仓库
+  // GitHub returns 409 for an empty or unavailable repository; both cannot be compared.
+  if (res.status === 409) return { state: "empty" };
   if (!res.ok) throw new Error(`GitHub API ${res.status}`);
   const list = await res.json();
   if (!Array.isArray(list) || list.length === 0) return { state: "empty" };
@@ -150,6 +151,8 @@ export async function fetchDocCommit(source, { token = "", fetchImpl = fetch, ti
  *     完成判定」：本地 warn，CI（ci: true）fail，绝不静默放过。
  *   - 显式 noSource 的手册备注「未配置来源仓库，仅检查索引」并至少 warn。
  *   - 索引绝对年龄超限只记 warn（即使 CI 也不算故障）。
+ *   - 构建期抓正文的手册（如 rdk-ultra）优先读包内快照；快照年龄超过 manifest
+ *     的 maxAgeDays 时记 warn，提醒刷新快照（不升级为 fail，CI 不会因此变红）。
  */
 export function evaluateManual(obs, options = {}) {
   const lagHours = options.lagHours ?? 6;
@@ -251,6 +254,16 @@ export function evaluateManual(obs, options = {}) {
     if (age > ageDays * 86_400_000) {
       status = "warn";
       notes.push(`索引 ${fmtDuration(age)}未更新`);
+    }
+  }
+
+  // 5) 包内快照年龄：expandBodies 手册检索的是仓库里的快照，不是线上索引。
+  //    快照过老只记 warn（不升级 fail），让报告能看见而 CI 不因此长期红灯。
+  if (Number.isFinite(obs.snapshotBuiltAt) && Number.isFinite(obs.snapshotMaxAgeDays)) {
+    const snapshotAge = now - obs.snapshotBuiltAt;
+    if (snapshotAge > obs.snapshotMaxAgeDays * 86_400_000) {
+      const built = new Date(obs.snapshotBuiltAt).toISOString().slice(0, 10);
+      warnAtLeast(`包内快照构建于 ${built}（${fmtDuration(snapshotAge)}前，超过 maxAgeDays ${obs.snapshotMaxAgeDays}）`);
     }
   }
 

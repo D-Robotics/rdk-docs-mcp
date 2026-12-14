@@ -60,6 +60,20 @@ function evaluate(obs, options = {}) {
 // 基础状态
 // ---------------------------------------------------------------------------
 
+test("包内快照超龄只记 warn，已有 fail 保持 fail", () => {
+  const warned = evaluate(baseObs({ snapshotBuiltAt: NOW - 20 * DAY, snapshotMaxAgeDays: 14 }));
+  assert.equal(warned.status, "warn");
+  assert.match(warned.notes.join("；"), /包内快照构建于 .* maxAgeDays 14/);
+
+  const fresh = evaluate(baseObs({ snapshotBuiltAt: NOW - 2 * DAY, snapshotMaxAgeDays: 14 }));
+  assert.equal(fresh.status, "ok");
+  assert.equal(fresh.notes.length, 0);
+
+  const failed = evaluate(baseObs({ live: 0, snapshotBuiltAt: NOW - 20 * DAY, snapshotMaxAgeDays: 14 }));
+  assert.equal(failed.status, "fail");
+  assert.match(failed.notes.join("；"), /包内快照/);
+});
+
 test("健康行：索引跟上文档提交时为 ok，无备注", () => {
   const row = evaluate(baseObs());
   assert.equal(row.status, "ok");

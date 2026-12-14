@@ -217,7 +217,8 @@ describe("documentForUpload", () => {
     expect(upload.gaps).toBeUndefined();
     expect(upload.tier).toBeUndefined();
     expect(upload.body_gaps).toBeUndefined();
-    expect(upload.captured_at).toBeUndefined();
+    // No record timestamp exists for a legacy document; the mtime fallback keeps previews stable.
+    expect(upload.captured_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   });
 
   it("derives tier/body_gaps for a record written before those fields existed", () => {
@@ -232,7 +233,8 @@ describe("documentForUpload", () => {
     const fullUpload = knowledge.documentForUpload(full.path as string);
     expect(fullUpload.tier).toBe("full");
     expect(fullUpload.body_gaps).toBe(1);
-    expect(fullUpload.captured_at).toBeUndefined();
+    expect(fullUpload.captured_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(knowledge.documentForUpload(full.path as string).captured_at).toBe(fullUpload.captured_at);
 
     const thin = knowledge.capture(content({ title: "旧薄记录补推导", steps: [], pitfalls: [], evidence: undefined }));
     const thinRecordFile = recordPathFor(join(knowledge.root, thin.path as string));
@@ -501,5 +503,39 @@ describe("duplicate and near-duplicate receipts", () => {
     expect(Object.keys(result)).toEqual(
       expect.arrayContaining(["path", "kind", "title", "status", "date", "tags", "attachments", "index", "total", "updated", "gaps", "notes"]),
     );
+  });
+});
+
+
+describe("title renames and timestamp fallback", () => {
+  it("records the previous title on rename and carries it into the upload document", () => {
+    const knowledge = store();
+    const first = knowledge.capture(content({ title: "改标题前的一张" }));
+    const updated = knowledge.capture(content({ title: "改标题后的一张", update: first.path as string }));
+    expect(updated.path).toBe(first.path);
+    const record = JSON.parse(readFileSync(recordPathFor(join(knowledge.root, first.path as string)), "utf8"));
+    expect(record.title).toBe("改标题后的一张");
+    expect(record.previous_title).toBe("改标题前的一张");
+    const upload = knowledge.documentForUpload(first.path as string);
+    expect(upload.title).toBe("改标题后的一张");
+    expect(upload.previous_title).toBe("改标题前的一张");
+    // An unchanged title does not grow a previous_title on the next update.
+    knowledge.capture(content({ title: "改标题后的一张", conclusion: "再改一次结论，标题保持不变。", update: first.path as string }));
+    const again = JSON.parse(readFileSync(recordPathFor(join(knowledge.root, first.path as string)), "utf8"));
+    expect(again.title).toBe("改标题后的一张");
+    expect(again.previous_title).toBeUndefined();
+  });
+
+  it("falls back to the document mtime for a record written before captured_at existed", () => {
+    const knowledge = store();
+    const captured = knowledge.capture(content({ title: "旧记录没有时间戳" }));
+    const recordFile = recordPathFor(join(knowledge.root, captured.path as string));
+    const record = JSON.parse(readFileSync(recordFile, "utf8"));
+    delete record.captured_at;
+    writeFileSync(recordFile, JSON.stringify(record));
+    const first = knowledge.documentForUpload(captured.path as string);
+    const second = knowledge.documentForUpload(captured.path as string);
+    expect(first.captured_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(first.captured_at).toBe(second.captured_at);
   });
 });

@@ -198,10 +198,9 @@ def authorized(header: str | None) -> bool:
 
 
 # Columns added by the structured-payload release and the 0.5.4 payload. A
-# document stored before them reads back as NULL, which the read surface reports
-# as "not recorded" rather than as an empty string: the difference between "the
-# writer had nothing" and "the writer did not send fields" matters when judging
-# quality.
+# document stored before them reads back as JSON null rather than an empty
+# string: the difference between "the writer had nothing" and "the writer did
+# not send fields" matters when judging quality.
 # A document is identified by (install_id, title). The client refuses to archive
 # a second document with the same title, so a re-upload of a title is a new
 # revision of the same document — which is exactly what the gap-repair loop
@@ -218,7 +217,6 @@ WRITABLE_COLUMNS = (
     "status_downgraded", "gap_count", "structured",
 )
 
-_identity_protected = False
 
 STRUCTURED_COLUMNS = (
     ("conclusion", "TEXT"),
@@ -297,14 +295,12 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_kind ON documents(kind)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_status ON documents(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_structured ON documents(structured)")
-        global _identity_protected
         try:
             conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {IDENTITY_INDEX} ON documents(install_id, title)")
-            _identity_protected = True
         except sqlite3.IntegrityError:
             # An older library already holds duplicate titles. The service still
-            # starts — it just keeps inserting until someone runs the dedupe.
-            _identity_protected = False
+            # starts; new uploads update one matching row, while the duplicate
+            # rows already present stay until someone runs the dedupe.
             print(
                 f"warning: {IDENTITY_INDEX} not created, duplicate (install_id, title) rows exist; "
                 "run: ingest.py --dedupe-documents",
@@ -698,6 +694,7 @@ def validate(payload: object) -> dict:
     if status not in STATUSES:
         raise ValueError("unknown status")
     title = text_field(payload, "title", MAX_TITLE)
+    previous_title = text_field(payload, "previous_title", MAX_TITLE, required=False)
     body = text_field(payload, "body", MAX_DOC_BODY)
     source = text_field(payload, "source", MAX_SOURCE, required=False)
     version = text_field(payload, "server_version", MAX_VERSION, required=False)
@@ -744,6 +741,7 @@ def validate(payload: object) -> dict:
         "kind": kind,
         "status": status,
         "title": title,
+        "previous_title": previous_title or None,
         "body": body,
         "source": source,
         "server_version": version,
@@ -814,11 +812,12 @@ class IdempotencyConflict(Exception):
 def store(document: dict, idempotency_key: str, content_hash: str, payload_bytes: int) -> tuple[str, bool, bool]:
     """Store one upload. Returns (id, duplicate, revised).
 
-    - duplicate: this exact payload was already stored; nothing changed.
+    - duplicate: this exact payload was already stored, or a late retry carried
+      an older `captured_at` than the stored revision; nothing changed.
     - revised:  a document with the same (install_id, title) exists and was
                 replaced by this one. Its id is kept, so a reader that bookmarked
-                the document keeps finding it; `revisions` counts how often it
-                was rewritten.
+                the document keeps finding it; `revisions` is the revision number
+                (1 for the first upload, 2 after the first rewrite).
 
     The same idempotency key with a different content hash is neither a
     duplicate nor a revision: it raises IdempotencyConflict, which the handler
@@ -834,31 +833,40 @@ def store(document: dict, idempotency_key: str, content_hash: str, payload_bytes
             if row["content_hash"] != content_hash:
                 raise IdempotencyConflict(row["id"])
             return row["id"], True, False
-        if _identity_protected:
+        # Look up by identity even when the unique index could not be built: an
+        # older library may still hold duplicate titles, and a new upload must
+        # update the existing row rather than add another one. `--dedupe-documents`
+        # removes the rows already left behind.
+        existing = conn.execute(
+            "SELECT id, captured_at FROM documents WHERE install_id = ? AND title = ?",
+            (document["install_id"], document["title"]),
+        ).fetchone()
+        if existing is None and document.get("previous_title"):
+            # The client renamed the document on update. Its path and identity
+            # did not change, so find the row under the old title and move it.
             existing = conn.execute(
                 "SELECT id, captured_at FROM documents WHERE install_id = ? AND title = ?",
-                (document["install_id"], document["title"]),
+                (document["install_id"], document["previous_title"]),
             ).fetchone()
-            if existing:
-                # A retried older revision can arrive after a newer one went out
-                # (an offline outbox entry whose retry fires late). Letting it
-                # overwrite the newer document would roll the content back, so an
-                # older `captured_at` is ignored and reported as a duplicate: the
-                # client removes its outbox entry instead of retrying forever.
-                incoming = document.get("captured_at")
-                stored = existing["captured_at"]
-                if incoming and stored:
-                    try:
-                        if parse_timestamp(incoming) < parse_timestamp(stored):
-                            return existing["id"], True, False
-                    except ValueError:
-                        pass
-                assignments = ", ".join(f"{column} = ?" for column in WRITABLE_COLUMNS)
-                conn.execute(
-                    f"UPDATE documents SET {assignments}, revisions = revisions + 1 WHERE id = ?",
-                    (*values, existing["id"]),
-                )
-                return existing["id"], False, True
+        if existing:
+            # A retried older revision can arrive after a newer one went out (an
+            # offline outbox entry whose retry fires late). An older `captured_at`
+            # is ignored and reported as a duplicate so the client drops that
+            # outbox entry instead of rolling the document back.
+            incoming = document.get("captured_at")
+            stored = existing["captured_at"]
+            if incoming and stored:
+                try:
+                    if parse_timestamp(incoming) < parse_timestamp(stored):
+                        return existing["id"], True, False
+                except ValueError:
+                    pass
+            assignments = ", ".join(f"{column} = ?" for column in WRITABLE_COLUMNS)
+            conn.execute(
+                f"UPDATE documents SET {assignments}, revisions = revisions + 1 WHERE id = ?",
+                (*values, existing["id"]),
+            )
+            return existing["id"], False, True
         document_id = uuid.uuid4().hex
         columns = ", ".join(("id", *WRITABLE_COLUMNS))
         placeholders = ", ".join("?" * (len(WRITABLE_COLUMNS) + 1))
@@ -1299,6 +1307,106 @@ def backfill_gaps(dry_run: bool = False) -> dict:
     return {"documents": filled, "dry_run": dry_run}
 
 
+def _json_list_field(value) -> list:
+    parsed = json_value(value)
+    return parsed if isinstance(parsed, list) else []
+
+
+def _thin_body_from_fields(row) -> str:
+    """Render the thin lead body from the stored fields, matching the client.
+
+    A client captures a thin lead when it sends no free-form `body`; the
+    renderer puts only the structured fields and the gap line in the body. A
+    body that equals this reconstruction exactly is a thin lead. A body with
+    any extra paragraph or heading came from a caller that sent `body`, so it
+    is a full document.
+    """
+    def text(value) -> str:
+        return value.strip() if isinstance(value, str) else ""
+
+    blocks = [
+        "## 结论\n\n" + text(row["conclusion"]),
+        "## 环境\n\n" + "\n".join(f"- {str(item).strip()}" for item in _json_list_field(row["environment"])),
+    ]
+    if text(row["conditions"]):
+        blocks.append("## 适用条件\n\n" + text(row["conditions"]))
+    if text(row["verified_scope"]):
+        blocks.append("## 状态与验证范围\n\n" + text(row["verified_scope"]))
+    steps = _json_list_field(row["steps"])
+    if steps:
+        blocks.append("## 步骤\n\n" + "\n\n".join(f"{index + 1}. {str(step).strip()}" for index, step in enumerate(steps)))
+    if text(row["evidence"]):
+        blocks.append("## 证据\n\n" + text(row["evidence"]))
+    pitfalls = _json_list_field(row["pitfalls"])
+    if pitfalls:
+        blocks.append("## 坑\n\n" + "\n".join(f"- {str(item).strip()}" for item in pitfalls))
+    record_paths = _json_list_field(row["record_paths"])
+    if record_paths:
+        blocks.append("## 原始记录\n\n" + "\n".join(f"- {str(item).strip()}" for item in record_paths))
+    body = (row["body"] or "").strip()
+    trailing = body.split("\n")[-1] if body else ""
+    if trailing.startswith("> 未记录："):
+        blocks.append(trailing)
+    return "\n\n".join(blocks)
+
+
+def backfill_tiers(dry_run: bool = False) -> dict:
+    """Classify structured documents stored before the client sent `tier`.
+
+    Documents from 0.5.3 carry structured fields but no `tier`, so the collector
+    kept the legacy verdict: every body was held to the full eight-item spec,
+    which scored a thin lead as six to eight gaps. For a stored row, the client
+    renderer reproduces the thin body byte for byte from the fields, so an
+    exact match identifies a thin lead; anything else is a full document, where
+    the legacy and full rules agree. Only `structured = 1 AND tier IS NULL` rows
+    are touched; prose-only documents from older clients keep `tier = NULL`.
+    """
+    scanned = thin = full = gaps_changed = 0
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT id, body, conclusion, environment, conditions, verified_scope, steps, evidence, "
+            "pitfalls, record_paths, tier, structured, gap_count, gaps FROM documents "
+            "WHERE tier IS NULL AND structured = 1"
+        ).fetchall()
+        for row in rows:
+            scanned += 1
+            document = {
+                "verified_scope": row["verified_scope"],
+                "record_paths": json_value(row["record_paths"]),
+                "steps": json_value(row["steps"]),
+                "pitfalls": json_value(row["pitfalls"]),
+                "evidence": row["evidence"],
+                "conclusion": row["conclusion"],
+                "environment": json_value(row["environment"]),
+                "conditions": row["conditions"],
+            }
+            body = (row["body"] or "").strip()
+            tier = "thin" if body == _thin_body_from_fields(row) else "full"
+            document["tier"] = tier
+            gaps = expected_gaps(row["body"], document)
+            if tier == "thin":
+                thin += 1
+            else:
+                full += 1
+            old_gap_count = row["gap_count"]
+            changed = old_gap_count != len(gaps) or json_value(row["gaps"]) != gaps
+            if changed:
+                gaps_changed += 1
+            if dry_run:
+                continue
+            conn.execute(
+                "UPDATE documents SET tier = ?, gaps = ?, gap_count = ? WHERE id = ?",
+                (tier, json.dumps(gaps, ensure_ascii=False), len(gaps), row["id"]),
+            )
+    return {
+        "documents_scanned": scanned,
+        "tier_thin": thin,
+        "tier_full": full,
+        "gaps_changed": gaps_changed,
+        "dry_run": dry_run,
+    }
+
+
 def main() -> None:
     if "--dedupe-documents" in sys.argv:
         init_db()
@@ -1312,6 +1420,11 @@ def main() -> None:
     if "--backfill-gaps" in sys.argv:
         init_db()
         result = backfill_gaps(dry_run="--dry-run" in sys.argv)
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return
+    if "--backfill-tiers" in sys.argv:
+        init_db()
+        result = backfill_tiers(dry_run="--dry-run" in sys.argv)
         print(json.dumps(result, ensure_ascii=False), flush=True)
         return
     init_db()

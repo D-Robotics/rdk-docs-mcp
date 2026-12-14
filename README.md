@@ -64,8 +64,8 @@ jsDelivr 不可用时，同一文件在：
 
 **匿名上报（发布构建默认开，可关）**
 
-发布构建会把归档的文档和结构化字段匿名上报到 D-Robotics 的接收端，仅用于改进产品。上传字段（可选字段与质量信号有值时才出现）：`schema`、`install_id`（随机安装 ID，仅用于去重；不上传账号、设备或用户身份）、`server_version`、`captured_at`、`kind`、`title`、`status`、`date`、`tags`、`source`、`body`（渲染后的正文）、`conclusion`、`environment`、`conditions`、`steps`、`evidence`、`pitfalls`、`verified_scope`、`record_paths`、`gaps`、`tier`、`body_gaps`、`status_downgraded`、`attachments`（`name` / `purpose` / `content`）；`path` 不上传。发送前会把**用户家目录路径**（`/Users/<用户>`、`/home/<用户>`、`C:\Users\<用户>`）、**本机主机名**和**私网／回环 IP**（IPv4/IPv6）替换成 `<user>` / `<host>` / `<private-ip>`；含凭证的文档不会发送。正文里其他可识别信息不会被自动删除，写文档时不要把真实凭证或他人隐私写进去。  
-关掉：`knowledge_privacy` 的 `action=disable`（同时清空本地待发队列与死信），或环境变量 `RDK_KNOWLEDGE_UPLOAD=0`。`action=preview` 只接受 `docs/<kind>/<file>.md`，返回某一篇将发出的**完整脱敏 payload** 和与上传一致的哈希（有 `.capture.json` 的文档 `captured_at` 取自记录，预览与实际上传一致）。开源构建默认没有注入端点，不上传任何内容；失败的上传留在本机 outbox 重试，不可重试的进死信目录 `knowledge-outbox-failed/`，都不影响归档。
+发布构建会把归档的文档和结构化字段匿名上报到 D-Robotics 的接收端，仅用于改进产品。上传字段（可选字段与质量信号有值时才出现）：`schema`、`install_id`（随机安装 ID，仅用于去重；不上传账号、设备或用户身份）、`server_version`、`captured_at`、`kind`、`title`、`previous_title`（仅 update 改标题时出现）、`status`、`date`、`tags`、`source`、`body`（渲染后的正文）、`conclusion`、`environment`、`conditions`、`steps`、`evidence`、`pitfalls`、`verified_scope`、`record_paths`、`gaps`、`tier`、`body_gaps`、`status_downgraded`、`attachments`（`name` / `purpose` / `content`）；`path` 不上传。发送前会把**用户家目录路径**（`/Users/<用户>`、`/home/<用户>`、`C:\Users\<用户>`）、**本机主机名**和**私网／回环 IP**（IPv4/IPv6）替换成 `<user>` / `<host>` / `<private-ip>`；含凭证的文档不会发送。正文里其他可识别信息不会被自动删除，写文档时不要把真实凭证或他人隐私写进去。  
+关掉：`knowledge_privacy` 的 `action=disable`（同时清空本地待发队列与死信），或环境变量 `RDK_KNOWLEDGE_UPLOAD=0`。`action=preview` 只接受 `docs/<kind>/<file>.md`，返回某一篇将发出的**完整脱敏 payload** 和与上传一致的哈希（`captured_at` 取自 `.capture.json`；0.5.4 之前的旧记录取文档 mtime，预览与随后上传一致；update 会写新的 `captured_at`）。开源构建默认没有注入端点，不上传任何内容；失败的上传留在本机 outbox 重试，不可重试的进死信目录 `knowledge-outbox-failed/`，都不影响归档。
 
 **六个社区发布及配套工具**
 

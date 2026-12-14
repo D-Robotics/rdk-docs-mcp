@@ -38,11 +38,9 @@ export const statusSchema = z.enum(KNOWLEDGE_STATUSES);
 export const captureLabelSchema = z.enum(CAPTURE_LABELS);
 
 const text = z.string().trim().min(1);
-/** A sentence or a paragraph: shorter than this is not worth a field. */
-const prose = z.string().trim().min(10);
 
-/** Control characters, including the line breaks a one-line field may never carry. */
-const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+/** C0/C1 controls and Unicode line/paragraph separators: anything that breaks a one-line table row. */
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
 /**
  * A set of attachment names that can be both written to disk and parsed back

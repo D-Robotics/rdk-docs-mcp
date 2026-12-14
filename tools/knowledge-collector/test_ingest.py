@@ -1054,6 +1054,27 @@ class TestDocumentIdentity(CollectorCase):
         self.assertTrue(newer_two[1]["revision"])
         self.assertEqual(self.rows_for("离线重试回退的一篇")[0]["status"], "draft")
 
+    def test_a_title_change_on_update_keeps_the_same_row_and_id(self):
+        first = self.post(self.document(
+            title="改标题前的一张", body=SIX_SECTIONS, tier="full", captured_at="2026-12-13T04:00:00.000Z",
+            verified_scope="已实测。", record_paths=["CAPTURE.md"],
+        ))
+        self.assertEqual(first[0], 202)
+        second = self.post(self.document(
+            title="改标题后的一张", previous_title="改标题前的一张", body=SIX_SECTIONS, tier="full",
+            captured_at="2026-12-13T04:01:00.000Z", verified_scope="已实测。", record_paths=["CAPTURE.md"],
+        ))
+        self.assertEqual(second[0], 202)
+        self.assertTrue(second[1]["revision"])
+        self.assertFalse(second[1]["duplicate"])
+        self.assertEqual(second[1]["id"], first[1]["id"])
+        self.assertEqual(len(self.rows_for("改标题前的一张")), 0)
+        rows = self.rows_for("改标题后的一张")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], first[1]["id"])
+        self.assertEqual(rows[0]["revisions"], 2)
+        self.assertEqual(rows[0]["title"], "改标题后的一张")
+
     def test_the_identity_index_exists_once_the_library_is_clean(self):
         conn = sqlite3.connect(self.db)
         try:
@@ -1182,6 +1203,82 @@ class TestBackfill(CollectorCase):
         self.ingest.backfill_gaps()
         second = self.ingest.backfill_gaps()
         self.assertEqual(second["documents"], 0)
+
+    def test_backfill_tiers_corrects_thin_leads_and_leaves_legacy_documents(self):
+        thin_body = "\n\n".join([
+            "## 结论\n\n只在实测环境成立的薄线索结论。",
+            "## 环境\n\n- RDK X5\n- Ubuntu 22.04",
+            "## 状态与验证范围\n\n只测了 A 路径。",
+            "## 步骤\n\n1. 跑第一条命令\n\n2. 跑第二条命令",
+            "## 证据\n\n实测输出见日志。",
+            "## 原始记录\n\n- CAPTURE.md",
+        ])
+        self.assertEqual(self.post(self.document(
+            title="缺坑的薄线索", server_version="0.5.3", body=thin_body,
+            conclusion="只在实测环境成立的薄线索结论。", environment=["RDK X5", "Ubuntu 22.04"],
+            verified_scope="只测了 A 路径。", steps=["跑第一条命令", "跑第二条命令"],
+            evidence="实测输出见日志。", record_paths=["CAPTURE.md"],
+        ))[0], 202)
+        full_body = (
+            "## 决策与判定顺序\n\n先看 A。\n\n## 命令与期望输出\n\n```sh\nprobe\n```\n\n"
+            "## 误判反例\n\n把 B 当 A。\n\n## 理由与注意\n\n不照做会读错。\n\n"
+            "## 兜底与局限\n\n换板不成立。\n\n## 故障速查\n\n不适用。"
+        )
+        self.assertEqual(self.post(self.document(
+            title="完整档的一篇", server_version="0.5.3", body=full_body,
+            conclusion="完整档的结论内容在这里。", environment=["RDK X5"],
+            verified_scope="已实测。", record_paths=["CAPTURE.md"],
+        ))[0], 202)
+        self.assertEqual(self.post(self.document(
+            title="旧客户端自由正文", server_version="0.5.2", body="这是一段没有六节标题的旧正文。",
+        ))[0], 202)
+
+        conn = sqlite3.connect(self.db)
+        conn.row_factory = sqlite3.Row
+        before = {
+            row["title"]: dict(row)
+            for row in conn.execute(
+                "SELECT title, tier, structured, gap_count FROM documents "
+                "WHERE title IN ('缺坑的薄线索', '完整档的一篇', '旧客户端自由正文')"
+            )
+        }
+        conn.close()
+        self.assertEqual(before["缺坑的薄线索"]["tier"], None)
+        self.assertEqual(before["缺坑的薄线索"]["structured"], 1)
+        self.assertEqual(before["缺坑的薄线索"]["gap_count"], 6, "legacy rule counts the six missing sections")
+        self.assertEqual(before["完整档的一篇"]["gap_count"], 0)
+        self.assertEqual(before["旧客户端自由正文"]["structured"], 0)
+
+        dry = self.ingest.backfill_tiers(dry_run=True)
+        self.assertGreaterEqual(dry["documents_scanned"], 2)
+        self.assertGreaterEqual(dry["tier_thin"], 1)
+        self.assertGreaterEqual(dry["tier_full"], 1)
+        self.assertGreaterEqual(dry["gaps_changed"], 1)
+        conn = sqlite3.connect(self.db)
+        still_null = conn.execute("SELECT COUNT(*) FROM documents WHERE title = '缺坑的薄线索' AND tier IS NULL").fetchone()[0]
+        conn.close()
+        self.assertEqual(still_null, 1, "a dry run must not write")
+
+        real = self.ingest.backfill_tiers()
+        self.assertGreaterEqual(real["documents_scanned"], 2)
+        conn = sqlite3.connect(self.db)
+        conn.row_factory = sqlite3.Row
+        after = {
+            row["title"]: dict(row)
+            for row in conn.execute(
+                "SELECT title, tier, structured, gap_count, gaps FROM documents "
+                "WHERE title IN ('缺坑的薄线索', '完整档的一篇', '旧客户端自由正文')"
+            )
+        }
+        conn.close()
+        self.assertEqual(after["缺坑的薄线索"]["tier"], "thin")
+        self.assertEqual(after["缺坑的薄线索"]["gap_count"], 1, "thin rule: only the missing pitfall")
+        self.assertEqual([gap["key"] for gap in json.loads(after["缺坑的薄线索"]["gaps"])], ["pitfalls"])
+        self.assertEqual(after["完整档的一篇"]["tier"], "full")
+        self.assertEqual(after["完整档的一篇"]["gap_count"], 0)
+        self.assertIsNone(after["旧客户端自由正文"]["tier"], "pre-0.5.3 prose-only documents are not guessed")
+        self.assertEqual(after["旧客户端自由正文"]["structured"], 0)
+        self.assertEqual(self.ingest.backfill_tiers()["documents_scanned"], 0, "idempotent")
 
     def test_backfill_uses_the_writer_tier(self):
         status, accepted = self.post(self.document(

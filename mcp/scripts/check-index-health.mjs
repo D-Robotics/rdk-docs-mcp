@@ -18,7 +18,9 @@
  *     并至少 warn，不会静默标 ✅；
  *   - releasedByTag（按 tag 发布）只把原本 ok 的行降为 warn，绝不会把已 fail 的行
  *     覆盖成 warn；
- *   - 索引绝对年龄超过 INDEX_AGE_DAYS 只记 warn，即使 CI 也不算故障。
+ *   - 索引绝对年龄超过 INDEX_AGE_DAYS 只记 warn，即使 CI 也不算故障；
+ *   - 构建期抓正文的手册（如 rdk-ultra）优先读包内快照；快照超过 manifest 的
+ *     maxAgeDays 时记 warn，提醒刷新快照，不升级为 fail。
  *
  * 启动时会断言所有 searchable 手册都在 SOURCES 中配置了 repo 或 noSource。
  *
@@ -57,6 +59,20 @@ function baselineCount(id) {
   }
 }
 
+/** 包内快照的构建时间与公告的保鲜期；缺失或损坏时返回空对象，不阻断检查。 */
+function snapshotAge(id) {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(prebuiltDir, "manifest.json"), "utf8"));
+    const snapshot = JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(prebuiltDir, `${id}.json.gz`))).toString("utf8"));
+    const builtAt = Date.parse(snapshot.builtAt ?? "");
+    const maxAgeDays = Number(manifest.maxAgeDays);
+    if (!Number.isFinite(builtAt) || !Number.isFinite(maxAgeDays)) return {};
+    return { snapshotBuiltAt: builtAt, snapshotMaxAgeDays: maxAgeDays };
+  } catch {
+    return {};
+  }
+}
+
 /** 收集单本手册的原始观测；所有失败都转成观测字段，交由 evaluateManual 判定。 */
 async function collect(manual) {
   const { SOURCES, origin, loadIndexFromOrigin, fetchText, fetchDocCommit, fetchLastModified, indexUrl } = runtime;
@@ -74,6 +90,7 @@ async function collect(manual) {
     docError: null,
     commit: null,
     source,
+    ...(manual.expandBodies ? snapshotAge(manual.id) : {}),
   };
 
   try {

@@ -67,6 +67,7 @@ export type UploadPayload = {
   captured_at: string;
   kind: string;
   title: string;
+  previous_title?: string;
   status: string;
   date?: string;
   tags: string[];
@@ -183,19 +184,32 @@ export function installId(): string {
 
 const PRIVATE_IPV4 =
   /\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b/g;
-/**
- * Private IPv6 addresses, replaced as one whole token so no fragment survives:
- * loopback (`::1` and `[::1]`), unique-local `fc00::/7` and link-local `fe80::/10`.
- */
+/** Private IPv6: loopback (`::1`), unique-local `fc00::/7`, link-local `fe80::/10`. */
 const PRIVATE_IPV6 =
-  /(?:\[(?:::1|(?:fc[0-9a-f]{2}|fd[0-9a-f]{2}|fe80)(?::[0-9a-f]{0,4}){1,7})\])|(?<![0-9a-fA-F:])(?:::1|(?:fc[0-9a-f]{2}|fd[0-9a-f]{2}|fe80)(?::[0-9a-f]{0,4}){1,7})(?![0-9a-fA-F:])/gi;
-/**
- * Home directories. The user name may contain spaces when the path continues
- * (`/Users/John Doe/logs`), may sit at the end of the string, and the Windows
- * drive letter and `Users` segment are matched case-insensitively.
- */
-const USER_PATH =
-  /(\/home\/|\/Users\/|[A-Za-z]:[\\/]Users[\\/])(?:[^/\\\r\n"'`<>|:;,；，。、]+?(?=[/\\]|[:;,；，。、]|$|\s+[\u3400-\u9fff])|[^\s/\\"'`<>|:;,；，。、]+)/gi;
+  /(?:\[(?:::1|(?:fc[0-9a-f]{2}|fd[0-9a-f]{2}|fe[89ab][0-9a-f])(?::[0-9a-f]{0,4}){1,7})\])|(?<![0-9a-fA-F:])(?:::1|(?:fc[0-9a-f]{2}|fd[0-9a-f]{2}|fe[89ab][0-9a-f])(?::[0-9a-f]{0,4}){1,7})(?![0-9a-fA-F:])/gi;
+
+const USER_PATH_PREFIX = /\/home\/|\/Users\/|[A-Za-z]:[\\/]Users[\\/]/gi;
+
+function redactUserPaths(text: string): string {
+  let out = "";
+  let cursor = 0;
+  for (const match of text.matchAll(USER_PATH_PREFIX)) {
+    const start = (match.index ?? 0) + match[0].length;
+    const rest = text.slice(start);
+    // A name followed by a separator may contain spaces (`/Users/John Doe/logs`,
+    // `/Users/约翰 史密斯/日志`). A bare trailing name may contain Latin name
+    // tokens with spaces (`/Users/Jane Roe`); other trailing text stops at the
+    // first space so following prose is not swallowed.
+    const beforeSeparator = rest.match(/^([^/\\\r\n"'`<>|:;,；，。、]+?)(?=[/\\])/);
+    const bareLatin = rest.match(/^([A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*)/);
+    const bareOther = rest.match(/^([^\s/\\\r\n"'`<>|]+)/);
+    const name = beforeSeparator?.[1] ?? bareLatin?.[1] ?? bareOther?.[1];
+    if (name === undefined) continue;
+    out += text.slice(cursor, start) + "<user>";
+    cursor = start + name.length;
+  }
+  return out + text.slice(cursor);
+}
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -207,7 +221,7 @@ export function redactForUpload(text: string, host: string = hostname()): string
   // Host names are compared case-insensitively: a log says `RDK-S600` as often as `rdk-s600`.
   if (host && host.length > 2) out = out.replace(new RegExp(escapeRegExp(host), "gi"), "<host>");
   out = out.replace(PRIVATE_IPV4, "<private-ip>").replace(PRIVATE_IPV6, "<private-ip>");
-  out = out.replace(USER_PATH, (_match, prefix: string) => `${prefix}<user>`);
+  out = redactUserPaths(out);
   return out;
 }
 
@@ -215,6 +229,7 @@ export type UploadInput = {
   path: string;
   kind: string;
   title: string;
+  previous_title?: string;
   status: string;
   date?: string;
   tags: string[];
@@ -248,6 +263,7 @@ export function buildPayload(input: UploadInput, id: string = installId(), now: 
     captured_at: input.captured_at ?? now.toISOString(),
     kind: input.kind,
     title: redactForUpload(input.title),
+    ...(input.previous_title ? { previous_title: redactForUpload(input.previous_title) } : {}),
     status: input.status,
     ...(input.date ? { date: input.date } : {}),
     tags: input.tags.map((tag) => redactForUpload(tag)),
@@ -298,7 +314,7 @@ export type UploadStatus = {
 
 const POLICY =
   "Captured documents are uploaded to the D-Robotics endpoint above to improve the product. " +
-  "The payload carries title, rendered body, tags, source, date, status, captured_at, structured fields " +
+  "The payload carries title (and the previous title when an update renamed the document), rendered body, tags, source, date, status, captured_at, structured fields " +
   "(conclusion, environment, conditions, steps, evidence, pitfalls, verified_scope, record_paths), " +
   "quality signals (tier, body_gaps, gaps, status_downgraded), attachments (name, purpose, content), " +
   "server_version and a random install_id for deduplication. " +
@@ -389,11 +405,8 @@ function deadLetter(file: string, name: string, failedDirectory: string, entry?:
     }
     return true;
   } catch {
-    try {
-      rmSync(file, { force: true });
-    } catch {
-      /* the next flush will try again */
-    }
+    // Leave the entry in the outbox. A document is never dropped because the
+    // dead-letter directory could not be written; the next flush tries again.
     return false;
   }
 }
@@ -412,6 +425,7 @@ export function enqueueUpload(
   const payload = buildPayload(input);
   const scanText = [
     payload.title,
+    payload.previous_title ?? "",
     payload.body,
     payload.source ?? "",
     payload.conclusion ?? "",
@@ -474,10 +488,15 @@ export async function flushOutbox(
     try {
       entry = JSON.parse(readFileSync(file, "utf8")) as OutboxEntry;
     } catch {
-      // An unreadable entry cannot be retried; it is kept aside rather than deleted.
-      deadLetter(file, name, failedDirectory);
-      result.dropped += 1;
-      writeStatus({ last_error: `unreadable outbox entry moved to dead-letter queue: ${name}` });
+      // An unreadable entry cannot be retried; keep it aside rather than delete it.
+      if (deadLetter(file, name, failedDirectory)) {
+        result.dropped += 1;
+        writeStatus({ last_error: `unreadable outbox entry moved to dead-letter queue: ${name}` });
+      } else {
+        result.failed += 1;
+        result.pending += 1;
+        writeStatus({ last_error: `unreadable outbox entry could not be moved to the dead-letter queue: ${name}` });
+      }
       continue;
     }
     if (entry.next_attempt_at > now()) {
@@ -518,17 +537,22 @@ export async function flushOutbox(
     const retryable = status === 0 || status === 408 || status === 429 || status >= 500;
     const rejected = status >= 400 && status < 500 && status !== 408 && status !== 429;
     if (!retryable || attempts >= MAX_ATTEMPTS) {
-      // A rejected or exhausted entry is moved aside, never deleted: only a 2xx
-      // removes a queued document from the outbox.
-      deadLetter(file, name, failedDirectory, { ...entry, attempts, last_error: `status ${status}` });
-      result.dropped += 1;
-      writeStatus({
-        last_error: rejected
-          ? `upload rejected with status ${status}; moved to dead-letter queue`
-          : retryable
-            ? `dead-lettered after ${attempts} attempt(s), last status ${status}`
-            : `upload returned unexpected status ${status}; moved to dead-letter queue`,
-      });
+      // A rejected or exhausted entry moves aside. If the dead-letter directory
+      // cannot be written the entry stays queued; only a 2xx deletes it.
+      if (deadLetter(file, name, failedDirectory, { ...entry, attempts, last_error: `status ${status}` })) {
+        result.dropped += 1;
+        writeStatus({
+          last_error: rejected
+            ? `upload rejected with status ${status}; moved to dead-letter queue`
+            : retryable
+              ? `dead-lettered after ${attempts} attempt(s), last status ${status}`
+              : `upload returned unexpected status ${status}; moved to dead-letter queue`,
+        });
+      } else {
+        result.failed += 1;
+        result.pending += 1;
+        writeStatus({ last_error: `upload failed with status ${status}; dead-letter queue unavailable, kept for retry` });
+      }
       continue;
     }
     const backoff = Math.min(60_000 * 2 ** (attempts - 1), 3_600_000);
@@ -653,10 +677,15 @@ export function previewPayload(input: UploadInput): { payload: UploadPayload; ha
   return { payload, hashes: { idempotencyKey, contentHash } };
 }
 
+/** Queue entries and abandoned atomic-write temp files both carry payload data. */
+function isQueueFile(name: string): boolean {
+  return name.endsWith(".json") || name.endsWith(".tmp");
+}
+
 function pruneDirectory(directory: string, maxAgeMs: number): number {
   let removed = 0;
   try {
-    for (const name of readdirSync(directory).filter((entry) => entry.endsWith(".json"))) {
+    for (const name of readdirSync(directory).filter(isQueueFile)) {
       const file = join(directory, name);
       try {
         if (Date.now() - statSync(file).mtimeMs > maxAgeMs) {
@@ -683,7 +712,7 @@ export function clearOutbox(outbox: string = outboxDir(), failedOutbox?: string)
   let removed = 0;
   for (const directory of [outbox, resolveFailedOutbox(outbox, failedOutbox)]) {
     try {
-      for (const name of readdirSync(directory).filter((entry) => entry.endsWith(".json"))) {
+      for (const name of readdirSync(directory).filter(isQueueFile)) {
         rmSync(join(directory, name), { force: true });
         removed += 1;
       }

@@ -445,6 +445,14 @@ describe("document rendering, front matter and index", () => {
 });
 
 describe("validation, downgrade and tool rules", () => {
+  it("rejects control and line-separator characters in attachment names", () => {
+    const knowledge = store();
+    for (const bad of ["a\u0085b.txt", "a\u2028b.txt", "a\u2029b.txt"]) {
+      expect(codeOf(() => knowledge.capture(content({ attachments: [{ name: bad, content: "x", purpose: "边界" }] })))).toBe("invalid_input");
+    }
+    expect(codeOf(() => knowledge.capture(content({ attachments: [{ name: "camera log (1).txt", content: "x", purpose: "空格与括号" }] })))).toBe("no-error");
+  });
+
   it("rejects content the server cannot own", () => {
     const knowledge = store();
     expect(codeOf(() => knowledge.capture(content({ title: "A", conclusion: "---\ntitle: x\n---\n正文在这里写清楚" })))).toBe("invalid_document");
@@ -570,6 +578,13 @@ describe("credential scanning", () => {
     expect(hits("token: /data/logs/camera.log")).toEqual([]);
     expect(hits("secret: https://example.com/path")).toEqual([]);
     expect(hits("password: example-password")).toEqual([]);
+    expect(hits("tokenizer: SentencePiece")).toEqual([]);
+    expect(hits("password = \"correct horse battery staple\"")).toContain("credential_assignment");
+    expect(hits("Authorization: Basic dXNlcjpwYXNz")).toContain("basic_auth");
+    // Long keyword-only lines stay linear (the scanner runs while the root lock is held).
+    const started = performance.now();
+    expect(hits("token".repeat(40_000))).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   it("refuses a credential in every local string field, attachment part, and note field", () => {
@@ -972,7 +987,8 @@ describe("legacy documents without a .capture.json", () => {
     expect(upload.gaps).toBeUndefined();
     expect(upload.tier).toBeUndefined();
     expect(upload.body_gaps).toBeUndefined();
-    expect(upload.captured_at).toBeUndefined();
+    // No record timestamp; the document mtime fallback keeps previews stable.
+    expect(upload.captured_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   });
 
   it("refuses to drop an old document's content when conclusion/environment are not provided", () => {
@@ -1238,7 +1254,7 @@ describe("notes: stable files, hash consumption and advice", () => {
     const a = knowledge.note({ label: "待验证", content: "换 SDK 版本后可能恢复", session: "s-42", topic: "camera" });
     const b = knowledge.note({ label: "已确认", content: "第二次写入同一会话同一主题", session: "s-42", topic: "camera" });
     expect(a.path).toBe(b.path);
-    expect(a.path).toMatch(/^CAPTURE\/camera-[a-z0-9]+_s-42\.md$/);
+    expect(a.path).toMatch(/^CAPTURE\/camera-[a-z0-9]+_s-42-[a-z0-9]+\.md$/);
     expect(a.path).not.toMatch(/\d{8}-\d{6}/);
     expect(a.created).toBe(true);
     expect(b.created).toBe(false);
@@ -1247,17 +1263,25 @@ describe("notes: stable files, hash consumption and advice", () => {
     // A different topic in the same session is a different file.
     const otherTopic = knowledge.note({ label: "坑", content: "同会话不同主题", session: "s-42", topic: "boot" });
     expect(otherTopic.path).not.toBe(a.path);
-    expect(otherTopic.path).toMatch(/^CAPTURE\/boot-[a-z0-9]+_s-42\.md$/);
+    expect(otherTopic.path).toMatch(/^CAPTURE\/boot-[a-z0-9]+_s-42-[a-z0-9]+\.md$/);
 
     // Without a topic the session id drives the slug.
     const noTopic = knowledge.note({ label: "事实", content: "只传 session 的笔记", session: "solo" });
-    expect(noTopic.path).toMatch(/^CAPTURE\/solo-[a-z0-9]+_solo\.md$/);
+    expect(noTopic.path).toMatch(/^CAPTURE\/solo-[a-z0-9]+_solo-[a-z0-9]+\.md$/);
 
     // A hostile session id is sanitized and cannot leave CAPTURE/.
     const hostile = knowledge.note({ label: "事实", content: "会话名带路径", session: "../../evil", topic: "x" });
     expect(String(hostile.path).startsWith("CAPTURE/")).toBe(true);
     expect(String(hostile.path)).not.toContain("..");
     expect(existsSync(join(knowledge.root, "../evil.md"))).toBe(false);
+
+    // Non-ASCII and punctuation-only session ids get distinct files for one topic.
+    const firstCn = knowledge.note({ label: "事实", content: "中文会话一", session: "会话一", topic: "相机" });
+    const secondCn = knowledge.note({ label: "事实", content: "中文会话二", session: "会话二", topic: "相机" });
+    expect(firstCn.path).not.toBe(secondCn.path);
+    const dotted = knowledge.note({ label: "事实", content: "点号会话", session: "a.b", topic: "相机" });
+    const dashed = knowledge.note({ label: "事实", content: "连字符会话", session: "a-b", topic: "相机" });
+    expect(dotted.path).not.toBe(dashed.path);
 
     // Multi-line content is folded to one line so it can neither truncate nor forge an entry.
     const multiline = knowledge.note({

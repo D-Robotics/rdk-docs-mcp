@@ -284,5 +284,9 @@ process.stdin.on("data", (chunk) => {
 });
 process.stdin.on("end", () => {
   // A client that pipes its requests and closes stdin still gets its answers.
-  Promise.allSettled([...pending]).then(() => process.exit(0));
+  // Let the event loop drain so a large reply is flushed before exit; an
+  // explicit process.exit here truncates stdout when the pipe is busy.
+  Promise.allSettled([...pending]).then(() => {
+    process.exitCode = 0;
+  });
 });

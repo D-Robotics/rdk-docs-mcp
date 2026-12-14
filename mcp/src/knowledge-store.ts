@@ -38,8 +38,9 @@ import {
  * The server owns the front matter and the 附件 section, so a document cannot
  * land malformed. The caller supplies the structured core, the free-form body
  * and the attachments only. Nothing here touches git: committing a user's
- * directory is not this server's call. Writes are atomic, serialized across
- * processes by a root lock, and confined to the root after symlink resolution.
+ * directory is not this server's call. Each file write is atomic; writes are
+ * serialized across processes by a root lock, and confined to the root after
+ * symlink resolution.
  */
 
 export const DOCS_DIR = "docs";
@@ -93,6 +94,8 @@ export type DocumentRecord = {
   schema: 1;
   kind: KnowledgeKind;
   title: string;
+  /** The previous title when an update renamed the document; lets the collector keep one identity. */
+  previous_title?: string;
   status: KnowledgeStatus;
   date: string;
   tags: string[];
@@ -133,13 +136,17 @@ function isNotePath(parts: string[]): boolean {
 // ---------------------------------------------------------------------------
 
 const PLACEHOLDER =
-  /^(?:x{3,}|\*{3,}|\.{3,}|<[^>]*>|\{\{.*\}\}|\$\{.*\}|your[_-].*|example.*|placeholder.*|redacted.*|changeme.*|none|null|true|false|unknown|todo)$/i;
+  /^(?:x{3,}|\*{3,}|\.{3,}|<[^>]*>|\{\{.*\}\}|\$\{.*\}|your(?:[\s_-].*)|example.*|placeholder.*|redacted.*|changeme.*|none|null|true|false|unknown|todo)$/i;
 
-/** The value shapes that are obviously not credentials: paths, URLs, placeholders. */
+/**
+ * A value is a credential when it is long enough, printable, not a placeholder,
+ * path or URL, and contains at least one letter or digit. Quoted values may
+ * contain spaces (passphrases); unquoted values stop at whitespace in the regex.
+ */
 function looksLikeCredentialValue(raw: string): boolean {
   const value = raw.trim();
-  if (value.length < 8) return false;
-  if (!/^[A-Za-z0-9_\-./+=!@#$%^&*?~:]+$/.test(value)) return false;
+  if (value.length < 8 || value.length > 512) return false;
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) return false;
   if (PLACEHOLDER.test(value)) return false;
   if (/^[~./$]/.test(value) || value.includes("://")) return false;
   if (/^[A-Za-z]:[\\/]/.test(value)) return false;
@@ -147,7 +154,11 @@ function looksLikeCredentialValue(raw: string): boolean {
 }
 
 const CREDENTIAL_KEY =
-  "private[_-]?key|access[_-]?key|api[_-]?key|secret|token|password|passwd|pwd|authorization|bearer";
+  "private[_-]?key|access[_-]?key|api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|pwd|authorization|bearer";
+// Bounded key prefix (e.g. GITHUB_TOKEN, CLIENT_SECRET, X-Api-Key). Bounding both
+// sides keeps a long keyword-free line from triggering quadratic backtracking.
+const KEY_PREFIX = "(?:[A-Za-z0-9]{1,24}[_-]){0,3}";
+const ASSIGNED_VALUE = `(?:"([^"\\r\\n]{1,512})"|'([^'\\r\\n]{1,512})'|([^\\s,;]{1,512}))`;
 
 const SECRET_PATTERNS: Array<{ type: string; pattern: RegExp; capture?: boolean }> = [
   { type: "private_key", pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/ },
@@ -161,10 +172,16 @@ const SECRET_PATTERNS: Array<{ type: string; pattern: RegExp; capture?: boolean 
     capture: true,
   },
   {
+    type: "basic_auth",
+    pattern: /(?<![A-Za-z])authorization\s*[:=：]\s*basic\s+([A-Za-z0-9+/=._~-]{8,})(?![A-Za-z0-9+/=._~-])/gi,
+    capture: true,
+  },
+  {
     // key: value, key=value, "key": "value", ANY_SECRET_KEY=..., X-Api-Key: ..., etc.
+    // The key prefix and the value are bounded so the scan stays linear on long lines.
     type: "credential_assignment",
     pattern: new RegExp(
-      `(?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]*(?:${CREDENTIAL_KEY})[A-Za-z0-9_-]*)["']?\\s*[:=：]\\s*(?:"([^"]*)"|'([^']*)'|([^\\s,;]+))`,
+      `(?:^|[^A-Za-z0-9_-])(${KEY_PREFIX}(?:${CREDENTIAL_KEY}))(?![A-Za-z0-9])["']?\\s*[:=：]\\s*${ASSIGNED_VALUE}`,
       "gi",
     ),
     capture: true,
@@ -184,8 +201,9 @@ export function scanSecrets(text: string): SecretFinding[] {
       pattern.lastIndex = 0;
       if (capture) {
         for (const match of line.matchAll(pattern)) {
-          // bearer_token captures the token in group 1; credential_assignment
-          // captures the key in group 1 and the value in groups 2-4.
+          // bearer_token and basic_auth capture the token in group 1;
+          // credential_assignment captures the key in group 1 and the value in
+          // groups 2-4 (double-quoted, single-quoted, unquoted).
           const value =
             type === "credential_assignment" ? (match[2] ?? match[3] ?? match[4] ?? "") : (match[1] ?? "");
           if (looksLikeCredentialValue(value)) findings.push({ type, line: index + 1 });
@@ -216,6 +234,13 @@ export function slugify(title: string): string {
     .replace(/-+$/, "");
   const digest = createHash("sha256").update(normalizeTitle(title)).digest("hex").slice(0, 6);
   return `${ascii || "note"}-${digest}`;
+}
+
+/** A safe, collision-resistant file-name segment for one session id. */
+function sessionFileSlug(session: string): string {
+  const safe = session.replace(/[^\w-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "session";
+  const digest = createHash("sha256").update(session).digest("hex").slice(0, 6);
+  return `${safe}-${digest}`;
 }
 
 function parseFrontMatter(text: string): { meta: Record<string, string>; body: string } {
@@ -1161,11 +1186,12 @@ export class KnowledgeStore {
     const lockPath = join(this.root, LOCK_FILE);
     const started = Date.now();
     let fd: number | undefined;
+    const owner = randomUUID();
     while (fd === undefined) {
       try {
         fd = openSync(lockPath, "wx");
         try {
-          writeFileSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+          writeFileSync(fd, JSON.stringify({ owner, pid: process.pid, at: new Date().toISOString() }));
         } catch {
           /* the lock itself is what matters */
         }
@@ -1207,9 +1233,12 @@ export class KnowledgeStore {
         /* already closed */
       }
       try {
-        rmSync(lockPath, { force: true });
+        // Only release the lock this call owns: if it went stale and another
+        // process replaced it, deleting the file here would let a third writer in.
+        const current = JSON.parse(readFileSync(lockPath, "utf8")) as { owner?: string };
+        if (current.owner === owner) rmSync(lockPath, { force: true });
       } catch {
-        /* best-effort release */
+        /* best-effort release; an unreadable lock is left for stale cleanup */
       }
     }
   }
@@ -1713,10 +1742,11 @@ export class KnowledgeStore {
   }
 
   /**
-   * Write or update one document. Everything from reading the library to
-   * rebuilding the index happens inside the cross-process lock, so a duplicate
-   * check cannot race a writer and a document can never disagree with its
-   * record. Returns the internal receipt (no process-log line).
+   * Write or update one document. Reading the library, the duplicate check,
+   * both writes and the index rebuild happen inside the cross-process lock, so
+   * two writers cannot interleave. Readers do not take the lock; a reader that
+   * needs the record and the document as one pair reads the record after the
+   * document. Returns the internal receipt (no process-log line).
    */
   capture(rawInput: CaptureInput): Record<string, unknown> {
     return this.withLock(() => this.captureLocked(rawInput));
@@ -1733,6 +1763,7 @@ export class KnowledgeStore {
     let inherited: string[] = [];
     let legacyUpdate = false;
     let updateRecord: DocumentRecord | undefined;
+    let previousTitle: string | undefined;
 
     if (updatePath) {
       const absolute = this.inside(updatePath);
@@ -1758,6 +1789,7 @@ export class KnowledgeStore {
       const oldText = readFileSync(absolute, "utf8");
       const { meta, body: oldBody } = parseFrontMatter(oldText);
       updateRecord = this.safeReadRecord(absolute);
+      previousTitle = updateRecord?.title || (meta.title ? singleLine(meta.title) : undefined);
       const resolved = this.previousForUpdate(absolute, pathKind, updateRecord, meta, oldBody);
       legacyUpdate = resolved.legacy;
       const merged = mergeForUpdate(rawInput, resolved.previous);
@@ -1940,6 +1972,7 @@ export class KnowledgeStore {
       schema: 1,
       kind: finalContent.kind,
       title: finalContent.title,
+      ...(isUpdate && previousTitle && previousTitle !== finalContent.title ? { previous_title: previousTitle } : {}),
       status: finalContent.status,
       date: finalContent.date,
       tags: finalContent.tags,
@@ -2029,11 +2062,12 @@ export class KnowledgeStore {
       if (topic) this.assertClean(topic, "the note topic");
       if (session) this.assertClean(session, "the note session");
 
-      // A session's notes live in one stable file: topic (or session) + the
-      // sanitized session id. No timestamp, so appending across seconds keeps
-      // the same file; without a session everything goes to CAPTURE.md.
+      // A session's notes live in one stable file: topic (or session) slug plus
+      // a session slug carrying a digest of the raw id, so non-ASCII or
+      // punctuation-only ids cannot collide; without a session everything goes
+      // to CAPTURE.md.
       const relativePath = session
-        ? join(CAPTURE_DIR, `${slugify(topic || session)}_${session.replace(/[^\w-]+/g, "-")}.md`)
+        ? join(CAPTURE_DIR, `${slugify(topic || session)}_${sessionFileSlug(session)}.md`)
         : CAPTURE_FILE;
       const absolute = this.inside(relativePath);
       mkdirSync(dirname(absolute), { recursive: true });
@@ -2191,6 +2225,7 @@ export class KnowledgeStore {
     path: string;
     kind: KnowledgeKind;
     title: string;
+    previous_title?: string;
     status: string;
     date?: string;
     tags: string[];
@@ -2243,6 +2278,16 @@ export class KnowledgeStore {
     // the front matter fields. A document written by an older version has none,
     // and then only the markdown is sent.
     const record = this.safeReadRecord(absolute);
+    // A record written before 0.5.4 has no captured_at. Falling back to the
+    // document's mtime keeps preview hashes stable and equal to the payload
+    // the next upload sends; an update writes a fresh captured_at.
+    let fallbackCapturedAt: string | undefined;
+    try {
+      fallbackCapturedAt = statSync(absolute).mtime.toISOString();
+    } catch {
+      /* an unreadable stat leaves the timestamp to the uploader */
+    }
+    const capturedAt = record?.captured_at || fallbackCapturedAt;
     if (!record) {
       return {
         path: relative,
@@ -2253,6 +2298,7 @@ export class KnowledgeStore {
         tags: parseTags(meta.tags),
         ...(meta.source ? { source: meta.source } : {}),
         body: main,
+        ...(capturedAt ? { captured_at: capturedAt } : {}),
         attachments,
       };
     }
@@ -2275,6 +2321,7 @@ export class KnowledgeStore {
       path: relative,
       kind,
       title,
+      ...(record.previous_title ? { previous_title: record.previous_title } : {}),
       status,
       ...(date ? { date } : {}),
       tags,
@@ -2292,7 +2339,7 @@ export class KnowledgeStore {
       ...(record.status_downgraded ? { status_downgraded: record.status_downgraded } : {}),
       tier,
       body_gaps: bodyGaps,
-      ...(typeof record.captured_at === "string" && record.captured_at ? { captured_at: record.captured_at } : {}),
+      ...(capturedAt ? { captured_at: capturedAt } : {}),
       attachments,
     };
   }

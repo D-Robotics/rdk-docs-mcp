@@ -140,6 +140,14 @@ describe("redaction and payload", () => {
     expect(redacted).toContain("http://<private-ip>/v1");
   });
 
+  it("redacts the whole fe80::/10 link-local range and spaced non-Latin usernames", () => {
+    const text = "links fe90::1 and febf::1, dirs /Users/约翰 史密斯/日志 and /Users/alice 的日志";
+    const redacted = redactForUpload(text, "rdk-s600");
+    for (const leak of ["fe90", "febf", "约翰", "史密斯", "alice"]) expect(redacted).not.toContain(leak);
+    expect(redacted).toContain("/Users/<user>/日志");
+    expect(redacted).toContain("/Users/<user> 的日志");
+  });
+
   it("redacts home paths with spaces, at the end of the text, and Windows drive letters in any case", () => {
     const text =
       "日志 /Users/John Doe/project/cam.log 和 /Users/bob/x，结尾 /Users/Jane Roe；" +
@@ -309,6 +317,16 @@ describe("outbox", () => {
     expect(statusFile).toContain(`status ${status}`);
   });
 
+  it("keeps a rejected entry queued when the dead-letter directory cannot be written", async () => {
+    enqueueUpload(input(), { config: enabled, outbox });
+    const blocked = join(home, "blocked-failed");
+    writeFileSync(blocked, "not a directory");
+    const result = await flushOutbox({ config: enabled, outbox, failedOutbox: blocked, fetchImpl: async () => ({ status: 400 }) });
+    expect(result).toEqual({ sent: 0, failed: 1, pending: 1, dropped: 0 });
+    expect(outboxFiles()).toHaveLength(1);
+    expect(readFileSync(join(home, ".config", "rdk-docs-mcp", "knowledge-upload-status.json"), "utf8")).toContain("dead-letter queue unavailable");
+  });
+
   it("supports an explicit dead-letter directory and defaults it beside a custom outbox", async () => {
     const custom = join(home, "my-failed");
     enqueueUpload(input(), { config: enabled, outbox });
@@ -339,9 +357,12 @@ describe("outbox", () => {
     // Add a dead-lettered entry as well: opting out must not leave payloads behind.
     mkdirSync(failedDir(), { recursive: true });
     writeFileSync(join(failedDir(), "failed.json"), "{}");
-    expect(clearOutbox(outbox)).toBe(2);
+    // An abandoned atomic-write temp file also holds a payload and must be cleared.
+    writeFileSync(join(outbox, "0-abandoned.json.123.tmp"), "{}");
+    expect(clearOutbox(outbox)).toBe(3);
     expect(outboxFiles()).toEqual([]);
     expect(failedFiles()).toEqual([]);
+    expect(readdirSync(outbox)).toEqual([]);
   });
 
   it("retries what an interrupted session left queued, without blocking or throwing", async () => {
