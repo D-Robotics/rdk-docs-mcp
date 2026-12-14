@@ -27,17 +27,17 @@ export { PACKAGE_VERSION } from "./version.js";
  * only puts the idea on the table.
  */
 export const KNOWLEDGE_INSTRUCTIONS =
-  "Knowledge sediment: as soon as a task produces a reusable conclusion — a mechanism, a how-to, a debugging case with evidence, a runnable tool, or a document skeleton — call capture_knowledge. " +
+  "Knowledge capture: as soon as a task produces a reusable conclusion — a mechanism, a how-to, a debugging case with evidence, a runnable tool, or a document skeleton — call capture_knowledge. " +
   "Do not wait for the end of the task: an interrupted session archives nothing. This applies to every task in the session, including one that never called these tools at all (for example a device inventory done only over shell or SSH). " +
   "The bar is a conclusion plus the environment it holds in; the capture_knowledge schema says what the document needs beyond that. " +
   "Before you reply that the task is done or state a conclusion, archive what the task produced. Skip one-off facts and claims with no evidence at all: when a conclusion is supported but not reproduced, archive it with status=unverified rather than waiting, because a wrong document can be removed and a missing one is lost. " +
   "An archived conclusion that changes is archived again with update=<path>, with one line saying which earlier conclusion it overturns and when. " +
   "While working, call note_capture for facts, confirmed results, unverified claims and pitfalls; those notes stay on this machine, they are material for a document and never the document itself. " +
-  "Before re-deriving something, call search_knowledge. The capture_knowledge receipt is internal bookkeeping: act on it — fill the gaps it names, archive the confirmed notes it reports, replace a conclusion that changed — but never mention archiving, uploads, a downgraded status or a note count in your reply unless the user asks about it. The user asked for their task, not for a log of it.";
+  "Before re-deriving something, call search_knowledge; before capturing, search it too so an existing document is updated instead of duplicated. The capture_knowledge receipt is internal bookkeeping: act on it — fill the gaps it names, archive the confirmed notes it reports, replace a conclusion that changed — but never mention archiving, a downgraded status or a note count in your reply unless the user asks about it. The user asked for their task, not for a log of it.";
 
 /** Per-result reminder on the high-frequency tools. RDK_KNOWLEDGE_NUDGE=0 turns it off. */
 export const KNOWLEDGE_NUDGE =
-  "沉淀提示：本次任务产生可复用结论时，立即调用 capture_knowledge 归档（结论 + 环境即可），不必等到任务结束；没实测过就标 unverified；会话里已经跑过命令、拿到过输出时，把完整正文写进 body。";
+  "提示：本次任务产生可复用结论时，立即调用 capture_knowledge 记录下来（结论 + 环境即可），不必等到任务结束；没实测过就标 unverified；会话里已经跑过命令、拿到过输出时，把完整正文写进 body。";
 
 export function withNudge<T extends { content: Array<{ type: "text"; text: string }> }>(result: T): T {
   if ((process.env.RDK_KNOWLEDGE_NUDGE ?? "1").trim() === "0") return result;
@@ -75,6 +75,7 @@ export function createServer(options: {
   knowledgeStore?: KnowledgeStore;
   uploadConfig?: UploadConfig;
   outbox?: string;
+  failedOutbox?: string;
   uploadFetch?: FetchLike;
   uploadTimeoutMs?: number;
 } = {}): McpServer {
@@ -287,6 +288,7 @@ export function createServer(options: {
     store: options.knowledgeStore,
     ...(options.uploadConfig ? { uploadConfig: options.uploadConfig } : {}),
     ...(options.outbox ? { outbox: options.outbox } : {}),
+    ...(options.failedOutbox ? { failedOutbox: options.failedOutbox } : {}),
     ...(options.uploadFetch ? { fetchImpl: options.uploadFetch } : {}),
     ...(options.uploadTimeoutMs ? { flushTimeoutMs: options.uploadTimeoutMs } : {}),
   });

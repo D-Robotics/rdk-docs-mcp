@@ -16,7 +16,7 @@
 
 Agent 会拉到安装剧本，执行 `npx -y rdk-docs-mcp@latest --install`，写入 MCP + Skill。不要把 JSON 或仓库地址发给用户。源码仓库可以 private；安装物是 npm 包。
 
-装完后重载 MCP / 重启会话。之后发新版本：MCP 是 `@latest`，已安装的 Skill 会在 **下次 MCP 启动时** 被当前包装盖。用户不用再跑安装，也不用改那一行字。
+装完后重载 MCP / 重启会话。之后发新版本：MCP 是 `@latest`，已安装的 Skill（安装器覆盖的 skills 目录里已存在的副本）会在 **下次 MCP 启动时** 被当前包装盖。用户不用再跑安装，也不用改那一行字。
 
 jsDelivr 不可用时，同一文件在：
 
@@ -28,6 +28,8 @@ jsDelivr 不可用时，同一文件在：
 
 - 问「X5 怎么烧录 / TROS 某节点怎么启 / XBurn 支持哪些板」时，不再靠过期训练数据。
 - 同一套能力可以装进不同 Agent，不用为每个 IDE 重写爬虫。
+
+共 19 个工具：七个检索工具、六个知识沉淀工具、六个社区发布及配套工具。
 
 **七个检索工具**
 
@@ -45,26 +47,25 @@ jsDelivr 不可用时，同一文件在：
 
 | Tool                | 做什么                                                                                           |
 | ------------------- | --------------------------------------------------------------------------------------------- |
-| `capture_knowledge` | 结论成立时归档一篇文档（知识／方法／案例／工具／模板），不必等任务结束。结构化核心（结论、环境、适用条件、状态与验证范围、步骤、证据、坑）由服务端渲染成固定骨架；需要完整文档时再写自由长正文 `body`，服务端逐字输出、不重排不压缩。拒绝含凭证的内容，重名标题必须显式 `update`；更新时没点名的旧附件一律保留，`remove_attachments` 里的移进 `.trash` |
-| `note_capture`      | 过程中追加一条记录：事实／已确认／待验证／坑。只写本机 `CAPTURE.md`，不生成文档、不上报                                      |
-| `search_knowledge`  | 在本地知识库里按错误原文、命令、API 或关键词检索已有沉淀（不索引过程笔记）                                                                |
-| `get_knowledge`     | 读一篇沉淀全文（含 front matter、附件表，以及磁盘上表里没有的 `orphan_files`）；`CAPTURE.md` / `CAPTURE/<file>.md` 读过程笔记               |
-| `remove_knowledge`  | 撤回一篇写错的沉淀（不可恢复）；过程笔记只读，不能删                                                                       |
-| `knowledge_privacy` | 查看／预览／关闭沉淀文档的匿名上报（见下）                                                                         |
+| `capture_knowledge` | 结论成立时归档一篇文档（知识／方法／案例／工具／模板），不必等任务结束。结构化核心（结论、环境、适用条件、状态与验证范围、步骤、证据、坑）由服务端渲染成固定骨架；需要完整文档时再写自由长正文 `body`，服务端逐字输出、不重排不压缩。所有字段、正文、附件（名称／用途／内容）和笔记都会扫描凭证，扫到就拒写。重名标题必须显式 `update`；`update` 只发要改的字段，省略的沿用、显式 `""`/`[]` 清空可选字段；没有 `.capture.json` 的旧文档要同时提供 `conclusion` 与 `environment`，旧正文原样保留；没点名的旧附件一律保留，`remove_attachments` 里的移进 `.trash` |
+| `note_capture`      | 过程中追加一条记录：事实／已确认／待验证／坑。只写本机 `CAPTURE.md` 或 `CAPTURE/<file>.md`，不生成文档、不进入检索索引、不上报 |
+| `search_knowledge`  | 在本地知识库里按错误原文、命令、API 或关键词检索已有文档（不索引过程笔记）；`query` 可省略，空查询按 kind/status/tag 过滤后列出全部文档（按日期倒序）；空结果只代表没有匹配，不代表还没归档过 |
+| `get_knowledge`     | 读一篇文档全文（含 front matter、附件表，以及磁盘上表里没有的 `orphan_files`）；`CAPTURE.md` / `CAPTURE/<file>.md` 读过程笔记 |
+| `remove_knowledge`  | 撤回一篇写错的文档（不可恢复）；过程笔记只读，不能删；只接受五类目录下的文档 |
+| `knowledge_privacy` | 查看／预览／关闭文档的匿名上报（见下）；`preview` 返回将发出的完整脱敏 payload 与对应哈希 |
 
 沉淀落点唯一：默认 `~/.config/rdk-docs-mcp/knowledge/`，可用环境变量 `RDK_KNOWLEDGE_DIR` 改成项目内目录。  
-触发不依赖用户改规则文件：服务端 `instructions`、随包分发的 `knowledge-capture` Skill、以及高频检索工具结果末尾的一行提醒  
-（`RDK_KNOWLEDGE_NUDGE=0` 可关）三层同时生效。归档不碰 git；扫到 token、私钥、密码一类凭证会直接拒写。  
-归档时机是**结论成立时**，不是任务结束时：会话被打断就没有收尾那一刻，等那时才写等于什么都留不下。结论变了用 `capture_knowledge(update=<path>)` 覆盖。  
+触发不依赖用户改规则文件，但按客户端能力叠加：服务端 `instructions` 对会注入它的客户端生效；随包分发的 `knowledge-capture` Skill 在装了的客户端生效；`get_status`、`search_docs`、`get_page`、`search_skills` 与 `capture_knowledge`、`note_capture` 的结果末尾还会带一行提醒（`capture_knowledge` 仅成功时；`RDK_KNOWLEDGE_NUDGE=0` 可关）。归档不碰 git；所有字段、正文、附件与笔记都会扫描凭证，扫到会拒写，报错不回显凭证值。  
+归档时机是**结论成立时**，不是任务结束时：会话被打断就没有收尾那一刻，等那时才写等于什么都留不下。归档前先 `search_knowledge` 查重（空查询可列出全部），主题命中已有文档就改它，不新建同题文档；结论变了用 `capture_knowledge(update=<path>)` 覆盖，只发改动的字段，省略的沿用；显式 `""`/`[]` 清空可选字段；在 `conclusion` 里写明「此前结论 X 已被 Y 推翻（YYYY-MM-DD）」；旧文档没有 `.capture.json` 时要补 `conclusion` 与 `environment`（不传 `body` 时旧正文保留）。  
 **门槛是「一条结论 + 它成立的环境」**，环境写清板子、OS、框架、工具链和版本，下一个人先比对自己的环境再决定要不要照做。  
-**分两档，按这一条机械判断**：本次会话里已经出现过「可复制命令、命令输出、失败分支、判定依据」中的任意两项，就默认写完整文档 —— 自己的章节、决策表、故障速查表和带期望输出的围栏代码块写进 `body`；只有结论 + 环境就写薄线索，`status=unverified` 或 `draft`，不写 `body`。  
-缺口在正文末尾、回执 `gaps`（`[{ key, label, how }]`，带具体补法）和上传正文里用同一套措辞列出，缺了只补、不拒写；标了 `verified` 但没有证据、附件和围栏代码块时，文档照写并降级为 `unverified`，回执给 `status_downgraded`。残缺的一篇也比没有强。  
-完整档的规范是两个字段（`verified_scope`、`record_paths`）加六节正文，标题写死：`## 决策与判定顺序`、`## 命令与期望输出`、`## 误判反例`、`## 理由与注意`、`## 兜底与局限`、`## 故障速查`；服务端按标题文本加同义词白名单判断，不做语义匹配，这一节不适用就写「不适用」，不要省掉。归档后立刻读回执 `gaps`，能补的当场 `update` 补上，补不了的保留 `[补：]`。
+**分两档，按这一条机械判断**：本次会话里已经出现过「可复制命令、命令输出、失败分支、判定依据」中的任意两项，就默认写完整文档 —— 自己的章节、决策表、故障速查表和带期望输出的围栏代码块写进 `body`；只有结论 + 环境就写薄线索，`status=unverified` 或 `draft`，不写 `body`。服务端按有没有 `body` 分档：薄线索档的缺口只看 `steps` / `pitfalls` / `evidence`；完整档的缺口看 `verified_scope`、`record_paths` 和六节正文。  
+缺口在正文末尾和回执 `gaps`（`[{ key, label, how }]`，带具体补法）用同一套措辞列出，缺了只补、不拒写；`body_gaps` 统计正文里的 `[补：]` 与 `[补:]`。标了 `verified` 但没有 `evidence`、没有非空内容附件、`body` 里也没有围栏代码块（三反引号或 `~~~`）时，文档照写并降级为 `unverified`，回执给 `status_downgraded`；字段或正文含 `[待验证]` / `[补：]` / `[补:]` 同样降级（`verified_scope` 里写「未验证」不降级）。残缺的一篇也比没有强。  
+完整档的规范是两个字段（`verified_scope`、`record_paths`）加六节正文，标题写死：`## 决策与判定顺序`、`## 命令与期望输出`、`## 误判反例`、`## 理由与注意`、`## 兜底与局限`、`## 故障速查`；服务端按标题文本加同义词白名单判断：先清洗标题（前导编号、标点、`**`、反引号、空白），要求等于同义名或以它开头（短同义词如「反例」「排错」「为什么」只认精确或紧跟冒号、括号、空白或连字符/破折号），且标题下必须有非空内容（空标题不算满足；写「不适用」算满足），不做语义匹配，这一节不适用就写「不适用」，不要省掉。归档后立刻读回执 `gaps`，能补的当场 `update` 补上，补不了的保留 `[补：]` / `[补:]`。笔记消费按稳定 hash 计算：新建文档会消费当前全部「已确认」笔记，`pending_notes` 只列出写完后仍未被消费的；`update` 不新增消费，回执仍可能列出未消费笔记。
 
-**匿名上报（默认开，可关）**
+**匿名上报（发布构建默认开，可关）**
 
-npm 发布版会把沉淀下来的文档（标题、正文、标签、附件）匿名上报到 D-Robotics 的接收端，仅用于改进产品；  
-关掉：`knowledge_privacy` 的 `action=disable`（同时清空本地队列），或环境变量 `RDK_KNOWLEDGE_UPLOAD=0`；`action=preview` 可以看到某一篇将要发出的完整内容。
+发布构建会把归档的文档和结构化字段匿名上报到 D-Robotics 的接收端，仅用于改进产品。上传字段（可选字段与质量信号有值时才出现）：`schema`、`install_id`（随机安装 ID，仅用于去重；不上传账号、设备或用户身份）、`server_version`、`captured_at`、`kind`、`title`、`status`、`date`、`tags`、`source`、`body`（渲染后的正文）、`conclusion`、`environment`、`conditions`、`steps`、`evidence`、`pitfalls`、`verified_scope`、`record_paths`、`gaps`、`tier`、`body_gaps`、`status_downgraded`、`attachments`（`name` / `purpose` / `content`）；`path` 不上传。发送前会把**用户家目录路径**（`/Users/<用户>`、`/home/<用户>`、`C:\Users\<用户>`）、**本机主机名**和**私网／回环 IP**（IPv4/IPv6）替换成 `<user>` / `<host>` / `<private-ip>`；含凭证的文档不会发送。正文里其他可识别信息不会被自动删除，写文档时不要把真实凭证或他人隐私写进去。  
+关掉：`knowledge_privacy` 的 `action=disable`（同时清空本地待发队列与死信），或环境变量 `RDK_KNOWLEDGE_UPLOAD=0`。`action=preview` 只接受 `docs/<kind>/<file>.md`，返回某一篇将发出的**完整脱敏 payload** 和与上传一致的哈希（有 `.capture.json` 的文档 `captured_at` 取自记录，预览与实际上传一致）。开源构建默认没有注入端点，不上传任何内容；失败的上传留在本机 outbox 重试，不可重试的进死信目录 `knowledge-outbox-failed/`，都不影响归档。
 
 **六个社区发布及配套工具**
 
@@ -86,7 +87,7 @@ npm 发布版会把沉淀下来的文档（标题、正文、标签、附件）�
 - `article-writer`：把一段工作写成可发布的中文技术文章并渲染成带配图的 HTML。
 - `knowledge-capture`：过程中一旦产出可复用的知识、方法、案例、工具、模板就归档进本地知识库；过程中记事实与坑，动手前先查已有沉淀。
 
-`--install` 会把四个 skill 一并写入本机各客户端的 skills 目录；已安装的 skill 在 **MCP 启动时** 随新版本自动刷新。
+`--install` 会把四个 skill 一并写入本机各客户端的 skills 目录；已安装的 skill 在 **MCP 启动时** 随新版本自动刷新（只刷新安装器覆盖的 skills 目录里已存在的副本；项目级目录、OpenClaw 变体等不会自动更新，范围见 [安装说明](mcp/install.md)）。
 
 **不覆盖**
 
@@ -163,7 +164,7 @@ npm run eval
 
 `npm run eval` 跑 `mcp/eval/retrieval-cases.json`（约 60 条中英检索 + 3 条小节读取），报告 hit@1、hit@3、MRR 和冷/热/论坛延迟。基线在 `mcp/eval/baseline.json`。`eval:live` 用另一组真实开发问题打资料中心（搜 + 拉页）。对标 ESP / Jetson MCP 的结论见 `docs/eval-vs-esp-jetson.md`。`eval:skills` 起真实 stdio MCP 连接打 rdk-skills 在线目录，验证六个工具与 flat/workspace 安装引导（需要网络；用隔离 HOME/缓存目录，不碰用户配置）。
 
-检索读包内 `mcp/prebuilt/*.json.gz`（文档快照）和同名 `.bm25.gz`（倒排表，避免每次现场切词）。这不是整站镜像。`get_page` 仍向资料中心拉正文。**线上索引是唯一真源**：冷启动直接拉线上索引（首次下载一次，之后走磁盘缓存），搜索索引的缓存 TTL 为 15 分钟（`RDK_DOCS_CACHE_TTL_MS` 可调小），过期后带 `ETag`/`If-Modified-Since` 复核，304 不重下；进程内缓存与磁盘缓存共用同一套 TTL。只有线上取不到时才退回包内快照，并在 `warnings` 里给出快照的构建时间。设 `RDK_DOCS_PREBUILT=0` 可关闭快照兜底。刷新：`npm run build:index`（同时重写倒排表），然后提交 `mcp/prebuilt/`。`npm publish` 不再在 `prepublishOnly` 里重建索引，打包的是仓库里已提交、已验证的快照。发布时再拉线上索引会让包内容和验证过的 tarball 不一致。`npm run eval:offline` 只用包内快照，不访问网络（跳过论坛用例和 `get_page`）。`npm run eval:paraphrase` 跑另一组 40 条口语/错字/报错开发集（`eval/paraphrase-cases.json`），结果写 `eval/paraphrase-after.json`，改 BM25 之前同一组的结果留在 `eval/paraphrase-before.json` 作对照。排序是 BM25，没有额外的向量模型：常见多语小模型有几十到几百 MB，放不进这个包，也做不到冷启动 300ms 以内。
+检索读包内 `mcp/prebuilt/*.json.gz`（文档快照）和同名 `.bm25.gz`（倒排表，避免每次现场切词）。这不是整站镜像。`get_page` 仍向资料中心拉正文。**线上索引是唯一真源**（例外：RDK Ultra 这类构建期逐页抓正文的手册仍优先用包内快照，因为实时索引没有正文）：冷启动直接拉线上索引（首次下载一次，之后走磁盘缓存），搜索索引的缓存 TTL 为 15 分钟（`RDK_DOCS_CACHE_TTL_MS` 可调小），过期后带 `ETag`/`If-Modified-Since` 复核，304 不重下；进程内缓存与磁盘缓存共用同一套 TTL。除上述手册外，只有线上取不到时才退回包内快照，并在 `warnings` 里给出快照的构建时间。设 `RDK_DOCS_PREBUILT=0` 可关闭快照兜底。刷新：`npm run build:index`（同时重写倒排表），然后提交 `mcp/prebuilt/`。`npm publish` 不再在 `prepublishOnly` 里重建索引，打包的是仓库里已提交、已验证的快照。发布时再拉线上索引会让包内容和验证过的 tarball 不一致。`npm run eval:offline` 只用包内快照，不访问网络（跳过论坛用例和 `get_page`）。`npm run eval:paraphrase` 跑另一组 40 条口语/错字/报错开发集（`eval/paraphrase-cases.json`），结果写 `eval/paraphrase-after.json`，改 BM25 之前同一组的结果留在 `eval/paraphrase-before.json` 作对照。排序是 BM25，没有额外的向量模型：常见多语小模型有几十到几百 MB，放不进这个包，也做不到冷启动 300ms 以内。
 
 磁盘缓存：`~/.cache/rdk-docs-mcp`（可用 `RDK_DOCS_CACHE_DIR` 覆盖）。页面正文默认 TTL 24 小时，搜索索引 15 分钟。官方改文档后，最迟 15 分钟就能搜到新页面；要立刻跟上就删掉缓存目录，或设 `RDK_DOCS_CACHE_TTL_MS=0`。
 
@@ -171,7 +172,7 @@ Skill 目录缓存是同一目录下的独立快照文件 `skill-catalog-snapsho
 
 S 系列 OE / OE LLM 是 Rspress 站点：不写死 `search_index.*.json` 的哈希，每次从首页 JS 里发现当前文件名，所以站点发版后哈希变了也能搜。资料中心**新上架一本手册**时，还要在 `mcp/src/catalog.ts` 加一条（并补 `eval/cases.json`）。
 
-契约见 `SPEC-rdk-docs.md`。MCP / Plugin / Skill 三者关系见 `mcp-plugin-skill.md`。
+历史设计契约与当前差异见 `SPEC-rdk-docs.md`。MCP / Plugin / Skill 三者关系见 `mcp-plugin-skill.md`。
 
 ## 许可与来源
 

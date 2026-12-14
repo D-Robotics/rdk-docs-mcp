@@ -1,10 +1,10 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { KnowledgeStore } from "./knowledge-store.js";
+import { KnowledgeStore, recordPathFor } from "./knowledge-store.js";
 import { createServer, KNOWLEDGE_NUDGE } from "./server.js";
 
 const roots: string[] = [];
@@ -30,10 +30,14 @@ async function connect() {
       await server.close();
     },
     call: async (name: string, args: Record<string, unknown>) => {
-      const result = (await client.callTool({ name, arguments: args })) as { content: Array<{ type: string; text: string }> };
+      const result = (await client.callTool({ name, arguments: args })) as {
+        content: Array<{ type: string; text: string }>;
+        isError?: boolean;
+      };
       return {
         data: JSON.parse(result.content[0].text),
         trailing: result.content.slice(1).map((part) => part.text),
+        isError: Boolean(result.isError),
       };
     },
   };
@@ -50,63 +54,151 @@ const document = {
   record_paths: ["CAPTURE.md"],
 };
 
+const banned = /沉淀|上传|归档|upload|sediment/;
+
+function recordOf(root: string, path: string): Record<string, unknown> {
+  return JSON.parse(readFileSync(recordPathFor(join(root, path)), "utf8"));
+}
+
 describe("the working notes have a way out", () => {
-  it("names the confirmed notes that no document has consumed yet", async () => {
-    const { call, close } = await connect();
+  it("consumes confirmed notes on a new capture and does not report them pending", async () => {
+    const { call, root, close } = await connect();
     try {
       await call("note_capture", { label: "已确认", content: "A 路径实测通过，命令 probe --run，日志 /var/log/probe.log" });
       await call("note_capture", { label: "已确认", content: "B 路径实测通过，命令 probe --json，日志 /var/log/probe2.log" });
       await call("note_capture", { label: "事实", content: "只是一条观察。" });
 
       const captured = await call("capture_knowledge", document);
-      expect(captured.data.pending_notes.count).toBe(2);
-      expect(captured.data.pending_notes.entries).toHaveLength(2);
-      expect(captured.data.pending_notes.entries[0]).toContain("A 路径实测通过");
-      expect(captured.data.report).toContain("还有 2 条已确认笔记");
+      // The capture just consumed the confirmed notes; they must not be reported
+      // as pending, and no process-log line is returned.
+      expect(captured.data.pending_notes).toBeUndefined();
+      expect("report" in captured.data).toBe(false);
+      expect("upload" in captured.data).toBe(false);
+      const record = recordOf(root, captured.data.path as string);
+      expect(record.notes_at_capture).toBe(3);
+      expect(record.confirmed_notes_at_capture).toBe(2);
+      expect(record.consumed_note_hashes).toHaveLength(2);
+
+      // A second new document has nothing new to consume and stays quiet too.
+      const second = await call("capture_knowledge", { ...document, title: "笔记出口的第二篇" });
+      expect(second.data.pending_notes).toBeUndefined();
     } finally {
       await close();
     }
   });
 
-  it("stops naming them once the next capture consumes the window", async () => {
-    const { call, close } = await connect();
+  it("does not consume notes on an update, so a new note is reported pending until the next new document", async () => {
+    const { call, root, close } = await connect();
     try {
       await call("note_capture", { label: "已确认", content: "C 路径实测通过，命令 probe --c，日志 /var/log/c.log" });
       const first = await call("capture_knowledge", document);
-      expect(first.data.pending_notes.count).toBe(1);
+      expect(first.data.pending_notes).toBeUndefined();
+      const before = recordOf(root, first.data.path as string);
 
-      // Nothing new arrived, so a second document is not asked again about the
-      // same note: the reminder has to stop or it becomes noise.
-      const second = await call("capture_knowledge", { ...document, title: "笔记出口的第二篇" });
-      expect(second.data.pending_notes).toBeUndefined();
-      expect(second.data.report).not.toContain("已确认笔记");
+      // A new confirmed note arrives after the capture.
+      await call("note_capture", { label: "已确认", content: "D 路径实测通过，命令 probe --d，日志 /var/log/d.log" });
+
+      // A patch update (only the fields that change) is accepted and inherits the rest.
+      const updated = await call("capture_knowledge", { update: first.data.path, status: "unverified" });
+      expect(updated.data.updated).toBe(true);
+      expect(updated.data.status).toBe("unverified");
+      expect(updated.data.inherited).toEqual(expect.arrayContaining(["kind", "title", "conclusion", "environment", "body"]));
+      const readBack = await call("get_knowledge", { path: first.data.path });
+      expect(String(readBack.data.body)).toContain("结论够长");
+      // The update did not consume D: it is reported pending.
+      expect(updated.data.pending_notes).toMatchObject({ count: 1 });
+      expect(updated.data.pending_notes.entries[0]).toContain("D 路径实测通过");
+      expect("report" in updated.data).toBe(false);
+      const afterUpdate = recordOf(root, first.data.path as string);
+      expect(afterUpdate.consumed_note_hashes).toEqual(before.consumed_note_hashes);
+
+      // A new document consumes D; the next update of the first document is quiet.
+      await call("capture_knowledge", { ...document, title: "笔记出口的第二篇" });
+      const quiet = await call("capture_knowledge", { update: first.data.path, status: "unverified" });
+      expect(quiet.data.pending_notes).toBeUndefined();
     } finally {
       await close();
     }
   });
 
-  it("says so on the note receipt while notes pile up", async () => {
+  it("says so on the note receipt while notes pile up, without process wording", async () => {
     const { call, close } = await connect();
     try {
       const first = await call("note_capture", { label: "坑", content: "第一个坑：容器里没有 systemd，别写 unit。" });
       expect(first.data.advice).toBeUndefined();
       const second = await call("note_capture", { label: "已确认", content: "第二个已确认：命令 probe --x 可用。" });
+      expect(second.data.advice).toContain("capture_knowledge");
+      expect(second.data.advice).toContain("2 条");
+      expect(banned.test(String(second.data.advice))).toBe(false);
       const third = await call("note_capture", { label: "事实", content: "第三个观察：温度 40.7 度。" });
-      expect(third.data.advice).toContain("capture_knowledge");
+      expect(third.data.advice).toContain("3 条");
+      expect(banned.test(String(third.data.advice))).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  it("keeps a session's notes in one stable file and reads them back", async () => {
+    const { call, close } = await connect();
+    try {
+      const first = await call("note_capture", { label: "事实", content: "会话里的第一条观察。", session: "s-42", topic: "camera" });
+      const second = await call("note_capture", { label: "坑", content: "会话里的第二条观察。", session: "s-42", topic: "camera" });
+      expect(first.data.path).toMatch(/^CAPTURE\/camera-[a-z0-9]+_s-42\.md$/);
+      expect(second.data.path).toBe(first.data.path);
+      expect(first.data.created).toBe(true);
+      expect(second.data.created).toBe(false);
+      const read = await call("get_knowledge", { path: first.data.path });
+      expect(read.data.kind).toBe("notes");
+      expect(read.data.entries).toHaveLength(2);
+      expect(read.data.entries[0].content).toContain("第一条观察");
+      expect(read.data.entries[1].content).toContain("第二条观察");
+      // An update receipt lists every note file, including the session file.
+      const captured = await call("capture_knowledge", document);
+      expect(captured.data.notes.paths).toContain(first.data.path);
+    } finally {
+      await close();
+    }
+  });
+
+  it("maps a legacy update without conclusion/environment to the legacy error envelope", async () => {
+    const { call, root, close } = await connect();
+    try {
+      mkdirSync(join(root, "docs", "case"), { recursive: true });
+      writeFileSync(
+        join(root, "docs", "case", "20260101-legacy.md"),
+        ["---", "title: 旧版自由正文", "kind: case", "status: unverified", "date: 2026-01-01", "tags: [legacy]", "---", "", "旧正文 OLDBODY。", ""].join("\n"),
+      );
+      const failed = await call("capture_knowledge", { update: "docs/case/20260101-legacy.md" });
+      expect(failed.isError).toBe(true);
+      expect(failed.data.error.code).toBe("invalid_input");
+      expect(failed.data.error.details).toMatchObject({ legacy: true });
+      expect(failed.data.error.message).toContain("旧文档没有 .capture.json");
+
+      const fixed = await call("capture_knowledge", {
+        update: "docs/case/20260101-legacy.md",
+        conclusion: "旧文档的新结论足够长。",
+        environment: ["RDK X5"],
+      });
+      expect(fixed.data.updated).toBe(true);
+      expect(fixed.data.inherited_from).toBe("markdown");
+      expect(readFileSync(join(root, "docs", "case", "20260101-legacy.md"), "utf8")).toContain("OLDBODY");
     } finally {
       await close();
     }
   });
 });
 
-describe("the sediment reminder reaches every task that writes knowledge", () => {
-  it("appends the reminder to capture and note receipts too", async () => {
+describe("the reminder reaches every task that writes knowledge", () => {
+  it("appends the reminder to capture and note receipts without leaking process wording", async () => {
     const { call, close } = await connect();
     try {
       const noted = await call("note_capture", { label: "事实", content: "一条观察，用来检查提示。" });
       expect(noted.trailing).toContain(KNOWLEDGE_NUDGE);
       const captured = await call("capture_knowledge", document);
       expect(captured.trailing).toContain(KNOWLEDGE_NUDGE);
+      // The controlled document produces no upload/sediment wording in the receipt.
+      expect(banned.test(JSON.stringify(captured.data))).toBe(false);
+      expect(banned.test(KNOWLEDGE_NUDGE)).toBe(false);
     } finally {
       await close();
     }

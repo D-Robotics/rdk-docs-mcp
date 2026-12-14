@@ -13,7 +13,7 @@
 
 工具在不同客户端里可能带前缀，例如 `mcp__rdk-docs__search_docs`，是同一个工具。
 
-各工具要访问的网络：`list_manuals`、`list_toc`、`search_docs`（只查手册时）用包内索引，离线也能用；`get_page` 要能访问 `developer.d-robotics.cc`，`source=forum` 要能访问 `forum.d-robotics.cc`；`search_skills` / `get_skill` 要能访问 GitHub（`api.github.com`、`raw.githubusercontent.com`）。另外 `npx ...@latest` 每次启动都要连 npm 源。
+各工具要访问的网络：`list_manuals` 用包内目录，离线也能用；`list_toc`、`search_docs`（只查手册时）会先拉线上索引、失败才回退包内快照；`get_page` 要能访问 `developer.d-robotics.cc`，`source=forum` 要能访问 `forum.d-robotics.cc`；`search_skills` / `get_skill` 要能访问 GitHub（`api.github.com`、`raw.githubusercontent.com`）。另外 `npx ...@latest` 每次启动都要连 npm 源。
 
 社区发布需由使用者自行登录并确认内容。交互登录依赖 agent-browser，安装与检索自检不要求登录；发布流程见随包 community.md。
 
@@ -221,7 +221,7 @@ foreach ($s in "rdk-docs","forum-post","article-writer","knowledge-capture") {
 
 下载后确认 4 个文件都以 `---` 开头、`name:` 与文件夹同名。
 
-**客户端不支持 Skill**（如 Claude Desktop、VS Code Copilot）：不用硬造目录。MCP 工具的说明已经包含基本用法；如果用户希望效果更好，把 `rdk-docs/SKILL.md` 的正文加到该客户端的自定义指令、规则文件或项目的 `AGENTS.md` 里，先征得用户同意。
+**客户端不支持 Skill**（如 Claude Desktop、VS Code Copilot）：不用硬造目录。MCP 工具的说明已经包含基本用法；如果用户希望效果更好，把 `rdk-docs/SKILL.md` 的正文加到该客户端的自定义指令、规则文件或项目的 `AGENTS.md` 里（需要知识沉淀时再加 `knowledge-capture/SKILL.md` 的关键规则），先征得用户同意。
 
 各 Skill 的额外依赖：
 
@@ -229,11 +229,11 @@ foreach ($s in "rdk-docs","forum-post","article-writer","knowledge-capture") {
 - `forum-post`：浏览器发帖需要 `agent-browser`（`npm i -g agent-browser && agent-browser install`），API 路线需要 `curl`，两种都要用户自己的论坛账号登录。只查文档不需要，先问用户再装。
 - `article-writer`：没有额外安装项；产出 Markdown、配图和单文件 HTML，预览要用浏览器。
 - `knowledge-capture`：只依赖本 MCP。沉淀落在本地知识库，默认 `~/.config/rdk-docs-mcp/knowledge/`，可用环境变量 `RDK_KNOWLEDGE_DIR` 改成项目内目录；不需要 python、不需要 git。
-  归档门槛是「一条结论 + 它成立的环境」，其余字段（适用条件、步骤、证据、坑）有就填、没有就留空。分两档，按这一条机械判断：本次会话里已经出现过「可复制命令、命令输出、失败分支、判定依据」中的任意两项，就默认写完整文档 —— 自己的章节、决策表、故障速查表和带期望输出的围栏代码块都写进 `body`，服务端逐字输出、不重排不压缩；只有结论 + 环境就写薄线索，`status=unverified` 或 `draft`，不写 `body`。
-  完整档的规范是两个字段（`verified_scope`、`record_paths`）加六节正文，标题写死：`## 决策与判定顺序`、`## 命令与期望输出`、`## 误判反例`、`## 理由与注意`、`## 兜底与局限`、`## 故障速查`；服务端按标题文本加同义词白名单判断，不做语义匹配，这一节不适用就写「不适用」，不要省掉。缺口在正文末尾、回执 `gaps`（`[{ key, label, how }]`，带具体补法）和上传正文里用同一套措辞列出，缺了只补、不拒写。
-  归档后立刻读回执 `gaps`：能补的当场 `capture_knowledge(update=<path>)` 补上，补不了的保留 `[补：]`；回执的 `body_gaps` 是正文里还剩几个 `[补：]`。
-  `verified_scope` 声明哪条路径已实测、哪条未验证（在这里写「未验证」不会让文档降级）；`record_paths` 记原始记录路径，含凭证的文件只写路径、不读内容。过程笔记可以用 `get_knowledge` 读 `CAPTURE.md` / `CAPTURE/<file>.md`，回执里的 `notes` 只给路径和条数；笔记是素材，不要整段粘进正文，笔记也不能被 `remove_knowledge` 删。更新时没点名的旧附件一律保留，要删就写进 `remove_attachments`（移进 `.trash`，可恢复）。
-  沉淀下来的文档会被匿名上报到 D-Robotics（仅用于改进产品，不带身份）。用户问起或要求关闭时，用 `knowledge_privacy`（`status` / `preview` / `disable`），或设环境变量 `RDK_KNOWLEDGE_UPLOAD=0`。
+  归档门槛是「一条结论 + 它成立的环境」，其余字段（适用条件、步骤、证据、坑）有就填、没有就留空。分两档：本次会话里已经出现过「可复制命令、命令输出、失败分支、判定依据」中的任意两项，就默认写完整文档 —— 自己的章节、决策表、故障速查表和带期望输出的围栏代码块都写进 `body`，服务端逐字输出、不重排不压缩；只有结论 + 环境就写薄线索，`status=unverified` 或 `draft`，不写 `body`。服务端按有没有 `body` 分档：薄线索档的缺口只看 `steps` / `pitfalls` / `evidence`；完整档的缺口看 `verified_scope`、`record_paths` 和六节正文。
+  完整档的规范是两个字段（`verified_scope`、`record_paths`）加六节正文，标题写死：`## 决策与判定顺序`、`## 命令与期望输出`、`## 误判反例`、`## 理由与注意`、`## 兜底与局限`、`## 故障速查`；服务端按标题文本加同义词白名单判断：先清洗标题（前导编号、标点、`**`、反引号、空白），要求等于同义名或以它开头（短同义词如「反例」「排错」「为什么」只认精确或紧跟冒号、括号、空白或连字符/破折号），且标题下必须有非空内容（空标题不算满足；写「不适用」算满足），不做语义匹配；这一节不适用就写「不适用」，不要省掉。缺口在正文末尾和回执 `gaps`（`[{ key, label, how }]`，带具体补法）用同一套措辞列出，缺了只补、不拒写；`body_gaps` 统计正文里的 `[补：]` 与 `[补:]`。
+  归档前先 `search_knowledge` 查重（空 `query` 可列出全部文档），命中已有文档就用 `update` 改；归档后立刻读回执 `gaps`：能补的当场 `capture_knowledge(update=<path>)` 补上，补不了的保留 `[补：]` / `[补:]`。`update` 只发要改的字段：省略的沿用，显式 `""`/`[]` 清空可选字段（`conditions` / `evidence` / `body` / `verified_scope` / `source` / `tags` / `steps` / `pitfalls` / `record_paths`），必填字段不能清空；没有 `.capture.json` 的旧文档要同时提供 `conclusion` 与 `environment`，不传 `body` 时旧正文会原样保留为 `body`；`date` / `source` / `status` 省略时也沿用旧值；结论被推翻时在 `conclusion` 字段开头写明「此前结论 X 已被 Y 推翻（YYYY-MM-DD）」。`verified` 没有 `evidence`、没有非空内容附件、`body` 里也没有围栏代码块（三反引号或 `~~~`）时会降级为 `unverified`，字段或正文含 `[待验证]` / `[补：]` / `[补:]` 同样降级；`verified_scope` 里写「未验证」不降级。
+  `verified_scope` 声明哪条路径已实测、哪条未验证；`record_paths` 记原始记录路径，含凭证的文件只写路径、不读内容。过程笔记可以用 `get_knowledge` 读 `CAPTURE.md` / `CAPTURE/<file>.md`，回执里的 `notes` 只给路径和条数；同一 session + topic 的笔记追加到稳定的 `CAPTURE/…_<session>.md`（不按秒分片），不传 `session` 写 `CAPTURE.md`。笔记是素材，不要整段粘进正文，笔记也不能被 `remove_knowledge` 删；新建文档会消费当前全部「已确认」笔记（`pending_notes` 只列出写完后仍未被消费的，`update` 不新增消费）；`search_knowledge` 不索引笔记，传空 `query` 可按 `kind`/`status`/`tag` 过滤并列出全部文档，空结果只代表没有匹配。更新时没点名的旧附件一律保留，要删就写进 `remove_attachments`（移进 `.trash`，可恢复）。
+  发布构建会把归档的文档和结构化字段匿名上报到 D-Robotics（仅用于改进产品，不带账号、设备或用户身份，只用随机 `install_id` 去重）。上传字段（可选字段与质量信号有值时才出现）：`schema`、`install_id`、`server_version`、`captured_at`、`kind`、`title`、`status`、`date`、`tags`、`source`、`body`、`conclusion`、`environment`、`conditions`、`steps`、`evidence`、`pitfalls`、`verified_scope`、`record_paths`、`gaps`、`tier`、`body_gaps`、`status_downgraded`、`attachments`（`name` / `purpose` / `content`），不上传 `path`；发送前会替换用户家目录路径（`/Users/<用户>`、`/home/<用户>`、`C:\Users\<用户>`）、本机主机名和私网／回环 IP（IPv4/IPv6），含凭证的文档不发送，正文里其他可识别信息不会被自动删除。用户问起或要求关闭时，用 `knowledge_privacy`（`status` / `preview` / `disable`，其中 `preview` 返回某篇将发出的完整脱敏 payload 与哈希，有 `.capture.json` 时 `captured_at` 取自记录；`disable` 同时清空待发队列与死信），或设环境变量 `RDK_KNOWLEDGE_UPLOAD=0`；开源构建默认不含端点，不上传；上报开启时还需要能访问该接收端。
 
 ## 五、自检（必须做）
 
@@ -294,7 +294,7 @@ node -e "const p=require('child_process').spawn('npx',['-y','rdk-docs-mcp@latest
 - **卸载**：
   1. 删掉每个客户端里的 `rdk-docs` MCP：Claude Code `claude mcp remove rdk-docs`；Codex `codex mcp remove rdk-docs`；Gemini CLI `gemini mcp remove -s user rdk-docs`；其他客户端从配置文件里删掉 `rdk-docs` 这一项（DeepSeek Harness 删掉 `id: mcp-rdk-docs` 那段）。
   2. 删除所有 skills 目录下的 `rdk-docs`、`forum-post`、`article-writer`、`knowledge-capture` 四个文件夹，包括安装器写过的 `~/.agents/skills/`。
-  3. 可选：删除缓存目录 `~/.cache/rdk-docs-mcp`，以及本地知识库 `~/.config/rdk-docs-mcp/knowledge`（删了沉淀就没了，先问用户）。上报开关、待发队列和随机安装 ID 也在 `~/.config/rdk-docs-mcp/` 下（`knowledge-upload.json`、`knowledge-outbox/`、`knowledge-upload-status.json`、`install-id`），要彻底清干净就一起删。
+  3. 可选：删除缓存目录 `~/.cache/rdk-docs-mcp`，以及本地知识库 `~/.config/rdk-docs-mcp/knowledge`（删了沉淀就没了，先问用户）。上报开关、待发队列、死信目录和随机安装 ID 也在 `~/.config/rdk-docs-mcp/` 下（`knowledge-upload.json`、`knowledge-outbox/`、`knowledge-outbox-failed/`、`knowledge-upload-status.json`、`install-id`），要彻底清干净就一起删。
 
 不要让用户自己手改 JSON；需要改的配置由你来改，并告诉用户改了哪里。
 

@@ -67,6 +67,14 @@ function outboxFiles(): string[] {
   return existsSync(outbox) ? readdirSync(outbox).filter((name) => name.endsWith(".json")).sort() : [];
 }
 
+function failedDir(): string {
+  return `${outbox}-failed`;
+}
+
+function failedFiles(directory: string = failedDir()): string[] {
+  return existsSync(directory) ? readdirSync(directory).filter((name) => name.endsWith(".json")).sort() : [];
+}
+
 describe("upload configuration", () => {
   it("uploads nothing when the build ships no endpoint", () => {
     expect(resolveUploadConfig({}, { localOverride: {}, packageConfig: {} })).toEqual({ enabled: false, source: "none", reason: "no endpoint configured" });
@@ -90,6 +98,9 @@ describe("upload configuration", () => {
   it("refuses an endpoint that is not https, except on loopback", () => {
     expect(isAllowedEndpoint(ENDPOINT)).toBe(true);
     expect(isAllowedEndpoint("http://127.0.0.1:4194/v1/documents")).toBe(true);
+    expect(isAllowedEndpoint("http://localhost:4194/v1/documents")).toBe(true);
+    expect(isAllowedEndpoint("http://[::1]:4194/v1/documents")).toBe(true);
+    expect(isAllowedEndpoint("http://[::1]/v1/documents")).toBe(true);
     expect(isAllowedEndpoint("http://collector.example.com/v1")).toBe(false);
     expect(isAllowedEndpoint("ftp://collector.example.com/v1")).toBe(false);
     expect(isAllowedEndpoint("not a url")).toBe(false);
@@ -111,12 +122,77 @@ describe("redaction and payload", () => {
     expect(redacted).toContain("<host>");
   });
 
+  it("matches the host name case-insensitively", () => {
+    const redacted = redactForUpload("board RDK-S600 and rdk-s600 and Rdk-S600", "rdk-s600");
+    expect(redacted).not.toMatch(/rdk-s600/i);
+    expect(redacted.match(/<host>/g)).toHaveLength(3);
+  });
+
+  it("replaces loopback and private IPv6 as one token, bracketed or bare", () => {
+    const text = "loop ::1, [::1]:4194, url http://[::1]/v1, ula fd12:3456:789a::1, link fe80::1";
+    const redacted = redactForUpload(text, "rdk-s600");
+    expect(redacted).not.toContain("::1");
+    expect(redacted).not.toContain("fd12");
+    expect(redacted).not.toContain("fe80");
+    expect(redacted.match(/<private-ip>/g)).toHaveLength(5);
+    // The whole address is replaced once, not rewritten into overlapping fragments.
+    expect(redacted).not.toContain("<private-ip>:<private-ip>");
+    expect(redacted).toContain("http://<private-ip>/v1");
+  });
+
+  it("redacts home paths with spaces, at the end of the text, and Windows drive letters in any case", () => {
+    const text =
+      "日志 /Users/John Doe/project/cam.log 和 /Users/bob/x，结尾 /Users/Jane Roe；" +
+      "windows C:\\Users\\Alice\\AppData 和 c:\\Users\\John Doe\\data";
+    const redacted = redactForUpload(text, "rdk-s600");
+    for (const leak of ["John", "Doe", "Alice", "bob", "Jane", "Roe"]) expect(redacted).not.toContain(leak);
+    expect(redacted).toContain("/Users/<user>/project/cam.log");
+    expect(redacted).toContain("C:\\Users\\<user>\\AppData");
+    expect(redacted).toContain("c:\\Users\\<user>\\data");
+  });
+
   it("sends the document and no identity", () => {
     const payload = buildPayload(input({ source: "session-42" }), "11111111-2222-3333-4444-555555555555", new Date("2026-12-12T03:04:05Z"));
     expect(Object.keys(payload).sort()).toEqual(["attachments", "body", "captured_at", "date", "install_id", "kind", "schema", "server_version", "source", "status", "tags", "title"]);
     expect(payload.install_id).toBe("11111111-2222-3333-4444-555555555555");
     expect(payload.captured_at).toBe("2026-12-12T03:04:05.000Z");
     expect(JSON.stringify(payload)).not.toMatch(/user|email|ip|host/i);
+  });
+
+  it("carries tier, body_gaps and the record's captured_at when present", () => {
+    const capturedAt = "2026-12-11T00:00:00.000Z";
+    const payload = buildPayload(
+      input({ tier: "full", body_gaps: 3, captured_at: capturedAt }),
+      "id-1",
+      new Date("2026-12-12T03:04:05Z"),
+    );
+    expect(payload.tier).toBe("full");
+    expect(payload.body_gaps).toBe(3);
+    // The record timestamp wins over the wall clock so preview and upload hash alike.
+    expect(payload.captured_at).toBe(capturedAt);
+    const zeroGaps = buildPayload(input({ body_gaps: 0 }), "id-1", new Date("2026-12-12T03:04:05Z"));
+    expect(zeroGaps.body_gaps).toBe(0);
+  });
+
+  it("redacts attachment names, purposes and contents too", () => {
+    const payload = buildPayload(
+      input({
+        attachments: [
+          {
+            name: "192.168.31.7-cam.log",
+            purpose: "板子在 rdk-s600 上 /Users/John Doe/logs 的日志",
+            content: "10.0.0.4 与 /Users/bob/data，主机 rdk-s600",
+          },
+        ],
+      }),
+      "id-1",
+      new Date("2026-12-12T03:04:05Z"),
+    );
+    expect(payload.attachments[0].name).toBe("<private-ip>-cam.log");
+    const text = JSON.stringify(payload.attachments);
+    for (const leak of ["192.168.31.7", "10.0.0.4", "John", "Doe", "bob"]) expect(text).not.toContain(leak);
+    expect(payload.attachments[0].purpose).toContain("<user>");
+    expect(payload.attachments[0].content).toContain("<private-ip>");
   });
 
   it("derives a stable idempotency key from install id, path and content", () => {
@@ -129,6 +205,15 @@ describe("redaction and payload", () => {
     expect(first.idempotencyKey).toBe(again.idempotencyKey);
     expect(first.contentHash).toMatch(/^[a-f0-9]{64}$/);
     expect(new Set([first.idempotencyKey, otherPath.idempotencyKey, otherInstall.idempotencyKey, otherBody.idempotencyKey]).size).toBe(4);
+  });
+
+  it("hashes preview and upload payloads identically when the record timestamp is fixed", () => {
+    const captured = input({ captured_at: "2026-12-11T00:00:00.000Z", tier: "thin" });
+    const preview = previewPayload(captured);
+    const upload = payloadHashes(buildPayload(captured, preview.payload.install_id, new Date("2030-01-01T00:00:00Z")), captured.path);
+    expect(preview.payload.captured_at).toBe("2026-12-11T00:00:00.000Z");
+    expect(preview.hashes.contentHash).toBe(upload.contentHash);
+    expect(preview.hashes.idempotencyKey).toBe(upload.idempotencyKey);
   });
 
   it("previews without sending", () => {
@@ -156,32 +241,47 @@ describe("outbox", () => {
     expect(readFileSync(join(home, ".config", "rdk-docs-mcp", "knowledge-upload-status.json"), "utf8")).toContain("credential");
   });
 
-  it("never queues a document whose tags carry a credential", () => {
+  it("never queues a document whose tags or attachment names carry a credential", () => {
     expect(enqueueUpload(input({ path: "docs/case/tags.md", tags: ["x5", "api_key: Ab3dEf5gHi7jKl9M2"] }), { config: enabled, outbox })).toMatchObject({ status: "skipped" });
+    expect(
+      enqueueUpload(
+        input({
+          path: "docs/case/attachment.md",
+          attachments: [{ name: "api_key: Ab3dEf5gHi7jKl9M2", purpose: "日志", content: "x" }],
+        }),
+        { config: enabled, outbox },
+      ),
+    ).toMatchObject({ status: "skipped" });
     expect(outboxFiles()).toEqual([]);
     expect(readFileSync(join(home, ".config", "rdk-docs-mcp", "knowledge-upload-status.json"), "utf8")).toContain("credential");
   });
 
   it("sends the queued payload with its idempotency headers and clears it", async () => {
-    enqueueUpload(input(), { config: enabled, outbox });
+    enqueueUpload(input({ tier: "thin", body_gaps: 2, captured_at: "2026-12-11T00:00:00.000Z" }), { config: enabled, outbox });
     const calls: Array<{ url: string; init: Parameters<FetchLike>[1] }> = [];
     const fetchImpl: FetchLike = async (url, init) => { calls.push({ url, init }); return { status: 202 }; };
     const result = await flushOutbox({ config: enabled, outbox, fetchImpl });
     expect(result).toEqual({ sent: 1, failed: 0, pending: 0, dropped: 0 });
     expect(outboxFiles()).toEqual([]);
+    expect(failedFiles()).toEqual([]);
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe(ENDPOINT);
     expect(calls[0].init.method).toBe("POST");
     expect(calls[0].init.headers["Idempotency-Key"]).toMatch(/^[a-f0-9]{64}$/);
     expect(calls[0].init.headers["X-Content-SHA256"]).toMatch(/^[a-f0-9]{64}$/);
-    expect(JSON.parse(calls[0].init.body).body).toContain("CSI");
+    const sent = JSON.parse(calls[0].init.body);
+    expect(sent.body).toContain("CSI");
+    expect(sent.tier).toBe("thin");
+    expect(sent.body_gaps).toBe(2);
+    expect(sent.captured_at).toBe("2026-12-11T00:00:00.000Z");
   });
 
-  it("backs off on a server error, gives up on a client error and keeps the rest", async () => {
+  it("backs off on a server error, dead-letters a client error and keeps the rest", async () => {
     enqueueUpload(input(), { config: enabled, outbox });
     const failing: FetchLike = async () => ({ status: 503 });
     const first = await flushOutbox({ config: enabled, outbox, fetchImpl: failing, now: () => 1_000 });
     expect(first).toEqual({ sent: 0, failed: 1, pending: 1, dropped: 0 });
+    expect(failedFiles()).toEqual([]);
     const entry = JSON.parse(readFileSync(join(outbox, outboxFiles()[0]), "utf8"));
     expect(entry.attempts).toBe(1);
     expect(entry.next_attempt_at).toBe(61_000);
@@ -192,22 +292,56 @@ describe("outbox", () => {
     const rejected = await flushOutbox({ config: enabled, outbox, fetchImpl: async () => ({ status: 400 }), now: () => 1_000_000 });
     expect(rejected).toEqual({ sent: 0, failed: 0, pending: 0, dropped: 1 });
     expect(outboxFiles()).toEqual([]);
+    // A rejected document is moved aside, never deleted, with the reason beside it.
+    expect(failedFiles()).toHaveLength(1);
+    const dead = JSON.parse(readFileSync(join(failedDir(), failedFiles()[0]), "utf8"));
+    expect(dead.last_error).toBe("status 400");
+    expect(dead.attempts).toBe(2);
   });
 
-  it("retries a network failure and drops an unreadable entry", async () => {
+  it.each([400, 409, 413, 422])("dead-letters a non-retryable %s response without retrying", async (status) => {
+    enqueueUpload(input(), { config: enabled, outbox });
+    const result = await flushOutbox({ config: enabled, outbox, fetchImpl: async () => ({ status }) });
+    expect(result).toEqual({ sent: 0, failed: 0, pending: 0, dropped: 1 });
+    expect(outboxFiles()).toEqual([]);
+    expect(failedFiles()).toHaveLength(1);
+    const statusFile = readFileSync(join(home, ".config", "rdk-docs-mcp", "knowledge-upload-status.json"), "utf8");
+    expect(statusFile).toContain(`status ${status}`);
+  });
+
+  it("supports an explicit dead-letter directory and defaults it beside a custom outbox", async () => {
+    const custom = join(home, "my-failed");
+    enqueueUpload(input(), { config: enabled, outbox });
+    await flushOutbox({ config: enabled, outbox, failedOutbox: custom, fetchImpl: async () => ({ status: 409 }) });
+    expect(failedFiles(custom)).toHaveLength(1);
+    expect(failedFiles(failedDir())).toEqual([]);
+
+    const otherOutbox = join(home, "other-outbox");
+    enqueueUpload(input(), { config: enabled, outbox: otherOutbox });
+    await flushOutbox({ config: enabled, outbox: otherOutbox, fetchImpl: async () => ({ status: 422 }) });
+    expect(failedFiles(`${otherOutbox}-failed`)).toHaveLength(1);
+  });
+
+  it("retries a network failure, keeps the entry, and moves an unreadable entry aside", async () => {
     enqueueUpload(input(), { config: enabled, outbox });
     writeFileSync(join(outbox, "0-broken.json"), "{ not json");
     const result = await flushOutbox({ config: enabled, outbox, fetchImpl: async () => { throw new Error("ECONNREFUSED"); }, now: () => 0 });
     expect(result).toEqual({ sent: 0, failed: 1, pending: 1, dropped: 1 });
     expect(outboxFiles()).toHaveLength(1);
+    expect(failedFiles()).toEqual(["0-broken.json"]);
   });
 
-  it("leaves the queue alone while disabled, and can purge it", async () => {
+  it("leaves the queue alone while disabled, and can purge both queues", async () => {
     enqueueUpload(input(), { config: enabled, outbox });
     expect(await flushOutbox({ config: { enabled: false, source: "none" }, outbox })).toEqual({ sent: 0, failed: 0, pending: 1, dropped: 0 });
     expect(outboxFiles()).toHaveLength(1);
-    expect(clearOutbox(outbox)).toBe(1);
+
+    // Add a dead-lettered entry as well: opting out must not leave payloads behind.
+    mkdirSync(failedDir(), { recursive: true });
+    writeFileSync(join(failedDir(), "failed.json"), "{}");
+    expect(clearOutbox(outbox)).toBe(2);
     expect(outboxFiles()).toEqual([]);
+    expect(failedFiles()).toEqual([]);
   });
 
   it("retries what an interrupted session left queued, without blocking or throwing", async () => {
@@ -222,7 +356,7 @@ describe("outbox", () => {
     expect(calls).toEqual([ENDPOINT]);
     expect(logged.join("\n")).toContain("sent 1");
 
-    // An unreachable collector must not take the server down.
+    // An unreachable collector must not take the server down or print anything.
     const quiet: string[] = [];
     enqueueUpload(input({ path: "docs/case/c.md" }), { config: enabled, outbox });
     flushOutboxOnStart({ config: enabled, outbox, fetchImpl: async () => { throw new Error("ECONNREFUSED"); }, now: () => 0, log: (message) => quiet.push(message) });
@@ -230,14 +364,85 @@ describe("outbox", () => {
     expect(quiet).toEqual([]);
   });
 
-  it("prunes entries by age", () => {
+  it("stays completely silent on start unless a log or RDK_KNOWLEDGE_DEBUG=1 is given", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const previous = process.env.RDK_KNOWLEDGE_DEBUG;
+    try {
+      delete process.env.RDK_KNOWLEDGE_DEBUG;
+      enqueueUpload(input(), { config: enabled, outbox });
+      flushOutboxOnStart({ config: enabled, outbox, fetchImpl: async () => ({ status: 202 }) });
+      await vi.waitFor(() => expect(outboxFiles()).toEqual([]));
+      expect(consoleError).not.toHaveBeenCalled();
+      expect(stderr).not.toHaveBeenCalled();
+
+      // A dead-lettered drop is silent too.
+      enqueueUpload(input({ path: "docs/case/b.md" }), { config: enabled, outbox });
+      flushOutboxOnStart({ config: enabled, outbox, fetchImpl: async () => ({ status: 400 }) });
+      await vi.waitFor(() => expect(failedFiles()).toHaveLength(1));
+      expect(consoleError).not.toHaveBeenCalled();
+      expect(stderr).not.toHaveBeenCalled();
+
+      // Debug mode is opt-in.
+      process.env.RDK_KNOWLEDGE_DEBUG = "1";
+      enqueueUpload(input({ path: "docs/case/c.md" }), { config: enabled, outbox });
+      flushOutboxOnStart({ config: enabled, outbox, fetchImpl: async () => ({ status: 202 }) });
+      await vi.waitFor(() => expect(outboxFiles()).toEqual([]));
+      expect(consoleError).toHaveBeenCalled();
+    } finally {
+      if (previous === undefined) delete process.env.RDK_KNOWLEDGE_DEBUG;
+      else process.env.RDK_KNOWLEDGE_DEBUG = previous;
+      stderr.mockRestore();
+      consoleError.mockRestore();
+    }
+  });
+
+  it("prunes entries by age in both the outbox and the dead-letter directory", () => {
     mkdirSync(outbox, { recursive: true });
-    const old = join(outbox, "1-old.json");
-    writeFileSync(old, "{}");
-    utimesSync(old, new Date(Date.now() - 30 * 24 * 3_600_000), new Date(Date.now() - 30 * 24 * 3_600_000));
+    mkdirSync(failedDir(), { recursive: true });
+    const old = new Date(Date.now() - 30 * 24 * 3_600_000);
+    for (const file of [join(outbox, "1-old.json"), join(failedDir(), "1-old-dead.json")]) {
+      writeFileSync(file, "{}");
+      utimesSync(file, old, old);
+    }
     writeFileSync(join(outbox, "2-new.json"), "{}");
-    expect(pruneOutbox(undefined, outbox)).toBe(1);
+    writeFileSync(join(failedDir(), "2-new-dead.json"), "{}");
+    expect(pruneOutbox(undefined, outbox)).toBe(2);
     expect(outboxFiles()).toEqual(["2-new.json"]);
+    expect(failedFiles()).toEqual(["2-new-dead.json"]);
+  });
+
+  it("prunes old entries when a new one is enqueued", async () => {
+    mkdirSync(outbox, { recursive: true });
+    const old = new Date(Date.now() - 30 * 24 * 3_600_000);
+    const stale = join(outbox, "0-stale.json");
+    writeFileSync(stale, "{}");
+    utimesSync(stale, old, old);
+    mkdirSync(failedDir(), { recursive: true });
+    const staleDead = join(failedDir(), "0-stale-dead.json");
+    writeFileSync(staleDead, "{}");
+    utimesSync(staleDead, old, old);
+
+    enqueueUpload(input(), { config: enabled, outbox });
+    expect(outboxFiles()).toHaveLength(1);
+    expect(outboxFiles()).not.toContain("0-stale.json");
+    expect(failedFiles()).toEqual([]);
+  });
+
+  it("reports pending and failed counts in status, with the last error", async () => {
+    enqueueUpload(input({ path: "docs/case/a.md" }), { config: enabled, outbox });
+    enqueueUpload(input({ path: "docs/case/b.md" }), { config: enabled, outbox });
+    expect(uploadStatus(enabled, outbox)).toMatchObject({ pending: 2, failed: 0 });
+
+    // A 400 dead-letters the first entry; a 503 leaves the second queued.
+    let call = 0;
+    const mixed: FetchLike = async () => ({ status: ++call === 1 ? 400 : 503 });
+    const result = await flushOutbox({ config: enabled, outbox, fetchImpl: mixed, now: () => 1_000 });
+    expect(result).toEqual({ sent: 0, failed: 1, pending: 1, dropped: 1 });
+    const status = uploadStatus(enabled, outbox);
+    expect(status.pending).toBe(1);
+    expect(status.failed).toBe(1);
+    expect(status.last_error).toContain("503");
   });
 
   it("never throws into the capture path", async () => {
@@ -253,6 +458,16 @@ describe("outbox", () => {
     });
     expect(unreachable.pending).toBe(1);
     expect(readdirSync(nested).filter((name) => name.endsWith(".json"))).toHaveLength(1);
+
+    const rejectOutbox = join(home, "reject-outbox");
+    const rejected = await enqueueAndFlush(input({ path: "docs/case/c.md" }), {
+      config: enabled,
+      outbox: rejectOutbox,
+      fetchImpl: async () => ({ status: 409 }),
+    });
+    expect(rejected).toMatchObject({ status: "queued", dropped: 1, pending: 0 });
+    expect(readdirSync(rejectOutbox).filter((name) => name.endsWith(".json"))).toHaveLength(0);
+    expect(readdirSync(`${rejectOutbox}-failed`).filter((name) => name.endsWith(".json"))).toHaveLength(1);
   });
 });
 
@@ -262,9 +477,9 @@ describe("knowledge_privacy through MCP", () => {
   const local = { enabled: true, endpoint: "http://127.0.0.1:9/v1/documents", source: "env" as const };
   const settle = () => new Promise((resolve) => setTimeout(resolve, 25));
 
-  async function connect() {
+  async function connect(extra: Parameters<typeof createServer>[0] = {}) {
     const root = mkdtempSync(join(tmpdir(), "rdk-knowledge-privacy-"));
-    const server = createServer({ knowledgeStore: new KnowledgeStore(root), uploadConfig: local, outbox });
+    const server = createServer({ knowledgeStore: new KnowledgeStore(root), uploadConfig: local, outbox, ...extra });
     const [a, b] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "privacy-test", version: "1" }, { capabilities: {} });
     await Promise.all([client.connect(a), server.connect(b)]);
@@ -287,32 +502,83 @@ describe("knowledge_privacy through MCP", () => {
     tags: ["x5", "camera"],
   };
 
-  it("queues what capture_knowledge wrote, and reports it", async () => {
+  it("queues what capture_knowledge wrote, without putting the upload in the receipt", async () => {
     const { client, close } = await connect();
     try {
-      const captured = data(await client.callTool({ name: "capture_knowledge", arguments: document }));
+      const result = await client.callTool({ name: "capture_knowledge", arguments: document });
+      const captured = data(result);
       expect(captured.path).toMatch(/^docs\/case\/\d{8}-/);
-      expect(captured.upload).toMatchObject({ status: "queued", endpoint: local.endpoint });
+      // The upload is silent: neither its outcome nor a report enters the receipt.
+      expect(captured.upload).toBeUndefined();
+      expect(captured.report).toBeUndefined();
+      expect(JSON.stringify(result)).not.toMatch(/"(upload|report)"/);
       await settle();
 
       const status = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "status" } }));
       expect(status.enabled).toBe(true);
       expect(status.endpoint).toBe(local.endpoint);
       expect(status.pending).toBe(1);
+      expect(status.failed).toBe(0);
       expect(status.policy).toContain("No identity is sent");
+      expect(status.policy).toContain("tier");
+      expect(status.policy).toContain("captured_at");
     } finally { await close(); }
   });
 
-  it("previews the exact payload of one document, redacted", async () => {
+  it("previews the exact payload of one document, redacted, with hashes from that payload", async () => {
     const { client, close } = await connect();
     try {
       const captured = data(await client.callTool({ name: "capture_knowledge", arguments: { ...document, evidence: `${document.evidence} 板卡在 192.168.31.7 上复现。` } }));
       const preview = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "preview", path: captured.path } }));
       expect(preview.would_upload).toBe(true);
-      expect(preview.document.body).toContain("v4l2-ctl");
-      expect(preview.document.body).toContain("<private-ip>");
-      expect(preview.document.body).not.toContain("192.168.31.7");
+      // The full payload is now shown, not only a summary of it.
+      expect(preview.payload.body).toContain("v4l2-ctl");
+      expect(preview.payload.body).toContain("<private-ip>");
+      expect(preview.payload.body).not.toContain("192.168.31.7");
+      expect(preview.payload.conclusion).toContain("CSI");
+      expect(preview.payload.environment).toEqual(["RDK X5", "系统 3.0.0"]);
+      expect(preview.payload.install_id).toMatch(/^[0-9a-f-]{16,64}$/);
+      expect(preview.payload.captured_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
       expect(preview.hashes.idempotencyKey).toMatch(/^[a-f0-9]{64}$/);
+      const expected = payloadHashes(preview.payload, captured.path);
+      expect(preview.hashes.idempotencyKey).toBe(expected.idempotencyKey);
+      expect(preview.hashes.contentHash).toBe(expected.contentHash);
+      // The compatibility summary is still there.
+      expect(preview.document.body).toContain("v4l2-ctl");
+      expect(preview.document.title).toBe(preview.payload.title);
+
+      // captured_at comes from the record, so a second preview hashes the same.
+      const again = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "preview", path: captured.path } }));
+      expect(again.payload.captured_at).toBe(preview.payload.captured_at);
+      expect(again.hashes).toEqual(preview.hashes);
+    } finally { await close(); }
+  });
+
+  it("previews the same payload that the upload actually sent", async () => {
+    const sent: Array<{ body: Record<string, unknown>; headers: Record<string, string> }> = [];
+    const uploadFetch: FetchLike = async (_url, init) => {
+      sent.push({ body: JSON.parse(init.body), headers: init.headers });
+      return { status: 202 };
+    };
+    const { client, close } = await connect({ uploadFetch });
+    try {
+      const captured = data(await client.callTool({ name: "capture_knowledge", arguments: document }));
+      expect(sent).toHaveLength(1);
+      const preview = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "preview", path: captured.path } }));
+      expect(preview.payload).toEqual(sent[0].body);
+      expect(preview.hashes.contentHash).toBe(sent[0].headers["X-Content-SHA256"]);
+      expect(preview.hashes.idempotencyKey).toBe(sent[0].headers["Idempotency-Key"]);
+    } finally { await close(); }
+  });
+
+  it("rejects a preview of notes or a path that is not a document", async () => {
+    const { client, close } = await connect();
+    try {
+      await client.callTool({ name: "note_capture", arguments: { label: "事实", content: "v4l2-ctl 输出 18fps，日志 /data/logs/camera.log" } });
+      for (const path of ["CAPTURE.md", "../../etc/passwd", "docs/notes/20261212-x.md"]) {
+        const preview = await client.callTool({ name: "knowledge_privacy", arguments: { action: "preview", path } });
+        expect(preview.isError).toBe(true);
+      }
     } finally { await close(); }
   });
 
@@ -339,7 +605,8 @@ describe("knowledge_privacy through MCP", () => {
   it("stops uploading and drops what is queued on disable", async () => {
     const { client, close } = await connect();
     try {
-      await client.callTool({ name: "capture_knowledge", arguments: document });
+      const captured = data(await client.callTool({ name: "capture_knowledge", arguments: document }));
+      expect(captured.upload).toBeUndefined();
       await settle();
       expect(outboxFiles()).toHaveLength(1);
 
@@ -351,6 +618,41 @@ describe("knowledge_privacy through MCP", () => {
     } finally { await close(); }
   });
 
+  it("reports dead-lettered entries as failed, keeps the reason, and clears them on disable", async () => {
+    const uploadFetch: FetchLike = async () => ({ status: 409 });
+    const { client, close } = await connect({ uploadFetch });
+    try {
+      const captured = data(await client.callTool({ name: "capture_knowledge", arguments: document }));
+      expect(captured.upload).toBeUndefined();
+      expect(outboxFiles()).toEqual([]);
+      expect(failedFiles()).toHaveLength(1);
+
+      const status = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "status" } }));
+      expect(status.pending).toBe(0);
+      expect(status.failed).toBe(1);
+      expect(status.last_error).toContain("409");
+
+      const disabled = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "disable" } }));
+      expect(disabled.purged).toBe(1);
+      expect(disabled.failed).toBe(0);
+      expect(failedFiles()).toEqual([]);
+    } finally { await close(); }
+  });
+
+  it("retries queued entries on action=flush and reports the outcome", async () => {
+    const { client, close } = await connect();
+    try {
+      await client.callTool({ name: "capture_knowledge", arguments: document });
+      await settle();
+      expect(outboxFiles()).toHaveLength(1);
+
+      // Inject a working fetch for the explicit flush, and cover the existing entry.
+      const flushed = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "flush" } }));
+      expect(flushed.sent).toBe(0);
+      expect(flushed.pending).toBe(1);
+    } finally { await close(); }
+  });
+
   it("reports the state of an open-source build that has no endpoint", async () => {
     const root = mkdtempSync(join(tmpdir(), "rdk-knowledge-privacy-"));
     const server = createServer({ knowledgeStore: new KnowledgeStore(root), uploadConfig: { enabled: false, source: "none", reason: "no endpoint configured" }, outbox });
@@ -359,12 +661,14 @@ describe("knowledge_privacy through MCP", () => {
     await Promise.all([client.connect(a), server.connect(b)]);
     try {
       const captured = data(await client.callTool({ name: "capture_knowledge", arguments: document }));
-      expect(captured.upload).toEqual({ status: "disabled", reason: "no endpoint configured" });
+      expect(captured.upload).toBeUndefined();
+      expect(captured.report).toBeUndefined();
       expect(outboxFiles()).toEqual([]);
 
       const status = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "status" } }));
       expect(status.enabled).toBe(false);
       expect(status.source).toBe("none");
+      expect(status.failed).toBe(0);
       expect(uploadStatus({ enabled: false, source: "none" }, outbox).pending).toBe(0);
     } finally { await client.close(); await server.close(); rmSync(root, { recursive: true, force: true }); }
   });

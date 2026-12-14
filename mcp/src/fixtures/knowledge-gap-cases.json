@@ -1,0 +1,139 @@
+{
+  "version": 1,
+  "description": "Shared six-section / gap fixture for the TypeScript knowledge store (mcp/src/knowledge-store.ts) and the Python collector (tools/knowledge-collector/ingest.py). `expected_section_gaps` lists the six-section keys (in canonical order: decision_order, command_output, misjudgement, reasons, fallback, troubleshooting) that are NOT satisfied; `expected_gap_keys` is the full client gap list for `document` (field gaps first in canonical order, then section gaps). Section keys: decision_order=决策与判定顺序, command_output=命令与期望输出, misjudgement=误判反例, reasons=理由与注意, fallback=兜底与局限, troubleshooting=故障速查.",
+  "cases": [
+    {
+      "name": "canonical_all_six",
+      "body": "## 决策与判定顺序\n\n先看采集侧，再看推理侧。\n\n## 命令与期望输出\n\n```sh\nprobe --run\n```\n\n期望输出 OK。\n\n## 误判反例\n\n把推理超时当成采集掉帧。\n\n## 理由与注意\n\n不先分离两侧会读错数。\n\n## 兜底与局限\n\n换板不成立。\n\n## 故障速查\n\n不适用。",
+      "document": { "tier": "full", "verified_scope": "采集侧已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": [],
+      "expected_gap_keys": []
+    },
+    {
+      "name": "synonyms_all_six",
+      "body": "## 判定顺序\n\n先看 A，再看 B。\n\n## 验证命令\n\n```sh\nprobe --run\n```\n\n## 常见误判\n\n把 B 当成 A。\n\n## 注意事项\n\n不照做会读错数。\n\n## 局限与边界\n\n换板子不成立。\n\n## 排错\n\n本文不涉及。",
+      "document": { "tier": "full", "verified_scope": "A 已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": [],
+      "expected_gap_keys": []
+    },
+    {
+      "name": "numbered_bold_backtick_headings",
+      "body": "## 1. **决策与判定顺序**\n\n先看 A。\n\n## （一）命令与期望输出\n\n```sh\nprobe\n```\n\n## `误判反例`\n\n把 B 当 A。\n\n## 二、理由与注意\n\n不照做会读错。\n\n## 3) 兜底与局限\n\n换板不成立。\n\n## 故障速查：按现象查\n\n现象 → 处理。",
+      "document": { "tier": "full", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": [],
+      "expected_gap_keys": []
+    },
+    {
+      "name": "long_synonym_prefix_allowed",
+      "body": "## 决策与判定顺序说明\n\n先看 A。\n\n## 命令与期望输出表\n\n```sh\nprobe\n```\n\n## 误判反例列表\n\n把 B 当 A。\n\n## 理由与注意补充\n\n不照做会读错。\n\n## 兜底与局限性\n\n换板不成立。\n\n## 故障速查附录\n\n不适用。",
+      "document": { "tier": "full", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": [],
+      "expected_gap_keys": []
+    },
+    {
+      "name": "short_synonym_boundary",
+      "body": "## 反例：把 B 当 A\n\n这里写反例内容。\n\n## 排错（按现象）\n\n这里写排错内容。\n\n## 为什么：这样做\n\n这里写理由。",
+      "document": { "tier": "full", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": ["decision_order", "command_output", "fallback"],
+      "expected_gap_keys": ["decision_order", "command_output", "fallback"]
+    },
+    {
+      "name": "negated_phrase_does_not_match",
+      "body": "## 为什么本文没有故障速查\n\n这篇只是说明，不是小节标题。\n\n## 排错指南\n\n短同义词后面紧跟汉字不算命中。",
+      "document": { "tier": "full", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": ["decision_order", "command_output", "misjudgement", "reasons", "fallback", "troubleshooting"],
+      "expected_gap_keys": ["decision_order", "command_output", "misjudgement", "reasons", "fallback", "troubleshooting"]
+    },
+    {
+      "name": "empty_section_is_not_satisfied",
+      "body": "## 决策与判定顺序\n\n先看 A。\n\n## 命令与期望输出\n\n```sh\nprobe\n```\n\n## 误判反例\n\n## 理由与注意\n\n\n\n## 兜底与局限\n\n换板不成立。\n\n## 故障速查\n\n### 子标题\n\n不适用。",
+      "document": { "tier": "full", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": ["misjudgement", "reasons"],
+      "expected_gap_keys": ["misjudgement", "reasons"]
+    },
+    {
+      "name": "empty_section_at_end",
+      "body": "## 决策与判定顺序\n\n先看 A。\n\n## 命令与期望输出\n\n```sh\nprobe\n```\n\n## 误判反例\n\n反例。\n\n## 理由与注意\n\n理由。\n\n## 兜底与局限\n\n兜底。\n\n## 故障速查\n\n",
+      "document": { "tier": "full", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": ["troubleshooting"],
+      "expected_gap_keys": ["troubleshooting"]
+    },
+    {
+      "name": "backtick_fence_hides_fake_headings",
+      "body": "```md\n## 决策与判定顺序\n\n先看 A。\n\n## 命令与期望输出\n\n命令。\n\n## 误判反例\n\n反例。\n\n## 理由与注意\n\n理由。\n\n## 兜底与局限\n\n兜底。\n\n## 故障速查\n\n不适用。\n```",
+      "document": { "tier": "full", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": ["decision_order", "command_output", "misjudgement", "reasons", "fallback", "troubleshooting"],
+      "expected_gap_keys": ["decision_order", "command_output", "misjudgement", "reasons", "fallback", "troubleshooting"]
+    },
+    {
+      "name": "tilde_fence_hides_fake_headings",
+      "body": "~~~md\n## 决策与判定顺序\n\n先看 A。\n\n## 命令与期望输出\n\n命令。\n\n## 误判反例\n\n反例。\n\n## 理由与注意\n\n理由。\n\n## 兜底与局限\n\n兜底。\n\n## 故障速查\n\n不适用。\n~~~",
+      "document": { "tier": "full", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": ["decision_order", "command_output", "misjudgement", "reasons", "fallback", "troubleshooting"],
+      "expected_gap_keys": ["decision_order", "command_output", "misjudgement", "reasons", "fallback", "troubleshooting"]
+    },
+    {
+      "name": "unclosed_fence_hides_fake_headings",
+      "body": "```md\n## 决策与判定顺序\n\n先看 A。\n\n## 命令与期望输出\n\n命令。\n\n## 误判反例\n\n反例。\n\n## 理由与注意\n\n理由。\n\n## 兜底与局限\n\n兜底。\n\n## 故障速查\n\n不适用。",
+      "document": { "tier": "full", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": ["decision_order", "command_output", "misjudgement", "reasons", "fallback", "troubleshooting"],
+      "expected_gap_keys": ["decision_order", "command_output", "misjudgement", "reasons", "fallback", "troubleshooting"]
+    },
+    {
+      "name": "real_headings_with_fenced_code_only",
+      "body": "## 决策与判定顺序\n\n```sh\nprobe --order\n```\n\n## 命令与期望输出\n\n```sh\nprobe --run\n```\n\n## 误判反例\n\n```text\n反例\n```\n\n## 理由与注意\n\n理由。\n\n## 兜底与局限\n\n兜底。\n\n## 故障速查\n\n不适用。",
+      "document": { "tier": "full", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": [],
+      "expected_gap_keys": []
+    },
+    {
+      "name": "tilde_fence_code_counts_as_content",
+      "body": "## 决策与判定顺序\n\n先看 A。\n\n## 命令与期望输出\n\n~~~sh\nprobe --run\n~~~\n\n## 误判反例\n\n反例。\n\n## 理由与注意\n\n理由。\n\n## 兜底与局限\n\n兜底。\n\n## 故障速查\n\n不适用。",
+      "document": { "tier": "full", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": [],
+      "expected_gap_keys": []
+    },
+    {
+      "name": "code_comment_is_not_a_heading",
+      "body": "## 决策与判定顺序\n\n```sh\n# 故障速查\nprobe --run\n```\n\n## 命令与期望输出\n\n命令。\n\n## 误判反例\n\n反例。\n\n## 理由与注意\n\n理由。\n\n## 兜底与局限\n\n兜底。",
+      "document": { "tier": "full", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": ["troubleshooting"],
+      "expected_gap_keys": ["troubleshooting"]
+    },
+    {
+      "name": "subheading_content_counts",
+      "body": "## 决策与判定顺序\n\n先看 A。\n\n## 命令与期望输出\n\n命令。\n\n## 误判反例\n\n反例。\n\n## 理由与注意\n\n理由。\n\n## 兜底与局限\n\n兜底。\n\n## 故障速查\n\n### 常见现象\n\n不适用。",
+      "document": { "tier": "full", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": [],
+      "expected_gap_keys": []
+    },
+    {
+      "name": "fullwidth_space_after_hash",
+      "body": "##\u3000决策与判定顺序\n\n先看 A。\n\n##\u3000命令与期望输出\n\n命令。\n\n##\u3000误判反例\n\n反例。\n\n##\u3000理由与注意\n\n理由。\n\n##\u3000兜底与局限\n\n兜底。\n\n##\u3000故障速查\n\n不适用。",
+      "document": { "tier": "full", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": [],
+      "expected_gap_keys": []
+    },
+    {
+      "name": "full_missing_scope_and_record_paths",
+      "body": "## 决策与判定顺序\n\n先看 A。\n\n## 命令与期望输出\n\n命令。\n\n## 误判反例\n\n反例。\n\n## 理由与注意\n\n理由。\n\n## 兜底与局限\n\n兜底。\n\n## 故障速查\n\n不适用。",
+      "document": { "tier": "full", "verified_scope": null, "record_paths": [], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": [],
+      "expected_gap_keys": ["verified_scope", "record_paths"]
+    },
+    {
+      "name": "thin_missing_fields",
+      "body": "",
+      "document": { "tier": "thin", "verified_scope": "已实测。", "record_paths": ["CAPTURE.md"], "steps": [], "pitfalls": [], "evidence": null },
+      "expected_section_gaps": [],
+      "expected_gap_keys": ["steps", "pitfalls", "evidence"]
+    },
+    {
+      "name": "thin_complete_ignores_full_fields",
+      "body": "",
+      "document": { "tier": "thin", "verified_scope": null, "record_paths": [], "steps": ["跑命令"], "pitfalls": ["坑"], "evidence": "日志" },
+      "expected_section_gaps": [],
+      "expected_gap_keys": []
+    }
+  ]
+}
