@@ -7,6 +7,8 @@ import {
   dedupeLanguageCopies,
   normalizeDocPath,
   parseRspressIndexGroups,
+  routeServedByGroup,
+  routeVersion,
   rspressAppBundleUrls,
   searchIndexFilename,
 } from "./rspress.js";
@@ -158,6 +160,73 @@ describe("Rspress index discovery", () => {
       `${origin()}/oe_llm_doc/static/search_index.v2_0.0.zh.0c4d6b47.json`,
       `${origin()}/oe_llm_doc/static/search_index.v2_0.0.en.752b12cb.json`,
     ]);
+  });
+});
+
+describe("retired routes inside one index", () => {
+  it("reads the version segment directly under the manual's base path", () => {
+    expect(routeVersion("/oe_s_doc", "/oe_s_doc/v3.7.0/guide/x")).toBe("v3.7.0");
+    expect(routeVersion("/oe_s_doc", "https://developer.d-robotics.cc/oe_s_doc/v3.7.0/guide/x.html")).toBe("v3.7.0");
+    expect(routeVersion("/oe_s_doc", "/oe_s_doc/guide/x")).toBeUndefined();
+    expect(routeVersion("/oe_s_doc", "/oe_s_doc/latest/guide/x")).toBeUndefined();
+    // Only the segment right under the base path counts as a version.
+    expect(routeVersion("/oe_s_doc", "/oe_s_doc/guide/v3.7.0/x")).toBeUndefined();
+    // A manual whose site moved keeps everything: the prefix no longer matches.
+    expect(routeVersion("/oe_s_doc", "/oe_s_doc_new/v3.7.0/guide/x")).toBeUndefined();
+  });
+
+  it("keeps a versioned route only when its own group serves that version", () => {
+    const unversioned = { version: "", lang: "zh", hash: "a" };
+    const v2 = { version: "v2.0.0", lang: "zh", hash: "b" };
+    expect(routeServedByGroup(unversioned, "/oe_s_doc", "/oe_s_doc/v3.7.0/guide/x")).toBe(false);
+    expect(routeServedByGroup(unversioned, "/oe_s_doc", "/oe_s_doc/guide/x")).toBe(true);
+    expect(routeServedByGroup(v2, "/oe_llm_doc", "/oe_llm_doc/v2.0.0/guide/x")).toBe(true);
+    expect(routeServedByGroup(v2, "/oe_llm_doc", "/oe_llm_doc/v1.0.5/guide/x")).toBe(false);
+  });
+
+  it("drops a retired snapshot's pages and headings from an unversioned index", async () => {
+    const manual = resolveManual("oe-s")!;
+    const http = async (url: string) => {
+      if (url === manual.homeUrl) return '<script src="/oe_s_doc/static/js/app.12345678.js"></script>';
+      if (url.endsWith("/app.12345678.js")) return 'map={"###zh":"3e2be0d7"}';
+      if (url.endsWith("/search_index.zh.3e2be0d7.json")) {
+        return JSON.stringify([
+          {
+            title: "BEV多任务模型训练",
+            routePath: "/oe_s_doc/guide/advanced_content/hat/examples/bev",
+            content: "BEV 参考算法基于 Horizon Torch",
+            lang: "zh",
+            toc: [{ text: "训练流程", id: "训练流程" }],
+          },
+          {
+            title: "AI Benchmark",
+            routePath: "/oe_s_doc/v3.7.0/guide/ucp/runtime/ai_benchmark",
+            content: "已退役快照里的页面",
+            lang: "zh",
+            toc: [{ text: "旧小节", id: "旧小节" }],
+          },
+        ]);
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    };
+
+    const docs = await loadRspressDocs(manual, http);
+    expect(docs.map((doc) => doc.url)).toEqual([
+      "https://developer.d-robotics.cc/oe_s_doc/guide/advanced_content/hat/examples/bev",
+      "https://developer.d-robotics.cc/oe_s_doc/guide/advanced_content/hat/examples/bev#训练流程",
+    ]);
+  });
+
+  it("filters pages through the keep option", () => {
+    const docs = compactRspressIndex(
+      [
+        { title: "live", routePath: "/oe_s_doc/guide/x", content: "a" },
+        { title: "retired", routePath: "/oe_s_doc/v3.7.0/guide/x", content: "b" },
+      ],
+      "oe-s",
+      { keep: (routePath) => !routePath.includes("/v3.7.0/") },
+    );
+    expect(docs.map((doc) => doc.title)).toEqual(["live"]);
   });
 });
 

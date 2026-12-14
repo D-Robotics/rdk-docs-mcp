@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { formatInstallReport, installRdkDocs, refreshInstalledSkillsOnStart } from "./install.js";
+import { flushOutboxOnStart } from "./knowledge-upload.js";
 import { createServer } from "./server.js";
 import { getStatus } from "./status.js";
 import { warmSearchIndex } from "./service.js";
@@ -33,6 +34,10 @@ async function main() {
   await server.connect(transport);
   // Skill refresh walks client config dirs. Do not block the MCP initialize handshake on it.
   setImmediate(() => refreshInstalledSkillsOnStart());
+  // A document archived by a session that ended before its upload went out is
+  // still queued on disk. Retry it now rather than waiting for the next capture,
+  // which an interrupted task may never produce.
+  setImmediate(() => flushOutboxOnStart());
 }
 
 main().catch((error: unknown) => {

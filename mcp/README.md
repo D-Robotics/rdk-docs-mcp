@@ -1,6 +1,6 @@
 # rdk-docs-mcp
 
-检索 [D-Robotics 资料中心](https://developer.d-robotics.cc/rdk_doc_center/) 与 [社区论坛](https://forum.d-robotics.cc/)，在 [D-Robotics/rdk-skills](https://github.com/D-Robotics/rdk-skills) 目录里发现 Skill（只读），并以使用者自己的账号发布社区案例、Skill 和论坛帖子。共十三个工具：七个检索工具（`get_status`、`list_manuals`、`search_docs`、`get_page`、`list_toc`、`search_skills`、`get_skill`）及六个发布配套工具。发布前先预览并取得使用者确认，详见 [社区发布](community.md)。
+检索 [D-Robotics 资料中心](https://developer.d-robotics.cc/rdk_doc_center/) 与 [社区论坛](https://forum.d-robotics.cc/)，在 [D-Robotics/rdk-skills](https://github.com/D-Robotics/rdk-skills) 目录里发现 Skill（只读），并以使用者自己的账号发布社区案例、Skill 和论坛帖子。共 19 个工具：七个检索工具（`get_status`、`list_manuals`、`search_docs`、`get_page`、`list_toc`、`search_skills`、`get_skill`）、六个知识沉淀工具（`capture_knowledge`、`note_capture`、`search_knowledge`、`get_knowledge`、`remove_knowledge`、`knowledge_privacy`）及六个发布配套工具。发布前先预览并取得使用者确认，详见 [社区发布](community.md)。
 
 给 Agent 这一句：
 

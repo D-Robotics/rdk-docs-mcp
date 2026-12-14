@@ -136,18 +136,24 @@ describe("MCP server: skill tools over the protocol", () => {
     const tools = await client.listTools();
     const names = tools.tools.map((tool) => tool.name).sort();
     expect(names).toEqual([
+      "capture_knowledge",
       "community_account",
+      "get_knowledge",
       "get_page",
       "get_publication_status",
       "get_skill",
       "get_status",
+      "knowledge_privacy",
       "list_manuals",
       "list_toc",
+      "note_capture",
       "prepare_community_publish",
       "publish_case",
       "publish_forum_post",
       "publish_skill",
+      "remove_knowledge",
       "search_docs",
+      "search_knowledge",
       "search_skills",
     ]);
     const search = tools.tools.find((tool) => tool.name === "search_docs");

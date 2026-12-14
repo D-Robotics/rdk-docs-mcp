@@ -99,7 +99,39 @@ export function isRspressShell(html: string, markdown: string): boolean {
   return rspress && compact.length < 200;
 }
 
-export function compactRspressIndex(raw: unknown, manualId: string): IndexedDoc[] {
+const VERSION_SEGMENT_RE = /^v\d+(?:\.\d+)*$/i;
+
+/**
+ * The version a route carries directly under the manual's base path:
+ * `/oe_s_doc/v3.7.0/guide/x` -> `v3.7.0`. Undefined when the route is not
+ * under that base path, or carries no version segment there.
+ */
+export function routeVersion(basePath: string, routePath: string): string | undefined {
+  const prefix = `${basePath.replace(/\/+$/, "")}/`;
+  const path = normalizeDocPath(routePath);
+  if (!path.startsWith(prefix)) return undefined;
+  const segment = path.slice(prefix.length).split("/")[0] ?? "";
+  return VERSION_SEGMENT_RE.test(segment) ? segment : undefined;
+}
+
+/**
+ * One search index can carry routes from a snapshot the site has already
+ * retired: oe-s ships 678 `/oe_s_doc/v3.7.0/...` routes that every one 404,
+ * and they outrank the pages that do exist. A versioned route is kept only
+ * when the group that produced the index serves that version; an unversioned
+ * group serves none of them.
+ */
+export function routeServedByGroup(group: RspressIndexGroup, basePath: string, routePath: string): boolean {
+  const version = routeVersion(basePath, routePath);
+  if (!version) return true;
+  return group.version.trim().toLowerCase() === version.toLowerCase();
+}
+
+export function compactRspressIndex(
+  raw: unknown,
+  manualId: string,
+  options?: { keep?: (routePath: string) => boolean },
+): IndexedDoc[] {
   if (!Array.isArray(raw)) return [];
 
   const docs: IndexedDoc[] = [];
@@ -107,6 +139,7 @@ export function compactRspressIndex(raw: unknown, manualId: string): IndexedDoc[
     const title = item.title?.trim();
     const routePath = item.routePath?.trim();
     if (!title || !routePath) continue;
+    if (options?.keep && !options.keep(routePath)) continue;
 
     const url = resolveSiteUrl(routePath, origin());
     const content = item.content?.trim() ?? "";
@@ -165,21 +198,23 @@ export async function loadRspressDocs(manual: Manual, http: HttpGet): Promise<In
     ),
   );
   const seen = new Set<string>();
-  const indexUrls: string[] = [];
+  const chosen: Array<{ group: RspressIndexGroup; indexUrl: string }> = [];
   for (const item of discovered) {
     const key = `${item.group.version}\0${item.group.lang}\0${item.group.hash}`;
     if (!current.has(key) || seen.has(item.indexUrl)) continue;
     seen.add(item.indexUrl);
-    indexUrls.push(item.indexUrl);
+    chosen.push(item);
   }
-  if (indexUrls.length === 0) {
+  if (chosen.length === 0) {
     throw new Error(`No search_index hashes in Rspress bundles for ${manual.id}`);
   }
 
   const loaded = await Promise.all(
-    indexUrls.map(async (url) => {
-      const raw: unknown = JSON.parse(await http(url));
-      return compactRspressIndex(raw, manual.id);
+    chosen.map(async ({ group, indexUrl }) => {
+      const raw: unknown = JSON.parse(await http(indexUrl));
+      return compactRspressIndex(raw, manual.id, {
+        keep: (routePath) => routeServedByGroup(group, manual.basePath, routePath),
+      });
     }),
   );
   return dedupeLanguageCopies(loaded.flat());

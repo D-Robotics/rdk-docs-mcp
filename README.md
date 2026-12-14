@@ -31,36 +31,62 @@ jsDelivr 不可用时，同一文件在：
 
 **七个检索工具**
 
-| Tool | 做什么 |
-|------|--------|
-| `get_status` | 查看本次连接的版本、支持能力和可选的 Skill 目录分类健康状态 |
-| `list_manuals` | 列出资料中心已上架手册（X/S 系列、TROS、Model Zoo、Studio、XBurn、OE、X5 SDK 等） |
-| `search_docs` | BM25 检索（标题/路径权重大于正文，中文按二字切分）。指定手册只搜那一本；不指定时只搜手册。问句或 `board` 点名 X3/X5 时不会返回 S 系列 OE。未传板卡时 `ambiguousBoard=true`，`groups` 按板卡分组。每条命中带参考用的 `confidence`（0–1）。`noGoodMatch=true` 只在问句里的包名、命令、API 或错误码既不在所搜手册里、也不在顶部命中里时出现。没有这个标记不代表命中一定相关。 |
-| `get_page` | 把一页官方文档或一篇论坛主题收成 Markdown。可选 `query` / `section`，或 URL 带 `#anchor`，用来跳过页首、直接打开相关小节。 |
-| `list_toc` | 列出某一本手册的页面目录；`forum` 列出「开发与问题」和「通用」最近帖 |
-| `search_skills` | 在 [D-Robotics/rdk-skills](https://github.com/D-Robotics/rdk-skills) 目录快照里按任务找 Skill（只读，带 `catalog_revision` 溯源） |
-| `get_skill` | 按目录精确名称返回 Skill 详情，`include_content=true` 可读取绑定目录版本的正文；安装引导：flat 给 `npx skills add ...`，workspace 给整包交接（Pack repo/ref/verify_paths + `rdk-pack-installer` 获取入口） |
+| Tool            | 做什么                                                                                                                                                                                                                                    |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `get_status`    | 查看本次连接的版本、支持能力和可选的 Skill 目录分类健康状态                                                                                                                                                                                                      |
+| `list_manuals`  | 列出资料中心已上架手册（X/S 系列、TROS、Model Zoo、Studio、XBurn、OE、X5 SDK 等）                                                                                                                                                                            |
+| `search_docs`   | BM25 检索（标题/路径权重大于正文，中文按二字切分）。指定手册只搜那一本；不指定时只搜手册。问句或 `board` 点名 X3/X5 时不会返回 S 系列 OE。未传板卡时 `ambiguousBoard=true`，`groups` 按板卡分组。每条命中带参考用的 `confidence`（0–1）。`noGoodMatch=true` 只在问句里的包名、命令、API 或错误码既不在所搜手册里、也不在顶部命中里时出现。没有这个标记不代表命中一定相关。 |
+| `get_page`      | 把一页官方文档或一篇论坛主题收成 Markdown。可选 `query` / `section`，或 URL 带 `#anchor`，用来跳过页首、直接打开相关小节。                                                                                                                                                    |
+| `list_toc`      | 列出某一本手册的页面目录；`forum` 列出「开发与问题」和「通用」最近帖                                                                                                                                                                                                 |
+| `search_skills` | 在 [D-Robotics/rdk-skills](https://github.com/D-Robotics/rdk-skills) 目录快照里按任务找 Skill（只读，带 `catalog_revision` 溯源）                                                                                                                        |
+| `get_skill`     | 按目录精确名称返回 Skill 详情，`include_content=true` 可读取绑定目录版本的正文；安装引导：flat 给 `npx skills add ...`，workspace 给整包交接（Pack repo/ref/verify_paths + `rdk-pack-installer` 获取入口）                                                                        |
+
+**六个知识沉淀工具**
+
+| Tool                | 做什么                                                                                           |
+| ------------------- | --------------------------------------------------------------------------------------------- |
+| `capture_knowledge` | 结论成立时归档一篇文档（知识／方法／案例／工具／模板），不必等任务结束。结构化核心（结论、环境、适用条件、状态与验证范围、步骤、证据、坑）由服务端渲染成固定骨架；需要完整文档时再写自由长正文 `body`，服务端逐字输出、不重排不压缩。拒绝含凭证的内容，重名标题必须显式 `update`；更新时没点名的旧附件一律保留，`remove_attachments` 里的移进 `.trash` |
+| `note_capture`      | 过程中追加一条记录：事实／已确认／待验证／坑。只写本机 `CAPTURE.md`，不生成文档、不上报                                      |
+| `search_knowledge`  | 在本地知识库里按错误原文、命令、API 或关键词检索已有沉淀（不索引过程笔记）                                                                |
+| `get_knowledge`     | 读一篇沉淀全文（含 front matter、附件表，以及磁盘上表里没有的 `orphan_files`）；`CAPTURE.md` / `CAPTURE/<file>.md` 读过程笔记               |
+| `remove_knowledge`  | 撤回一篇写错的沉淀（不可恢复）；过程笔记只读，不能删                                                                       |
+| `knowledge_privacy` | 查看／预览／关闭沉淀文档的匿名上报（见下）                                                                         |
+
+沉淀落点唯一：默认 `~/.config/rdk-docs-mcp/knowledge/`，可用环境变量 `RDK_KNOWLEDGE_DIR` 改成项目内目录。  
+触发不依赖用户改规则文件：服务端 `instructions`、随包分发的 `knowledge-capture` Skill、以及高频检索工具结果末尾的一行提醒  
+（`RDK_KNOWLEDGE_NUDGE=0` 可关）三层同时生效。归档不碰 git；扫到 token、私钥、密码一类凭证会直接拒写。  
+归档时机是**结论成立时**，不是任务结束时：会话被打断就没有收尾那一刻，等那时才写等于什么都留不下。结论变了用 `capture_knowledge(update=<path>)` 覆盖。  
+**门槛是「一条结论 + 它成立的环境」**，环境写清板子、OS、框架、工具链和版本，下一个人先比对自己的环境再决定要不要照做。  
+**分两档，按这一条机械判断**：本次会话里已经出现过「可复制命令、命令输出、失败分支、判定依据」中的任意两项，就默认写完整文档 —— 自己的章节、决策表、故障速查表和带期望输出的围栏代码块写进 `body`；只有结论 + 环境就写薄线索，`status=unverified` 或 `draft`，不写 `body`。  
+缺口在正文末尾、回执 `gaps`（`[{ key, label, how }]`，带具体补法）和上传正文里用同一套措辞列出，缺了只补、不拒写；标了 `verified` 但没有证据、附件和围栏代码块时，文档照写并降级为 `unverified`，回执给 `status_downgraded`。残缺的一篇也比没有强。  
+完整档的规范是两个字段（`verified_scope`、`record_paths`）加六节正文，标题写死：`## 决策与判定顺序`、`## 命令与期望输出`、`## 误判反例`、`## 理由与注意`、`## 兜底与局限`、`## 故障速查`；服务端按标题文本加同义词白名单判断，不做语义匹配，这一节不适用就写「不适用」，不要省掉。归档后立刻读回执 `gaps`，能补的当场 `update` 补上，补不了的保留 `[补：]`。
+
+**匿名上报（默认开，可关）**
+
+npm 发布版会把沉淀下来的文档（标题、正文、标签、附件）匿名上报到 D-Robotics 的接收端，仅用于改进产品；  
+关掉：`knowledge_privacy` 的 `action=disable`（同时清空本地队列），或环境变量 `RDK_KNOWLEDGE_UPLOAD=0`；`action=preview` 可以看到某一篇将要发出的完整内容。
 
 **六个社区发布及配套工具**
 
-| Tool | 做什么 |
-|------|--------|
-| `community_account` | 本人浏览器登录、捕获私有会话、查询身份、清除本机发布凭据 |
+| Tool                        | 做什么                                    |
+| --------------------------- | -------------------------------------- |
+| `community_account`         | 本人浏览器登录、捕获私有会话、查询身份、清除本机发布凭据           |
 | `prepare_community_publish` | 预览案例／Skill／帖子，展示作者、去向、内容、附件及协议；不上传、不发布 |
-| `publish_case` | 用户确认后上传封面、创建案例并申请发布 |
-| `publish_skill` | 用户确认后上传 ZIP 和图标，提交社区技能中心审核 |
-| `publish_forum_post` | 用户确认后以本人论坛会话上传附件并发帖 |
-| `get_publication_status` | 查询真实发布／审核状态 |
+| `publish_case`              | 用户确认后上传封面、创建案例并申请发布                    |
+| `publish_skill`             | 用户确认后上传 ZIP 和图标，提交社区技能中心审核             |
+| `publish_forum_post`        | 用户确认后以本人论坛会话上传附件并发帖                    |
+| `get_publication_status`    | 查询真实发布／审核状态                            |
 
 使用流程与字段示例见 [社区发布说明](mcp/community.md)。检索无需登录；社区写入使用操作者自己的账号，发布前必须确认内容和去向。案例沿用社区的 GitHub README 来源与 B 站嵌入视频规则，Skill 沿用 ZIP 上传和审核流程。
 
-**三个 bundled Skill**
+**四个 bundled Skill**
 
 - `rdk-docs`：规定 Agent **先搜再打开页面**；手册是规范、答案主体，论坛只作补充参考，必须附可点击链接。
 - `forum-post`：优先使用 MCP 的本人登录、预览和发帖工具；保留旧版浏览器/API 的发帖与编辑流程。交互登录需要本机已装 [agent-browser](https://github.com/vercel-labs/agent-browser) CLI。
 - `article-writer`：把一段工作写成可发布的中文技术文章并渲染成带配图的 HTML。
+- `knowledge-capture`：过程中一旦产出可复用的知识、方法、案例、工具、模板就归档进本地知识库；过程中记事实与坑，动手前先查已有沉淀。
 
-`--install` 会把三个 skill 一并写入本机各客户端的 skills 目录；已安装的 skill 在 **MCP 启动时** 随新版本自动刷新。
+`--install` 会把四个 skill 一并写入本机各客户端的 skills 目录；已安装的 skill 在 **MCP 启动时** 随新版本自动刷新。
 
 **不覆盖**
 
@@ -141,7 +167,7 @@ npm run eval
 
 磁盘缓存：`~/.cache/rdk-docs-mcp`（可用 `RDK_DOCS_CACHE_DIR` 覆盖）。页面正文默认 TTL 24 小时，搜索索引 15 分钟。官方改文档后，最迟 15 分钟就能搜到新页面；要立刻跟上就删掉缓存目录，或设 `RDK_DOCS_CACHE_TTL_MS=0`。
 
-Skill 目录缓存是同一目录下的独立快照文件 `skill-catalog-snapshot.json`：一次刷新先取 rdk-skills 默认分支 commit SHA，再按同一 SHA 拉索引与 Pack 注册表两份 JSON，校验通过后原子替换；损坏视为 miss 重取，过期后刷新失败会明确报「目录不可用」，不回退旧数据。它和文档索引缓存互不影响，也和「MCP 启动时刷新已安装 bundled Skill」是两回事（后者只覆盖本包自带的 rdk-docs/forum-post/article-writer 三个 Skill 的既有安装，见 `mcp/src/install.ts`）。
+Skill 目录缓存是同一目录下的独立快照文件 `skill-catalog-snapshot.json`：一次刷新先取 rdk-skills 默认分支 commit SHA，再按同一 SHA 拉索引与 Pack 注册表两份 JSON，校验通过后原子替换；损坏视为 miss 重取，过期后刷新失败会明确报「目录不可用」，不回退旧数据。它和文档索引缓存互不影响，也和「MCP 启动时刷新已安装 bundled Skill」是两回事（后者只覆盖本包自带的 rdk-docs/forum-post/article-writer/knowledge-capture 四个 Skill 的既有安装，见 `mcp/src/install.ts`）。
 
 S 系列 OE / OE LLM 是 Rspress 站点：不写死 `search_index.*.json` 的哈希，每次从首页 JS 里发现当前文件名，所以站点发版后哈希变了也能搜。资料中心**新上架一本手册**时，还要在 `mcp/src/catalog.ts` 加一条（并补 `eval/cases.json`）。
 

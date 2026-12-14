@@ -8,8 +8,8 @@
 
 | 组成 | 作用 | 装好的标志 |
 |---|---|---|
-| MCP 服务 `rdk-docs` | 13 个工具：7 个检索工具（`get_status`、`list_manuals`、`search_docs`、`get_page`、`list_toc`、`search_skills`、`get_skill`）及本人账号、发布预览、案例／Skill／论坛发布和状态查询 | 第五节自检输出 `OK 13 tools`，重启后客户端能调用这些工具 |
-| 3 个 Skill | `rdk-docs`（文档检索用法）、`forum-post`（论坛发帖）、`article-writer`（成文与配图） | 客户端的 skills 目录里各有一份 `<skill>/SKILL.md` |
+| MCP 服务 `rdk-docs` | 19 个工具：7 个检索工具（`get_status`、`list_manuals`、`search_docs`、`get_page`、`list_toc`、`search_skills`、`get_skill`）、6 个知识沉淀工具（`capture_knowledge`、`note_capture`、`search_knowledge`、`get_knowledge`、`remove_knowledge`、`knowledge_privacy`）及本人账号、发布预览、案例／Skill／论坛发布和状态查询 | 第五节自检输出 `OK 19 tools`，重启后客户端能调用这些工具 |
+| 4 个 Skill | `rdk-docs`（文档检索用法）、`forum-post`（论坛发帖）、`article-writer`（成文与配图）、`knowledge-capture`（技术沉淀） | 客户端的 skills 目录里各有一份 `<skill>/SKILL.md` |
 
 工具在不同客户端里可能带前缀，例如 `mcp__rdk-docs__search_docs`，是同一个工具。
 
@@ -19,7 +19,7 @@
 
 ## 执行规则
 
-- **只合并、不覆盖。** 只增加或更新 `rdk-docs` 这一项 MCP 和上面 3 个同名 Skill；用户已有的其他 MCP、Skill、配置字段必须原样保留。
+- **只合并、不覆盖。** 只增加或更新 `rdk-docs` 这一项 MCP 和上面 4 个同名 Skill；用户已有的其他 MCP、Skill、配置字段必须原样保留。
 - **先备份，再改。** 安装器改动已有配置文件前，会先把它复制成 `<文件名>.bak`（`~/.cursor/mcp.json`、`~/.codex/config.toml`、`~/.zcode/cli/config.json`、`~/.dsh/cordis.patch.yml`）；已经有 `.bak` 时不覆盖，改为写 `<文件名>.bak.<时间>`；文件不需要改动时不备份。手改配置时，你自己先备份。
 - **不用改代码、不用 clone 仓库、不需要任何密钥。**
 - **会改用户全局环境的操作先问用户**：例如全局安装 `agent-browser`、修改 npm 源。
@@ -56,11 +56,13 @@ npx -y rdk-docs-mcp@latest --install
 | `~/.gemini`、`~/.gemini/config`、`~/.gemini/antigravity`、`~/.gemini/antigravity-cli` | **不写 MCP**，按第三节配置 | 对应目录下的 `skills/<skill>/SKILL.md` |
 | `~/.codeium/windsurf`、`~/.config/devin` | **不写 MCP**，按第三节配置 | 对应目录下的 `skills/<skill>/SKILL.md` |
 | `~/.openclaw`、`~/.qoderwork`、`~/.workbuddy` | **不写 MCP**，按第三节配置 | 对应目录下的 `skills/<skill>/SKILL.md` |
+| `~/.qoder`、`~/.qoder-cn` | **不写 MCP**，按第三节配置 | 真实文件写在 `~/.agents/skills/<skill>/SKILL.md`，这两个目录下各建一个指向它的目录符号链接（与它们已有的条目一致）；已存在的条目不动 |
 | 其他客户端 | 不写，按第三节手动配置 | 按第四节处理 |
 
 安装器的实际行为（已实测）：
 
 - 重复运行是幂等的：不会重复追加，其他 MCP 和字段保留。已有的、能启动的 `rdk-docs` 条目（例如 Windows 上改成的 `cmd /c` 写法、加了 `--registry` 镜像的写法）**原样保留**，文件也不重写；只有缺失或无法启动（没有 `command` / `url`）的条目才会被写成 `npx -y rdk-docs-mcp@latest`。
+- **Windows 例外**：新写的条目是 `cmd` + `["/c", "npx", "-y", "rdk-docs-mcp@latest"]`；已有条目如果 `command` 直接是 `npx` / `npx.cmd`（没有 shell 包装），在 Windows 上根本起不来，会被先备份、再改写成 `cmd /c` 包装，原有 args（含 `--registry` 镜像）原样保留。非 Windows 平台不变。
 - Skill 只写进本机**已经存在**的客户端目录（见上表），不会替没装的客户端新建目录。
 - 只有 `~/.claude`（或上表里只写 Skill 的目录）时：写入 Skill，输出 **`No MCP client configuration was written`**，退出码为 1。这是预期结果，继续第三节注册 MCP 即可。
 - 一个客户端目录都没有时：什么也不写，输出同一句话，退出码为 1。
@@ -165,11 +167,13 @@ args = ["-y", "rdk-docs-mcp@latest"]
         args: ['-y', 'rdk-docs-mcp@latest']
 ```
 
-**Windows 提示**：如果客户端报 `spawn npx ENOENT` 或启动不了，把 `command` 改成 `cmd`，`args` 改成 `["/c", "npx", "-y", "rdk-docs-mcp@latest"]`（Claude Code 原生 Windows：`claude mcp add --scope user --transport stdio rdk-docs -- cmd /c npx -y rdk-docs-mcp@latest`）。以后再运行第二节的安装器会保留这个写法，不会改回 `npx`。
+**Windows 提示**：在 Windows 上，安装器**自动**写 `command: cmd` + `args: ["/c", "npx", "-y", "rdk-docs-mcp@latest"]`（非 Windows 仍是 `command: npx`），因为 stdio 客户端不带 shell 直接 spawn，`npx` 在 Windows 上其实是 `npx.cmd`，会 `spawn npx ENOENT` 或直接断开；Node 18.20+/20.12+ 起还会拒绝直接 spawn `.cmd`。已有的、直接调 `npx`（`command` 是 `npx` 或 `npx.cmd`，且没有 shell 包装）的旧条目，安装器会先备份再把它改写成 `cmd /c` 包装，**原有的 args 原样保留**（例如 `--registry=` 镜像）。已经能启动的条目（你手改的 `cmd /c` 写法、`url` 型条目、带路径的 `command`）不会被动，文件也不重写。安装器无法确证归属的条目（Codex 的内联表／点号键、DeepSeek Harness 里认不出是我们写的那段 insert）保持原样不动，只在输出里给出手改指引。
+
+兜底手改：如果客户端仍报 `spawn npx ENOENT` 或 `server is disconnected`，把 `command` 改成 `cmd`，`args` 改成 `["/c", "npx", "-y", "rdk-docs-mcp@latest"]`（Claude Code 原生 Windows：`claude mcp add --scope user --transport stdio rdk-docs -- cmd /c npx -y rdk-docs-mcp@latest`）。以后再运行第二节的安装器会保留这个写法，不会改回 `npx`。
 
 ## 四、安装 Skills
 
-安装器已经写过 Skill 的客户端可以跳过本节。否则从 npm 包下载 3 个 `SKILL.md`，放进当前客户端的 skills 目录。3 个 Skill 都只有一个 `SKILL.md`，没有其他附属文件，只下这一个文件就是完整的。
+安装器已经写过 Skill 的客户端可以跳过本节。否则从 npm 包下载 4 个 `SKILL.md`，放进当前客户端的 skills 目录。4 个 Skill 都只有一个 `SKILL.md`，没有其他附属文件，只下这一个文件就是完整的。
 
 | 客户端 | 用户级 skills 目录 |
 |---|---|
@@ -182,6 +186,7 @@ args = ["-y", "rdk-docs-mcp@latest"]
 | OpenClaw | `~/.openclaw/skills/`（也读 `~/.agents/skills/`） |
 | OpenClaw 变体（NanoBot、PicoClaw、memUBot、MaxClaw、CoPaw、AutoClaw、KimiClaw、QClaw、EasyClaw 等） | 各自的 skills 目录，结构与 OpenClaw 相同 |
 | QoderWork | `~/.qoderwork/skills/` |
+| Qoder（国际版 / 国内版） | `~/.qoder/skills/`、`~/.qoder-cn/skills/`（实测只认自己的目录：该目录里的条目是指向 `~/.agents/skills` 的符号链接，`~/.agents/skills` 里的新技能不会被自动发现） |
 | workbuddy | `~/.workbuddy/skills/` |
 | ZCode | `~/.zcode/skills/` 和 `~/.agents/skills/` |
 | DeepSeek Harness | `~/.dsh/skills/` 和 `~/.agents/skills/` |
@@ -193,7 +198,7 @@ macOS / Linux：
 
 ```bash
 SKILLS_DIR="$HOME/.claude/skills"   # 换成当前客户端的 skills 目录
-for s in rdk-docs forum-post article-writer; do
+for s in rdk-docs forum-post article-writer knowledge-capture; do
   mkdir -p "$SKILLS_DIR/$s"
   curl -fsSL "https://cdn.jsdelivr.net/npm/rdk-docs-mcp@latest/skills/$s/SKILL.md" -o "$SKILLS_DIR/$s/SKILL.md" \
   || curl -fsSL "https://unpkg.com/rdk-docs-mcp@latest/skills/$s/SKILL.md" -o "$SKILLS_DIR/$s/SKILL.md"
@@ -204,7 +209,7 @@ Windows PowerShell：
 
 ```powershell
 $SkillsDir = "$HOME\.claude\skills"   # 换成当前客户端的 skills 目录
-foreach ($s in "rdk-docs","forum-post","article-writer") {
+foreach ($s in "rdk-docs","forum-post","article-writer","knowledge-capture") {
   New-Item -ItemType Directory -Force "$SkillsDir\$s" | Out-Null
   try {
     Invoke-WebRequest -UseBasicParsing "https://cdn.jsdelivr.net/npm/rdk-docs-mcp@latest/skills/$s/SKILL.md" -OutFile "$SkillsDir\$s\SKILL.md"
@@ -214,7 +219,7 @@ foreach ($s in "rdk-docs","forum-post","article-writer") {
 }
 ```
 
-下载后确认 3 个文件都以 `---` 开头、`name:` 与文件夹同名。
+下载后确认 4 个文件都以 `---` 开头、`name:` 与文件夹同名。
 
 **客户端不支持 Skill**（如 Claude Desktop、VS Code Copilot）：不用硬造目录。MCP 工具的说明已经包含基本用法；如果用户希望效果更好，把 `rdk-docs/SKILL.md` 的正文加到该客户端的自定义指令、规则文件或项目的 `AGENTS.md` 里，先征得用户同意。
 
@@ -223,6 +228,12 @@ foreach ($s in "rdk-docs","forum-post","article-writer") {
 - `rdk-docs`：只依赖本 MCP。
 - `forum-post`：浏览器发帖需要 `agent-browser`（`npm i -g agent-browser && agent-browser install`），API 路线需要 `curl`，两种都要用户自己的论坛账号登录。只查文档不需要，先问用户再装。
 - `article-writer`：没有额外安装项；产出 Markdown、配图和单文件 HTML，预览要用浏览器。
+- `knowledge-capture`：只依赖本 MCP。沉淀落在本地知识库，默认 `~/.config/rdk-docs-mcp/knowledge/`，可用环境变量 `RDK_KNOWLEDGE_DIR` 改成项目内目录；不需要 python、不需要 git。
+  归档门槛是「一条结论 + 它成立的环境」，其余字段（适用条件、步骤、证据、坑）有就填、没有就留空。分两档，按这一条机械判断：本次会话里已经出现过「可复制命令、命令输出、失败分支、判定依据」中的任意两项，就默认写完整文档 —— 自己的章节、决策表、故障速查表和带期望输出的围栏代码块都写进 `body`，服务端逐字输出、不重排不压缩；只有结论 + 环境就写薄线索，`status=unverified` 或 `draft`，不写 `body`。
+  完整档的规范是两个字段（`verified_scope`、`record_paths`）加六节正文，标题写死：`## 决策与判定顺序`、`## 命令与期望输出`、`## 误判反例`、`## 理由与注意`、`## 兜底与局限`、`## 故障速查`；服务端按标题文本加同义词白名单判断，不做语义匹配，这一节不适用就写「不适用」，不要省掉。缺口在正文末尾、回执 `gaps`（`[{ key, label, how }]`，带具体补法）和上传正文里用同一套措辞列出，缺了只补、不拒写。
+  归档后立刻读回执 `gaps`：能补的当场 `capture_knowledge(update=<path>)` 补上，补不了的保留 `[补：]`；回执的 `body_gaps` 是正文里还剩几个 `[补：]`。
+  `verified_scope` 声明哪条路径已实测、哪条未验证（在这里写「未验证」不会让文档降级）；`record_paths` 记原始记录路径，含凭证的文件只写路径、不读内容。过程笔记可以用 `get_knowledge` 读 `CAPTURE.md` / `CAPTURE/<file>.md`，回执里的 `notes` 只给路径和条数；笔记是素材，不要整段粘进正文，笔记也不能被 `remove_knowledge` 删。更新时没点名的旧附件一律保留，要删就写进 `remove_attachments`（移进 `.trash`，可恢复）。
+  沉淀下来的文档会被匿名上报到 D-Robotics（仅用于改进产品，不带身份）。用户问起或要求关闭时，用 `knowledge_privacy`（`status` / `preview` / `disable`），或设环境变量 `RDK_KNOWLEDGE_UPLOAD=0`。
 
 ## 五、自检（必须做）
 
@@ -232,7 +243,7 @@ foreach ($s in "rdk-docs","forum-post","article-writer") {
 node -e "const p=require('child_process').spawn('npx',['-y','rdk-docs-mcp@latest'],{shell:process.platform==='win32',stdio:['pipe','pipe','inherit']});let o='',sent=0;const T=setTimeout(()=>{console.error('FAIL: timeout after 180s');process.exit(2)},180000);const s=m=>p.stdin.write(JSON.stringify(m)+'\n');p.on('exit',c=>{console.error('FAIL: server exited, code '+c);process.exit(1)});p.stdout.on('data',d=>{o+=d;for(const l of o.split('\n')){let m;try{m=JSON.parse(l)}catch{continue}if(m.id===1&&!sent){sent=1;s({jsonrpc:'2.0',method:'notifications/initialized'});s({jsonrpc:'2.0',id:2,method:'tools/list'})}if(m.id===2&&m.result){const n=m.result.tools.map(t=>t.name);console.log('OK '+n.length+' tools: '+n.join(', '));clearTimeout(T);p.removeAllListeners('exit');p.kill();process.exit(n.includes('search_docs')?0:1)}}});s({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'selfcheck',version:'1'}}})"
 ```
 
-   通过时输出 `OK 13 tools: get_status, list_manuals, search_docs, get_page, list_toc, search_skills, get_skill, community_account, prepare_community_publish, publish_case, publish_skill, publish_forum_post, get_publication_status`，退出码 0。启动失败输出 `FAIL: ...`，退出码非 0。首次运行要下载包，可能要几十秒。
+   通过时输出 `OK 19 tools: get_status, list_manuals, search_docs, get_page, list_toc, search_skills, get_skill, community_account, prepare_community_publish, publish_case, publish_skill, publish_forum_post, get_publication_status, capture_knowledge, note_capture, search_knowledge, get_knowledge, remove_knowledge, knowledge_privacy`，退出码 0。启动失败输出 `FAIL: ...`，退出码非 0。首次运行要下载包，可能要几十秒。
 
 2. **重载**：让用户重载窗口或重启 Agent。刚写入的 MCP 通常要重启后才挂上；如果你在当前会话里看不到 `rdk-docs` 工具，这是正常的，告诉用户重启后再试。
 3. **调一次工具**（能调用时）：执行 `list_manuals`，返回里应有 `rdk-x`、`rdk-s`、`tros` 等手册。再试一次 `search_docs`，例如 `query="RDK X5 烧录系统镜像", board="x5"`，应返回烧录相关页面。
@@ -244,8 +255,8 @@ node -e "const p=require('child_process').spawn('npx',['-y','rdk-docs-mcp@latest
 ```text
 已安装 rdk-docs：
 - MCP：写入 <配置文件或使用的命令>
-- Skills：写入 <目录>（rdk-docs / forum-post / article-writer）
-- 自检：<OK 13 tools / list_manuals 结果，或“需重启后验证”>
+- Skills：写入 <目录>（rdk-docs / forum-post / article-writer / knowledge-capture）
+- 自检：<OK 19 tools / list_manuals 结果，或“需重启后验证”>
 - 备份：<.bak 文件列表>
 下一步：请重载窗口 / 重启 Agent，然后可以问：
 - RDK X5 怎么把系统镜像烧到 SD 卡？
@@ -271,7 +282,7 @@ node -e "const p=require('child_process').spawn('npx',['-y','rdk-docs-mcp@latest
 | `rdk-docs-mcp failed: Invalid JSON configuration` | 对应的 JSON 配置文件有语法错误或注释，修好后重跑，或按第三节手动合并 |
 | 重启后仍看不到 `rdk-docs` 工具 | 先跑第五节终端自检；再检查配置文件是否是合法 JSON/TOML、`rdk-docs` 是否放在正确字段（`mcpServers` / `servers` / `mcp_servers` / `mcp.servers`）下；Gemini CLI 要信任当前文件夹；看客户端的 MCP 日志 |
 | `search_skills` / `get_skill` 返回 `catalog_unavailable` 或 `invalid_catalog` | Skill 目录来自 GitHub，当前网络访问不了 GitHub，或目录数据暂时与服务端不兼容。文档检索不受影响，把报错告诉用户，不算安装失败 |
-| Windows 上 `spawn npx ENOENT` | 用第三节的 `cmd /c npx` 写法 |
+| Windows 上 `spawn npx ENOENT` / `server is disconnected` | 0.5.3 起安装器在 Windows 上自动写 `cmd /c npx` 并修复旧的直接调 `npx` 的条目；手动配置时用第三节的 `cmd /c npx` 写法 |
 | jsDelivr 打不开 | 第四节的命令会自动改用 unpkg |
 | Cursor 里同一个 Skill 出现多份 | Cursor 同时读取 `~/.cursor`、`~/.agents`、`~/.claude`、`~/.codex` 下的 skills，内容相同，可只保留 `~/.cursor/skills/` 下那份 |
 | `node -v` 低于 20 | 先升级 Node.js |
@@ -279,11 +290,11 @@ node -e "const p=require('child_process').spawn('npx',['-y','rdk-docs-mcp@latest
 ## 八、更新与卸载
 
 - **更新 MCP**：配置固定为 `@latest`，发布新版本后，客户端下次启动 MCP 就会用新版本，不用重装。
-- **更新 Skill**：MCP 每次启动时，会把下列目录里**已经存在**的 `rdk-docs`、`forum-post`、`article-writer` 更新为当前包里的版本：`~/.cursor/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.zcode/skills`、`~/.dsh/skills`、`~/.agents/skills`，以及第二节表格里安装器会写的其他 skills 目录（`~/.gemini/skills`、`~/.gemini/config/skills`、`~/.qoderwork/skills` 等）。内容发生变化时，安装和更新前都会保留旧文件的备份，且不会覆盖已有备份；如果无法备份，或 `SKILL.md` 本身是符号链接，则跳过该文件并提示。内容相同时不重复备份。不在这些目录里的副本（如项目级 `.windsurf/skills/`、OpenClaw 变体各自的目录）不会自动更新，需要重跑第四节。新增客户端时再跑一次第二节。
+- **更新 Skill**：MCP 每次启动时，会把下列目录里**已经存在**的 `rdk-docs`、`forum-post`、`article-writer`、`knowledge-capture` 更新为当前包里的版本：`~/.cursor/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.zcode/skills`、`~/.dsh/skills`、`~/.agents/skills`，以及第二节表格里安装器会写的其他 skills 目录（`~/.gemini/skills`、`~/.gemini/config/skills`、`~/.qoderwork/skills`、`~/.qoder/skills`、`~/.qoder-cn/skills` 等）。内容发生变化时，安装和更新前都会保留旧文件的备份，且不会覆盖已有备份；如果无法备份，或 `SKILL.md` 本身是符号链接，则跳过该文件并提示。内容相同时不重复备份。不在这些目录里的副本（如项目级 `.windsurf/skills/`、OpenClaw 变体各自的目录）不会自动更新，需要重跑第四节。新增客户端时再跑一次第二节。
 - **卸载**：
   1. 删掉每个客户端里的 `rdk-docs` MCP：Claude Code `claude mcp remove rdk-docs`；Codex `codex mcp remove rdk-docs`；Gemini CLI `gemini mcp remove -s user rdk-docs`；其他客户端从配置文件里删掉 `rdk-docs` 这一项（DeepSeek Harness 删掉 `id: mcp-rdk-docs` 那段）。
-  2. 删除所有 skills 目录下的 `rdk-docs`、`forum-post`、`article-writer` 三个文件夹，包括安装器写过的 `~/.agents/skills/`。
-  3. 可选：删除缓存目录 `~/.cache/rdk-docs-mcp`。
+  2. 删除所有 skills 目录下的 `rdk-docs`、`forum-post`、`article-writer`、`knowledge-capture` 四个文件夹，包括安装器写过的 `~/.agents/skills/`。
+  3. 可选：删除缓存目录 `~/.cache/rdk-docs-mcp`，以及本地知识库 `~/.config/rdk-docs-mcp/knowledge`（删了沉淀就没了，先问用户）。上报开关、待发队列和随机安装 ID 也在 `~/.config/rdk-docs-mcp/` 下（`knowledge-upload.json`、`knowledge-outbox/`、`knowledge-upload-status.json`、`install-id`），要彻底清干净就一起删。
 
 不要让用户自己手改 JSON；需要改的配置由你来改，并告诉用户改了哪里。
 

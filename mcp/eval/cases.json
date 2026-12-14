@@ -115,13 +115,13 @@
     "pageMustInclude": ["SD"]
   },
   {
-    "id": "oe-s-bev",
-    "question": "S 系列 OE 里 BEV 多任务模型怎么训练？",
-    "query": "BEV 多任务",
+    "id": "oe-s-quantize-compile",
+    "question": "S 系列 OE 里模型量化与编译怎么做？",
+    "query": "模型量化与编译",
     "manual": "oe-s",
     "urlMustInclude": ["/oe_s_doc/"],
-    "firstHitMustInclude": ["/hat/examples/bev"],
-    "pageMustInclude": ["BEV", "训练"]
+    "firstHitMustInclude": ["/ptq_basic_process/quantize_compile"],
+    "pageMustInclude": ["量化", "编译"]
   },
   {
     "id": "oe-llm-s100-qwen",
@@ -313,7 +313,7 @@
     "id": "nat-pt-to-bin",
     "question": "怎么把pt模型转成bin模型",
     "query": "怎么把pt模型转成bin模型",
-    "urlMustInclude": ["ptq_quickstart", "model_convert", "quantize_compile", "hat_faq", "oe_package_sample"],
+    "urlMustInclude": ["onnx_quickstart", "ptq_workflow", "ptq_faq", "convert_fixed_point_model", "hb_compile/convert"],
     "pageMustInclude": ["模型", "转换", "编译"]
   },
   {
