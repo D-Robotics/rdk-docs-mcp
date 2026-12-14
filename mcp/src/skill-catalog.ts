@@ -221,13 +221,30 @@ async function fetchHubFile(http: CatalogHttp, sha: string, path: string): Promi
   return body;
 }
 
+/**
+ * GitHub's anonymous API budget is 60 requests per hour per IP and hosted CI
+ * runners share IPs. Send GITHUB_TOKEN or GH_TOKEN only to api.github.com;
+ * raw.githubusercontent.com needs no credential and never receives one.
+ */
+export function catalogRequestHeaders(url: string, env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const headers: Record<string, string> = {
+    "User-Agent": USER_AGENT,
+    Accept: "application/vnd.github+json, application/json, text/plain, */*",
+  };
+  if (url.startsWith("https://api.github.com/")) {
+    const token = (env.GITHUB_TOKEN ?? env.GH_TOKEN ?? "").trim();
+    if (token) headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
 export const defaultCatalogHttp: CatalogHttp = async (url: string) => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
     const response = await fetch(url, {
       signal: controller.signal,
-      headers: { "User-Agent": USER_AGENT, Accept: "application/vnd.github+json, application/json, text/plain, */*" },
+      headers: catalogRequestHeaders(url),
     });
     const declared = Number(response.headers.get("content-length"));
     if (Number.isFinite(declared) && declared > MAX_JSON_BYTES) {

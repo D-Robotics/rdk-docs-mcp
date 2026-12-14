@@ -45,6 +45,9 @@ async function main() {
       PATH: process.env.PATH ?? "/usr/bin:/bin",
       HOME: isolatedHome, // keeps the startup skill refresh away from real user dirs
       RDK_DOCS_CACHE_DIR: isolatedCache, // catalog snapshot cache stays in the sandbox
+      // Optional GitHub auth for api.github.com; never forwarded to raw hosts.
+      ...(process.env.GITHUB_TOKEN ? { GITHUB_TOKEN: process.env.GITHUB_TOKEN } : {}),
+      ...(process.env.GH_TOKEN ? { GH_TOKEN: process.env.GH_TOKEN } : {}),
     },
   });
   const client = new Client({ name: "rdk-skills-eval", version: "1.0.0" }, { capabilities: {} });

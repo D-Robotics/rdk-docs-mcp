@@ -48,6 +48,9 @@ jobs:
         env:
           RDK_DOCS_CACHE_DIR: ${{ runner.temp }}/rdk-docs-release-cache
           RDK_DOCS_FAIL_ON_STALE: '1'
+          # The Skill catalog reads the hub commit from api.github.com; an
+          # unauthenticated request shares a 60/hour IP budget with hosted CI.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Pack the verified source
         env:
           # 维护者在仓库 Settings → Secrets and variables → Actions → Variables 配置；

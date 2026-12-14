@@ -8,6 +8,7 @@ import {
   PACK_REGISTRY_PATH,
   SKILL_INDEX_PATH,
   SkillError,
+  catalogRequestHeaders,
   defaultPackBoardFamilies,
   loadSkillCatalog,
   packBoardFamilies,
@@ -564,5 +565,19 @@ describe("skill catalog: snapshot cache", () => {
     const again = await load({}, log);
     expect(again.from_cache).toBe(true);
     expect(again.warnings).toEqual(result.warnings);
+  });
+});
+
+
+describe("GitHub API authentication for the Skill catalog", () => {
+  it("sends GITHUB_TOKEN only to api.github.com and leaves raw hosts anonymous", () => {
+    const api = catalogRequestHeaders("https://api.github.com/repos/D-Robotics/rdk-skills/commits/HEAD", { GITHUB_TOKEN: "ghp_example" });
+    expect(api.Authorization).toBe("Bearer ghp_example");
+    const fallback = catalogRequestHeaders("https://api.github.com/repos/D-Robotics/rdk-skills/commits/HEAD", { GH_TOKEN: "ghs_example" });
+    expect(fallback.Authorization).toBe("Bearer ghs_example");
+    const raw = catalogRequestHeaders("https://raw.githubusercontent.com/D-Robotics/rdk-skills/abc/skills/x.json", { GITHUB_TOKEN: "ghp_example" });
+    expect(raw.Authorization).toBeUndefined();
+    const anonymous = catalogRequestHeaders("https://api.github.com/repos/D-Robotics/rdk-skills/commits/HEAD", {});
+    expect(anonymous.Authorization).toBeUndefined();
   });
 });
