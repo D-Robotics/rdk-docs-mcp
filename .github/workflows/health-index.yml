@@ -1,20 +1,27 @@
 name: Index health check
 
-# 每日检查 MCP 依赖的线上索引（对应 metric H5）。
-# 失败条件：索引加载失败、记录数为 0、记录数跌破包内快照基线，
-# 或索引比站点最近一次部署旧半天以上（说明索引步骤没跑成）。
+# 每 6 小时检查一次 MCP 依赖的线上索引（metric H5）。
+# 判红条件：索引加载失败 / 记录数为 0 / 记录数跌破基线 /
+#           索引时间早于该仓最后一次文档提交超过 INDEX_LAG_HOURS。
+# 有失败时创建一条指派给维护者的 Issue；失败名单变化时评论提醒，不变时只静默刷新正文；
+# 全部恢复后自动关闭。
 on:
   schedule:
-    - cron: "0 1 * * *" # 09:00 CST
+    - cron: "0 */6 * * *" # 00/06/12/18 UTC = 08/14/20/02 CST
   workflow_dispatch:
 
 permissions:
   contents: read
+  issues: write
+
+concurrency:
+  group: index-health
+  cancel-in-progress: false
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: mcp
@@ -29,8 +36,89 @@ jobs:
         run: npm ci
       - name: Build
         run: npm run build
-      - name: Check every manual's live index
-        run: node scripts/check-index-health.mjs
+
+      - name: Check every manual
+        id: check
+        continue-on-error: true
         env:
-          INDEX_STALE_DAYS: "14"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INDEX_LAG_HOURS: "6"
           INDEX_MIN_RATIO: "0.8"
+          HEALTH_REPORT_FILE: ${{ runner.temp }}/index-health.md
+          HEALTH_FAILS_FILE: ${{ runner.temp }}/index-health-fails.txt
+        run: node scripts/check-index-health.mjs
+
+      - name: Report to issue
+        if: steps.check.outcome == 'failure'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPORT_FILE: ${{ runner.temp }}/index-health.md
+          FAILS_FILE: ${{ runner.temp }}/index-health-fails.txt
+          ASSIGNEE: Paka-418
+        run: |
+          set -euo pipefail
+          LABEL="index-health"
+          TITLE="索引健康检查：线上索引未跟上文档更新"
+          FAILS=$(cat "$FAILS_FILE" 2>/dev/null || echo "")
+          MARK="<!-- index-health fails:${FAILS} -->"
+
+          gh label create "$LABEL" --color d93f0b \
+            --description "MCP 检索索引与文档不同步（自动检查）" 2>/dev/null || true
+
+          BODY_FILE=$(mktemp)
+          {
+            echo "$MARK"
+            echo "自动检查发现线上索引没有跟上文档更新，MCP 会检索到旧内容。"
+            echo
+            echo "**未通过的手册**：\`${FAILS//,/\`、\`}\`"
+            echo
+            cat "$REPORT_FILE"
+            echo
+            echo "---"
+            echo "**处理方式**：确认该仓的 \`Algolia 索引\` workflow 最近一次运行是否成功；上传步骤报 \`403 InvalidAccessKeyId\` 表示 OSS 凭据失效，更新仓库 secret 后手动 dispatch 一次。"
+            echo
+            echo "检查频率：每 6 小时。失败名单不变时只刷新正文（不发通知）；名单变化时追加评论提醒。"
+          } > "$BODY_FILE"
+
+          EXISTING=$(gh issue list --label "$LABEL" --state open --limit 1 --json number --jq '.[0].number // empty')
+
+          if [ -z "$EXISTING" ]; then
+            gh issue create --title "$TITLE" --label "$LABEL" \
+              --assignee "$ASSIGNEE" --body-file "$BODY_FILE"
+            echo "已新建 Issue 并指派给 $ASSIGNEE"
+            exit 0
+          fi
+
+          OLD_FAILS=$(gh issue view "$EXISTING" --json body --jq '.body' \
+            | sed -n 's/^<!-- index-health fails:\(.*\) -->$/\1/p' | head -1)
+          gh issue edit "$EXISTING" --body-file "$BODY_FILE" >/dev/null
+
+          if [ "$OLD_FAILS" = "$FAILS" ]; then
+            echo "Issue #$EXISTING 失败名单未变化，只刷新正文"
+          else
+            gh issue comment "$EXISTING" --body "@${ASSIGNEE} 失败名单有变化：\`${OLD_FAILS:-无}\` → \`${FAILS}\`。详情见正文。"
+            echo "Issue #$EXISTING 名单变化，已评论提醒"
+          fi
+
+      - name: Close issue when healthy
+        if: steps.check.outcome == 'success'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          EXISTING=$(gh issue list --label "index-health" --state open --limit 1 \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue close "$EXISTING" --comment "所有手册的线上索引均已跟上文档更新，自动关闭。"
+            echo "已关闭 Issue #$EXISTING"
+          else
+            echo "全部正常"
+          fi
+
+      - name: Fail the job when unhealthy
+        if: steps.check.outcome == 'failure'
+        run: |
+          echo "::error::索引健康检查未通过，详情见 Issue"
+          exit 1
