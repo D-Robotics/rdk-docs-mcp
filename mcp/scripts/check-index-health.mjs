@@ -139,7 +139,9 @@ for (const manual of manuals) {
     if (docs.length === 0) {
       row.status = "fail";
       row.notes.push("0 条记录");
-    } else if (row.base > 0 && docs.length < row.base * minRatio) {
+    } else if (manual.indexKind === "docusaurus" && row.base > 0 && docs.length < row.base * minRatio) {
+      // Rspress 只索引最新编号版本，记录数随版本数量变化；Sphinx 的记录数由构建决定。
+      // 这两类的包内快照基线不可比，只保留「0 记录」检查。
       row.status = "fail";
       row.notes.push(`记录数 ${docs.length} 低于基线 ${row.base} 的 ${Math.round(minRatio * 100)}%`);
     }
