@@ -55,7 +55,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPORT_FILE: ${{ runner.temp }}/index-health.md
           FAILS_FILE: ${{ runner.temp }}/index-health-fails.txt
-          ASSIGNEE: Paka-418
+          ASSIGNEES: Paka-418,liqinglian01
         run: |
           set -euo pipefail
           LABEL="index-health"
@@ -85,8 +85,8 @@ jobs:
 
           if [ -z "$EXISTING" ]; then
             gh issue create --title "$TITLE" --label "$LABEL" \
-              --assignee "$ASSIGNEE" --body-file "$BODY_FILE"
-            echo "已新建 Issue 并指派给 $ASSIGNEE"
+              --assignee "$ASSIGNEES" --body-file "$BODY_FILE"
+            echo "已新建 Issue 并指派给 $ASSIGNEES"
             exit 0
           fi
 
@@ -97,7 +97,7 @@ jobs:
           if [ "$OLD_FAILS" = "$FAILS" ]; then
             echo "Issue #$EXISTING 失败名单未变化，只刷新正文"
           else
-            gh issue comment "$EXISTING" --body "@${ASSIGNEE} 失败名单有变化：\`${OLD_FAILS:-无}\` → \`${FAILS}\`。详情见正文。"
+            gh issue comment "$EXISTING" --body "@Paka-418 @liqinglian01 失败名单有变化：\`${OLD_FAILS:-无}\` → \`${FAILS}\`。详情见正文。"
             echo "Issue #$EXISTING 名单变化，已评论提醒"
           fi
 
