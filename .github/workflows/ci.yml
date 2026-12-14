@@ -23,10 +23,32 @@ jobs:
         run: npm ci
       - name: Unit tests
         run: npm test
+      - name: Script tests
+        run: npm run test:scripts
       - name: Offline retrieval eval
         run: npm run eval:offline
         env:
           RDK_DOCS_OFFLINE: "1"
+
+  collector:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Collector tests (offline, stdlib only)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 tools/knowledge-collector/test_ingest.py
+      - name: Reader syntax check
+        run: node --check tools/knowledge-reader/server.mjs
+      - name: Reader protocol smoke test
+        run: node mcp/scripts/knowledge-reader-smoke.mjs
 
   rebuild-index:
     runs-on: ubuntu-latest

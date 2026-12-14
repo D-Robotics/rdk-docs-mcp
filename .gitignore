@@ -12,3 +12,6 @@ mcp/knowledge-upload.json
 *.tgz
 # eval 生成的报告
 mcp/eval/retrieval-report.json
+# Python 产物（collector 测试 / 本地运行）
+__pycache__/
+*.pyc

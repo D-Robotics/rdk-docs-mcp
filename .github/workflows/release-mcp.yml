@@ -20,7 +20,7 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: mcp/package-lock.json
-      - name: Match the package version to its release tag
+      - name: Match package and plugin versions to the release tag
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
@@ -28,7 +28,12 @@ jobs:
           import assert from 'node:assert/strict';
           import fs from 'node:fs';
           const {version} = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const plugin = JSON.parse(fs.readFileSync('../plugin.json', 'utf8'));
+          const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
           assert.equal(process.env.RELEASE_TAG, `mcp-v${version}`);
+          assert.equal(plugin.version, version, 'plugin.json version must match mcp/package.json');
+          assert.equal(lock.version, version, 'package-lock.json version must match mcp/package.json');
+          assert.equal(lock.packages?.['']?.version, version, 'package-lock.json root package version must match mcp/package.json');
           NODE
       - run: npm ci
       - name: Audit dependencies
@@ -44,12 +49,18 @@ jobs:
           RDK_DOCS_CACHE_DIR: ${{ runner.temp }}/rdk-docs-release-cache
           RDK_DOCS_FAIL_ON_STALE: '1'
       - name: Pack the verified source
+        env:
+          # 维护者在仓库 Settings → Secrets and variables → Actions → Variables 配置；
+          # 未配置时打包为开源形态（不含 knowledge-upload.json），verify:package 会断言不存在。
+          RDK_KNOWLEDGE_ENDPOINT: ${{ vars.RDK_KNOWLEDGE_ENDPOINT }}
         run: |
           mkdir -p ../release
           npm pack --pack-destination ../release
       - name: Verify the exact release tarball
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+          # 与 Pack 一致：有变量则断言 tarball 内含 https + enabled 的配置，无变量则断言不含。
+          RDK_KNOWLEDGE_ENDPOINT: ${{ vars.RDK_KNOWLEDGE_ENDPOINT }}
         run: npm run verify:package -- --tarball "../release/rdk-docs-mcp-${RELEASE_TAG#mcp-v}.tgz"
       - name: Bind the artifact to its source revision
         env:

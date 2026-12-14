@@ -31,4 +31,5 @@ jobs:
           cache-dependency-path: mcp/package-lock.json
       - run: npm ci --ignore-scripts
       - run: npm run verify
+      - run: npm run test:scripts
       - run: npm run verify:package
