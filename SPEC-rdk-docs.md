@@ -1,5 +1,7 @@
 # SPEC: RDK 资料中心 Plugin
 
+> **状态（2026-12-14 注）**：本文是 2026-08-21 的初版设计契约，当时只有 4 个工具（`list_manuals` / `search_docs` / `get_page` / `list_toc`）。后续实现已扩展到 19 个工具，并增加了 `alt_queries`、`board`、章节/全文窗口、Skill 发现、知识沉淀与社区发布等能力。以下正文保留为历史设计记录；与当前实现的差异见文末「当前实现差异（2026-12-14）」。当前契约以 [README.md](README.md)、[mcp/README.md](mcp/README.md)、[mcp/install.md](mcp/install.md) 和代码为准。
+
 ## Done 的定义
 
 在 Cursor 里装上本仓库作为本地 plugin（或 `.cursor/mcp.json` 直连）后，Agent 能完成这条闭环：
@@ -53,9 +55,9 @@
 
 Docusaurus `search-index.json` 是数组：第 0 段页面（`t/u/b`），后续段标题/摘要/正文片段。用这些字段做关键词检索即可，不必解析 lunr `index`。
 
-## 工具契约
+## 工具契约（历史：4 工具时代）
 
-4 个 MCP tools，不多不少。
+初版是 4 个 MCP tools，不多不少；当前共 19 个工具，见文末「当前实现差异（2026-12-14）」。
 
 ### `list_manuals`
 
@@ -68,7 +70,7 @@ Docusaurus `search-index.json` 是数组：第 0 段页面（`t/u/b`），后续
 | `query` | string | 必填，中英文关键词 |
 | `manual` | string | 可选，手册 `id` 或别名（`x5`/`s100`/`tros`/`studio`/`forum`…） |
 | `source` | string | 可选，`docs` / `forum` / `all`。未指定时：无手册 → `all`，指定手册 → `docs`，`manual=forum` → `forum` |
-| `limit` | number | 可选，默认 8，最大 20 |
+| `limit` | number | 可选，最大 20。历史默认 8；当前 compact 默认 5，`verbose=true` 时默认 8 |
 
 返回命中：`title`, `url`, `manual`, `snippet`, `score`, `source`（`docs` 或 `forum`），以及 `role`（`official-start` / `related` / `forum-supplement`）。高置信官方路径（烧录、PoE、TROS 安装、案例手册等）会钉在第一条并标 `official-start`；没有把握的问题不捏造路径，只靠词面检索。另有 `guidance` 告诉 agent 先打开 official-start。手册是主体：指定手册只搜该手册；未指定时手册优先，论坛最多约占 1/4 名额（limit=8 时至多 2 条），且不因手册命中少而用论坛帖把结果填满。手册完全没有命中时才把名额给论坛。同一 URL 去重。无索引或索引加载失败时在 `warnings` 里点名。论坛走 Discourse 公开 JSON：`search.json`，外加「开发与问题」「通用」两个板块的 `/c/{slug}/{id}/l/latest.json` 作为检索语料。板块最新帖通过 `list_toc(manual=forum)` 列出。不镜像整站。
 
@@ -93,6 +95,7 @@ Docusaurus `search-index.json` 是数组：第 0 段页面（`t/u/b`），后续
 ## 缓存与边界
 
 - 索引缓存到 `RDK_DOCS_CACHE_DIR` 或 `~/.cache/rdk-docs-mcp`，TTL 默认 24h，可用 `RDK_DOCS_CACHE_TTL_MS` 覆盖（`0` 表示不读缓存）。论坛 `search.json` 和板块 `latest.json` 最长缓存 15 分钟，主题 JSON 最长 1 小时。
+  （历史值：索引与页面统一 24h。当前：搜索索引 TTL 15 分钟、页面正文 24 小时；索引以线上为真源，包内快照兜底，RDK Ultra 用快照优先；详见文末差异。）
 - 论坛只消费 Discourse 公开 JSON，不镜像、不登录、不爬全站。
 - 网络失败返回结构化错误，不抛崩 MCP。
 - stdio 日志只写 stderr。
@@ -103,3 +106,16 @@ Docusaurus `search-index.json` 是数组：第 0 段页面（`t/u/b`），后续
 - 单测：catalog、Docusaurus/Sphinx fixture 检索、HTML→Markdown、URL 白名单。
 - 联网冒烟（可选）：`search_docs query=PoE` 命中 `rdk_x_doc` 下真实 URL。
 - 本地：`npm test` 全绿；`node mcp/dist/index.js` 能以 stdio 启动。
+
+## 当前实现差异（2026-12-14）
+
+本节记录当前实现与上文历史契约的差异；权威细节以 `README.md`、`mcp/README.md`、`mcp/install.md` 和代码为准。
+
+- **工具共 19 个**：7 个检索工具（`get_status`、`list_manuals`、`search_docs`、`get_page`、`list_toc`、`search_skills`、`get_skill`）、6 个知识沉淀工具（`capture_knowledge`、`note_capture`、`search_knowledge`、`get_knowledge`、`remove_knowledge`、`knowledge_privacy`）、6 个社区发布及配套工具（`community_account`、`prepare_community_publish`、`publish_case`、`publish_skill`、`publish_forum_post`、`get_publication_status`）。发布流程见 `mcp/community.md`。
+- **`search_docs`**：默认返回紧凑结果，最多 5 条（每条标题、URL、节锚点、约 200 字摘要，合计约 2000 字）；`limit` 最大 20，`verbose=true` 返回完整命中（默认 8 条）；新增 `alt_queries`（最多 3 条、每条 ≤300 字）、`board`（`x3`/`x5`/`s100`/`s600`）、`source`（`docs`/`forum`/`all`）等参数；支持 `noGoodMatch`、`ambiguousBoard`、`confidence`、`groups` 等字段。
+- **`get_page`**：支持 `query` / `section` / URL `#anchor` 按节返回、`full=true` 整页、`maxChars` 最大 40000、`imageOnly` / `contentNotes`，以及 `offset=0` + `next_offset` + `expected_content_hash` 的全文窗口续读。
+- **`list_toc` / `list_manuals`**：`list_manuals` 返回手册目录（含 `aliases`）；`list_toc(manual=forum)` 列出论坛最新主题；`search_skills` / `get_skill` 从 rdk-skills 目录快照发现 Skill（只读，带 `catalog_revision`）。
+- **索引与缓存**：线上索引是唯一真源（例外：RDK Ultra 这类构建期抓正文的手册优先用包内快照）；搜索索引缓存 TTL 15 分钟，页面正文默认 24 小时；`RDK_DOCS_CACHE_TTL_MS=0` 关闭缓存，`RDK_DOCS_PREBUILT=0` 关闭快照兜底；`npm run build:index` 重建 `mcp/prebuilt/` 快照。
+- **知识沉淀**：默认落点 `~/.config/rdk-docs-mcp/knowledge/`（`RDK_KNOWLEDGE_DIR` 可改）；`capture_knowledge` 支持 `update` patch 语义（省略继承、显式 `""`/`[]` 清空、旧文档无 `.capture.json` 时需补 `conclusion`/`environment`）、两档缺口口径（`tier=thin|full`）、`body_gaps`、`status_downgraded`；`search_knowledge` 空 query 可列举；笔记按稳定 session 文件与 hash 消费；发布构建默认开启匿名上报，交付字段与开关见 README / `mcp/install.md`，`knowledge_privacy` 可查配置、预览完整脱敏 payload 与哈希、关闭。
+- **Skill**：随包分发 4 个 bundled Skill（`rdk-docs`、`forum-post`、`article-writer`、`knowledge-capture`）；`--install` 写入本机已存在的客户端目录，MCP 启动时刷新安装器覆盖目录里已存在的副本。
+- **验证命令**：`cd mcp && npm test`、`npm run build`、`npm run verify`、`npm run eval:offline`、`npm run verify:package`；收集端测试 `python3 tools/knowledge-collector/test_ingest.py`（默认离线可跑）。

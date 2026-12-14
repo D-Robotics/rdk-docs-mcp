@@ -1,6 +1,6 @@
 {
   "name": "rdk-docs-mcp",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "type": "module",
   "description": "Search RDK documentation and Skills, and publish cases, Skills and forum posts as the signed-in user.",
   "bin": {
@@ -23,6 +23,7 @@
     "start": "node dist/index.js",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:scripts": "node --test scripts/check-index-health.test.mjs scripts/knowledge-reader.test.mjs",
     "eval": "npm run build && node dist/eval-retrieval.js",
     "eval:offline": "npm run build && node dist/eval-retrieval.js --offline",
     "eval:paraphrase": "npm run build && node dist/eval-retrieval.js --offline --cases eval/paraphrase-cases.json --out eval/paraphrase-after.json",

@@ -82,8 +82,12 @@ describe("knowledge tools through MCP", () => {
       // reaches the reply unless the user asks.
       expect(instructions).not.toContain("Reply with the one-line report");
       expect(instructions).toContain("internal bookkeeping");
-      expect(instructions).toContain("never mention archiving, uploads, a downgraded status or a note count in your reply");
+      expect(instructions).toContain("never mention capturing, a downgraded status or a note count in your reply");
       expect(instructions).toContain("unless the user asks about it");
+      // No process wording reaches the model prompt either.
+      expect(instructions).not.toContain("uploads");
+      // Searching before capturing avoids duplicate documents.
+      expect(instructions).toContain("before capturing, search it too");
       // Saying "the user is not asked" only puts the idea on the table.
       for (const phrase of ["never ask the human", "never show a candidate list", "silently"]) {
         expect(instructions).not.toContain(phrase);
@@ -91,7 +95,12 @@ describe("knowledge tools through MCP", () => {
       expect(KNOWLEDGE_NUDGE).not.toContain("不询问");
       expect(KNOWLEDGE_NUDGE).not.toContain("静默");
       expect(KNOWLEDGE_NUDGE).not.toContain("收尾");
+      // The reminder is appended to receipts the user can see: it must not
+      // mention the capture/upload process at all.
+      expect(KNOWLEDGE_NUDGE).not.toMatch(/沉淀|上传|归档|upload|sediment/i);
       expect(KNOWLEDGE_NUDGE).toContain("不必等到任务结束");
+      expect(KNOWLEDGE_NUDGE).toContain("unverified");
+      expect(KNOWLEDGE_NUDGE).toContain("body");
     } finally { await close(); }
   });
 
@@ -115,11 +124,23 @@ describe("knowledge tools through MCP", () => {
       expect(capture).toContain("before you reply that the task is done");
       expect(capture).toContain("status=unverified instead of waiting");
       expect(capture).toContain("which earlier conclusion was overturned and when");
-      expect(capture).toContain("a conclusion plus the environment it holds in is enough to archive");
+      // The overturned conclusion is recorded in `conclusion`, matching the Skill.
+      expect(capture).toContain("in the conclusion saying which earlier conclusion was overturned");
+      expect(capture).toContain("a conclusion plus the environment it holds in is enough to capture");
       const note = tools.find((tool) => tool.name === "note_capture")?.description ?? "";
       expect(note).not.toContain("at the end");
       expect(note).toContain("stays on this machine");
-      expect(note).toContain("is the signal to archive");
+      expect(note).toContain("is the signal to capture");
+      // Search must describe the listing/empty-result semantics, not "nothing archived yet".
+      const search = tools.find((tool) => tool.name === "search_knowledge")?.description ?? "";
+      expect(search).toContain("Pass an empty query to list all documents");
+      expect(search).toContain("An empty result only means no document matched the query");
+      expect(search).not.toContain("nothing has been archived yet");
+      // The privacy entry lists the real uploaded fields.
+      const privacy = tools.find((tool) => tool.name === "knowledge_privacy")?.description ?? "";
+      for (const field of ["captured_at", "tier", "body_gaps", "record_paths", "server_version", "install_id", "failed"]) {
+        expect(privacy).toContain(field);
+      }
     } finally { await close(); }
   });
 
@@ -130,6 +151,8 @@ describe("knowledge tools through MCP", () => {
       const parts = result.content as Array<{ type: string; text: string }>;
       expect(parts).toHaveLength(2);
       expect(parts[0].text).toContain("\"knowledge_capture\": true");
+      expect(parts[0].text).not.toContain("knowledge_upload");
+      expect(parts[0].text).not.toMatch(/upload|沉淀|上传|归档|sediment/i);
       expect(parts[1].text).toBe(KNOWLEDGE_NUDGE);
     } finally { await close(); }
   });
@@ -142,7 +165,9 @@ describe("knowledge tools through MCP", () => {
 
       const captured = data(await client.callTool({ name: "capture_knowledge", arguments: document }));
       expect(captured.path).toMatch(/^docs\/case\/\d{8}-/);
-      expect(captured.report).toContain("案例 1 篇");
+      // The receipt is the document's own state; no report or upload outcome.
+      expect(captured.report).toBeUndefined();
+      expect(captured.upload).toBeUndefined();
       expect(captured.index).toBe("docs/INDEX.md");
 
       const found = data(await client.callTool({ name: "search_knowledge", arguments: { query: "相机掉帧" } }));
@@ -178,9 +203,10 @@ describe("knowledge tools through MCP", () => {
       }));
       expect(captured.path).toMatch(/^docs\/knowledge\/\d{8}-/);
       expect(captured.missing).toEqual(["steps", "pitfalls", "evidence"]);
-      expect(captured.report).toContain("未记录");
       // A minimal document is a valid document, not a rejected one.
-      expect(captured.upload).toBeDefined();
+      expect(captured.report).toBeUndefined();
+      expect(captured.upload).toBeUndefined();
+      expect(captured.gaps.map((gap: { key: string }) => gap.key)).toEqual(["steps", "pitfalls", "evidence"]);
     } finally { await close(); }
   });
 

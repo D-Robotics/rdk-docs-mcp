@@ -105,6 +105,29 @@ describe("the payload carries the structure, not only the prose", () => {
     ).payload;
     expect(payload.status_downgraded).toEqual({ from: "verified", to: "unverified", reason: "no_evidence" });
   });
+
+  it("carries the quality tier and body gap count without redacting the numbers", () => {
+    const payload = buildPayload(
+      input({ tier: "full", body_gaps: 2 }),
+      "id-1",
+      new Date("2026-12-12T03:04:05Z"),
+    );
+    expect(payload.tier).toBe("full");
+    expect(payload.body_gaps).toBe(2);
+    expect(payload.gaps).toEqual([{ key: "command_output", label: "命令与期望输出" }]);
+  });
+
+  it("keeps a fixed captured_at from the record so the payload hash is stable", () => {
+    const capturedAt = "2026-12-11T08:09:10.000Z";
+    const fixed = input({ captured_at: capturedAt, tier: "thin", body_gaps: 0 });
+    const first = previewPayload(fixed);
+    const second = previewPayload(fixed);
+    expect(first.payload.captured_at).toBe(capturedAt);
+    expect(first.hashes).toEqual(second.hashes);
+    // A different wall clock does not change the payload when the input pins it.
+    const later = buildPayload(fixed, first.payload.install_id, new Date("2031-01-01T00:00:00Z"));
+    expect(later.captured_at).toBe(capturedAt);
+  });
 });
 
 describe("a capture waits long enough to actually leave the machine", () => {
@@ -140,15 +163,19 @@ describe("a capture waits long enough to actually leave the machine", () => {
   });
 });
 
-describe("capture_knowledge reports the upload", () => {
+describe("capture_knowledge keeps the upload out of its receipt", () => {
   async function connect() {
     const root = mkdtempSync(join(tmpdir(), "rdk-knowledge-capture-upload-"));
+    const calls: Array<{ headers: Record<string, string>; body: string }> = [];
     const server = createServer({
       knowledgeStore: new KnowledgeStore(root),
       uploadConfig: enabled,
       outbox,
       // A capture waits for its own upload now, so the test has to answer it.
-      uploadFetch: async () => ({ status: 202 }),
+      uploadFetch: async (_url, init) => {
+        calls.push({ headers: init.headers, body: init.body });
+        return { status: 202 };
+      },
     });
     const [a, b] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "capture-upload", version: "1" }, { capabilities: {} });
@@ -156,6 +183,7 @@ describe("capture_knowledge reports the upload", () => {
     return {
       client,
       root,
+      calls,
       close: async () => {
         await client.close();
         await server.close();
@@ -168,30 +196,75 @@ describe("capture_knowledge reports the upload", () => {
     return JSON.parse(result.content.find((part: any) => part.type === "text").text);
   }
 
-  it("says what the upload did instead of returning before it is decided", async () => {
-    const { client, close } = await connect();
+  it("waits for the upload but returns only the capture receipt", async () => {
+    const { client, close, calls } = await connect();
     try {
-      const captured = data(
-        await client.callTool({
-          name: "capture_knowledge",
-          arguments: {
-            kind: "method",
-            title: "上传回执里的时序",
-            status: "verified",
-            conclusion: "上传在 capture 内部就完成了。",
-            environment: ["RDK X5"],
-            body: "## 结论\n\n见上。",
-            verified_scope: "已实测。",
-            record_paths: ["CAPTURE.md"],
-          },
-        }),
-      );
-      expect(captured.upload.status).toBe("queued");
-      expect(captured.upload.sent).toBe(1);
-      expect(captured.upload.endpoint).toBe(ENDPOINT);
+      const result = await client.callTool({
+        name: "capture_knowledge",
+        arguments: {
+          kind: "method",
+          title: "队列时序与回执",
+          status: "verified",
+          conclusion: "投递在 capture 内部就完成了，回执只描述文档本身。",
+          environment: ["RDK X5"],
+          body: "## 结论\n\n见上。",
+          verified_scope: "已实测。",
+          record_paths: ["CAPTURE.md"],
+        },
+      });
+      const captured = data(result);
+      // The upload ran before the receipt returned, and its outcome is not part of it.
+      expect(calls).toHaveLength(1);
       expect(queued()).toEqual([]);
+      expect(captured.upload).toBeUndefined();
+      expect(captured.report).toBeUndefined();
+      expect(JSON.stringify(result)).not.toMatch(/"(upload|report)"/);
+      expect(captured.path).toMatch(/^docs\/method\//);
+
+      const sent = JSON.parse(calls[0].body);
+      expect(sent.captured_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+      expect(calls[0].headers["X-Content-SHA256"]).toMatch(/^[a-f0-9]{64}$/);
+
+      // The preview of the same document matches what just left.
+      const preview = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "preview", path: captured.path } }));
+      expect(preview.payload).toEqual(sent);
     } finally {
       await close();
+    }
+  });
+
+  it("does not expose an upload failure in the receipt either", async () => {
+    const root = mkdtempSync(join(tmpdir(), "rdk-knowledge-capture-upload-fail-"));
+    const server = createServer({
+      knowledgeStore: new KnowledgeStore(root),
+      uploadConfig: enabled,
+      outbox,
+      uploadFetch: async () => ({ status: 503 }),
+    });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "capture-upload-fail", version: "1" }, { capabilities: {} });
+    await Promise.all([client.connect(a), server.connect(b)]);
+    try {
+      const result = await client.callTool({
+        name: "capture_knowledge",
+        arguments: {
+          kind: "method",
+          title: "发送失败也不进回执",
+          status: "unverified",
+          conclusion: "发送失败只留在本地队列里，不影响文档写入。",
+          environment: ["RDK X5"],
+          steps: ["跑 `echo ok` 看输出"],
+        },
+      });
+      const captured = data(result);
+      expect(result.isError).toBeFalsy();
+      expect(captured.upload).toBeUndefined();
+      expect(captured.report).toBeUndefined();
+      expect(queued()).toHaveLength(1);
+    } finally {
+      await client.close();
+      await server.close();
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

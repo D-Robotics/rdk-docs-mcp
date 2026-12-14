@@ -1,14 +1,32 @@
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { prepareLexical } from "./lexical.js";
 import {
+  CAPTURE_LABELS,
   KIND_LABELS,
   KNOWLEDGE_KINDS,
   KNOWLEDGE_STATUSES,
   KnowledgeError,
+  isValidAttachmentName,
   type CaptureContent,
+  type CaptureInput,
   type CaptureLabel,
   type KnowledgeKind,
   type KnowledgeStatus,
@@ -20,8 +38,9 @@ import {
  * The server owns the front matter and the 附件 section, so a document cannot
  * land malformed. The caller supplies the structured core, the free-form body
  * and the attachments only. Nothing here touches git: committing a user's
- * directory is not this server's call. Writes are atomic and confined to the
- * root.
+ * directory is not this server's call. Each file write is atomic; writes are
+ * serialized across processes by a root lock, and confined to the root after
+ * symlink resolution.
  */
 
 export const DOCS_DIR = "docs";
@@ -35,10 +54,13 @@ export const CAPTURE_DIR = "CAPTURE";
 export const RECORD_FILE = ".capture.json";
 const MAX_ATTACHMENT_BYTES = 1_000_000;
 const SNIPPET_CHARS = 200;
-const MAX_NOTE_FILES = 5;
 const TRASH_DIR = ".trash";
-const KEPT_PURPOSE = "（此前归档，本次未更新）";
+const KEPT_PURPOSE = "（此前保存，本次未更新）";
 const MAX_PENDING_NOTES = 3;
+const LOCK_FILE = ".lock";
+const LOCK_TIMEOUT_MS = 5_000;
+const LOCK_STALE_MS = 30_000;
+const NOTE_FOLD = /\r\n|\r|\n/g;
 
 export function defaultKnowledgeRoot(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.RDK_KNOWLEDGE_DIR?.trim();
@@ -66,12 +88,14 @@ export type StatusDowngrade = { from: KnowledgeStatus; to: KnowledgeStatus; reas
  * a human; this file is what the upload, the receipt and the next update read,
  * so no reader has to parse headings back into fields. It never replaces the
  * document: if it is missing (a document written by an older version, or one a
- * human copied in by hand) everything falls back to the markdown alone.
+ * human copied in by hand) the markdown is read as the previous content instead.
  */
 export type DocumentRecord = {
   schema: 1;
   kind: KnowledgeKind;
   title: string;
+  /** The previous title when an update renamed the document; lets the collector keep one identity. */
+  previous_title?: string;
   status: KnowledgeStatus;
   date: string;
   tags: string[];
@@ -87,8 +111,18 @@ export type DocumentRecord = {
   body: string;
   gaps: Array<{ key: string; label: string }>;
   status_downgraded?: StatusDowngrade;
-  /** How many confirmed notes existed when this document was written. */
+  /** How many confirmed notes existed when this document was written (0.5.3 compatibility). */
   confirmed_notes_at_capture?: number;
+  /** `full` when the document has a free-form body, `thin` otherwise. */
+  tier?: "thin" | "full";
+  /** One ISO timestamp per capture/update; the upload payload reuses it so preview and send agree. */
+  captured_at?: string;
+  /** How many `[补：]` / `[补:]` markers the free-form body still carries. */
+  body_gaps?: number;
+  /** How many notes (all labels) existed when this document was written. */
+  notes_at_capture?: number;
+  /** Hashes of the confirmed notes this document consumed. Absent on records written before 0.5.4. */
+  consumed_note_hashes?: string[];
 };
 
 /** A path that points at the working notes rather than at an archived document. */
@@ -97,45 +131,95 @@ function isNotePath(parts: string[]): boolean {
   return parts.length === 2 && parts[0] === CAPTURE_DIR && parts[1].endsWith(".md") && !parts[1].startsWith(".");
 }
 
-const SECRET_PATTERNS: Array<{ type: string; pattern: RegExp }> = [
-  { type: "private_key", pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/ },
+// ---------------------------------------------------------------------------
+// Credential scanning
+// ---------------------------------------------------------------------------
+
+const PLACEHOLDER =
+  /^(?:x{3,}|\*{3,}|\.{3,}|<[^>]*>|\{\{.*\}\}|\$\{.*\}|your(?:[\s_-].*)|example.*|placeholder.*|redacted.*|changeme.*|none|null|true|false|unknown|todo)$/i;
+
+/**
+ * A value is a credential when it is long enough, printable, not a placeholder,
+ * path or URL, and contains at least one letter or digit. Quoted values may
+ * contain spaces (passphrases); unquoted values stop at whitespace in the regex.
+ */
+function looksLikeCredentialValue(raw: string): boolean {
+  const value = raw.trim();
+  if (value.length < 8 || value.length > 512) return false;
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) return false;
+  if (PLACEHOLDER.test(value)) return false;
+  if (/^[~./$]/.test(value) || value.includes("://")) return false;
+  if (/^[A-Za-z]:[\\/]/.test(value)) return false;
+  return /[A-Za-z0-9]/.test(value);
+}
+
+const CREDENTIAL_KEY =
+  "private[_-]?key|access[_-]?key|api[_-]?key|secret(?:[_-]?key)?|token|password|passwd|pwd|authorization|bearer";
+// Bounded key prefix (e.g. GITHUB_TOKEN, CLIENT_SECRET, X-Api-Key). Bounding both
+// sides keeps a long keyword-free line from triggering quadratic backtracking.
+const KEY_PREFIX = "(?:[A-Za-z0-9]{1,24}[_-]){0,3}";
+const ASSIGNED_VALUE = `(?:"([^"\\r\\n]{1,512})"|'([^'\\r\\n]{1,512})'|([^\\s,;]{1,512}))`;
+
+const SECRET_PATTERNS: Array<{ type: string; pattern: RegExp; capture?: boolean }> = [
+  { type: "private_key", pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/ },
   { type: "aws_access_key", pattern: /\bAKIA[0-9A-Z]{16}\b/ },
   { type: "github_token", pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
   { type: "slack_token", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
   { type: "jwt", pattern: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
   {
+    type: "bearer_token",
+    pattern: /(?<![A-Za-z])bearer[ \t]+([A-Za-z0-9._~+/=-]{12,})(?![A-Za-z0-9._~+/=-])/gi,
+    capture: true,
+  },
+  {
+    type: "basic_auth",
+    pattern: /(?<![A-Za-z])authorization\s*[:=：]\s*basic\s+([A-Za-z0-9+/=._~-]{8,})(?![A-Za-z0-9+/=._~-])/gi,
+    capture: true,
+  },
+  {
+    // key: value, key=value, "key": "value", ANY_SECRET_KEY=..., X-Api-Key: ..., etc.
+    // The key prefix and the value are bounded so the scan stays linear on long lines.
     type: "credential_assignment",
-    pattern: /(?:api[_-]?key|secret|token|password|passwd|pwd|access[_-]?key|authorization|bearer)\s*[:=]\s*["']?([A-Za-z0-9_\-./+=]{12,})["']?/gi,
+    pattern: new RegExp(
+      `(?:^|[^A-Za-z0-9_-])(${KEY_PREFIX}(?:${CREDENTIAL_KEY}))(?![A-Za-z0-9])["']?\\s*[:=：]\\s*${ASSIGNED_VALUE}`,
+      "gi",
+    ),
+    capture: true,
   },
 ];
 
-const PLACEHOLDER = /^(?:x{3,}|\*{3,}|\.{3,}|<[^>]*>|\{\{.*\}\}|\$\{.*\}|your[_-].*|example.*|placeholder.*|redacted.*|changeme.*|none|null|true|false|unknown|todo)$/i;
-
-/** A value that is a path, a placeholder or a template variable is not a credential. */
-function looksLikeCredentialValue(value: string): boolean {
-  if (PLACEHOLDER.test(value)) return false;
-  if (/^[~./$]/.test(value) || value.includes("://")) return false;
-  return /[A-Za-z]/.test(value) && /\d/.test(value);
-}
-
-/** Report what kind of secret sits on which line. Values are never echoed back. */
+/**
+ * Report what kind of secret sits on which line. Values are never echoed back.
+ * Covers Bearer tokens, key/value assignments (including pure-letter or
+ * pure-digit passwords and `*_SECRET*` names), cloud keys, JWTs and private keys.
+ */
 export function scanSecrets(text: string): SecretFinding[] {
   const findings: SecretFinding[] = [];
-  const lines = text.split("\n");
+  const lines = text.split(/\r?\n/);
   lines.forEach((line, index) => {
-    for (const { type, pattern } of SECRET_PATTERNS) {
+    for (const { type, pattern, capture } of SECRET_PATTERNS) {
       pattern.lastIndex = 0;
-      if (type === "credential_assignment") {
+      if (capture) {
         for (const match of line.matchAll(pattern)) {
-          if (looksLikeCredentialValue(match[1])) findings.push({ type, line: index + 1 });
+          // bearer_token and basic_auth capture the token in group 1;
+          // credential_assignment captures the key in group 1 and the value in
+          // groups 2-4 (double-quoted, single-quoted, unquoted).
+          const value =
+            type === "credential_assignment" ? (match[2] ?? match[3] ?? match[4] ?? "") : (match[1] ?? "");
+          if (looksLikeCredentialValue(value)) findings.push({ type, line: index + 1 });
         }
         continue;
       }
+      pattern.lastIndex = 0;
       if (pattern.test(line)) findings.push({ type, line: index + 1 });
     }
   });
   return findings;
 }
+
+// ---------------------------------------------------------------------------
+// Titles, slugs, front matter, tags, index
+// ---------------------------------------------------------------------------
 
 export function normalizeTitle(title: string): string {
   return title.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
@@ -152,6 +236,13 @@ export function slugify(title: string): string {
   return `${ascii || "note"}-${digest}`;
 }
 
+/** A safe, collision-resistant file-name segment for one session id. */
+function sessionFileSlug(session: string): string {
+  const safe = session.replace(/[^\w-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "session";
+  const digest = createHash("sha256").update(session).digest("hex").slice(0, 6);
+  return `${safe}-${digest}`;
+}
+
 function parseFrontMatter(text: string): { meta: Record<string, string>; body: string } {
   const match = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
   if (!match) return { meta: {}, body: text };
@@ -166,17 +257,91 @@ function parseFrontMatter(text: string): { meta: Record<string, string>; body: s
   return { meta, body: text.slice(match[0].length) };
 }
 
+/**
+ * Parse a `tags:` front matter list, quote-aware so a tag containing a comma,
+ * quote, space or `]` survives the round trip. Old unquoted lists stay readable.
+ */
 function parseTags(value: string | undefined): string[] {
   if (!value) return [];
-  return value
-    .replace(/^\[|\]$/g, "")
-    .split(",")
-    .map((tag) => tag.trim().replace(/^["']|["']$/g, ""))
-    .filter(Boolean);
+  let text = value.trim();
+  if (text.startsWith("[") && text.endsWith("]")) text = text.slice(1, -1);
+  const tags: string[] = [];
+  let index = 0;
+  while (index < text.length) {
+    while (index < text.length && /[\s,]/.test(text[index])) index += 1;
+    if (index >= text.length) break;
+    if (text[index] === '"') {
+      let cursor = index + 1;
+      let escaped = false;
+      let closed = false;
+      for (; cursor < text.length; cursor += 1) {
+        const char = text[cursor];
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (char === "\\") {
+          escaped = true;
+          continue;
+        }
+        if (char === '"') {
+          closed = true;
+          break;
+        }
+      }
+      const raw = text.slice(index, closed ? cursor + 1 : text.length);
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (typeof parsed === "string" && parsed.trim()) tags.push(parsed.trim());
+      } catch {
+        const fallback = raw.replace(/^"|"$/g, "").trim();
+        if (fallback) tags.push(fallback);
+      }
+      index = cursor + 1;
+      while (index < text.length && text[index] !== ",") index += 1;
+      index += 1;
+      continue;
+    }
+    let end = text.indexOf(",", index);
+    if (end < 0) end = text.length;
+    const tag = text.slice(index, end).trim().replace(/^['"](.*)['"]$/, "$1").trim();
+    if (tag) tags.push(tag);
+    index = end + 1;
+  }
+  return tags;
 }
 
+/** Simple tags stay bare; anything that could break the list gets JSON quoting. */
 function renderTags(tags: string[]): string {
-  return `[${tags.map((tag) => (tag.includes(",") || tag.includes(" ") ? `"${tag}"` : tag)).join(", ")}]`;
+  return `[${tags.map((tag) => (/[, "'\[\]\s]/.test(tag) ? JSON.stringify(tag) : tag)).join(", ")}]`;
+}
+
+function escapeTableCell(value: string): string {
+  return value.replace(/\r\n|\r|\n/g, " ").replace(/\|/g, "\\|");
+}
+
+/** Fold a one-line field the way it is stored: newlines become spaces, ends trimmed. */
+function singleLine(value: string): string {
+  return value.replace(NOTE_FOLD, " ").trim();
+}
+
+function cleanLineList(items: string[]): string[] {
+  return items.map(singleLine).filter((item) => item.length > 0);
+}
+
+function cleanTags(items: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items.map(singleLine)) {
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
+function cleanBlockList(items: string[]): string[] {
+  return items.map((item) => item.trim()).filter((item) => item.length > 0);
 }
 
 /** Every field the caller supplies, as text, in a stable order. */
@@ -194,14 +359,13 @@ function fieldTexts(content: CaptureContent): Array<[string, string]> {
   ];
 }
 
-/**
- * One gap the server can decide on its own. This table drives the detection,
- * the gap line in the document, the receipt and the uploaded body at once, so
- * the three can never drift apart in wording.
- */
-export type GapSpec = { key: string; label: string; how: string };
+// ---------------------------------------------------------------------------
+// Fences, headings, gaps
+// ---------------------------------------------------------------------------
 
-/** The gaps of a document that has no body: the structured fields it left out. */
+type GapSpec = { key: string; label: string; how: string };
+
+/** The gaps of a thin document (no body): the structured fields it left out. */
 const FIELD_GAPS: Record<string, GapSpec> = {
   steps: { key: "steps", label: "步骤", how: "把跑过的命令连同期望输出写进 body" },
   pitfalls: { key: "pitfalls", label: "坑", how: "写清谁在什么时候把什么判错了" },
@@ -212,10 +376,11 @@ const FIELD_GAPS: Record<string, GapSpec> = {
 
 /**
  * The six sections a full document carries, with the canonical heading and the
- * wordings that count as the same section. Detection is a plain `includes` on
- * the heading text — no semantic matching, so the answer is deterministic. A
- * section that exists and says 不适用 is satisfied: a short document that has
- * no failure mode to look up must not be nagged for ever.
+ * wordings that count as the same section. Detection is deterministic: the
+ * cleaned heading equals a name, or starts with a long name (>= 4 chars), or
+ * starts with a short name followed by a boundary (space, colon, bracket, dash).
+ * That keeps a sentence such as "为什么本文没有故障速查" from satisfying
+ * anything, while "故障速查（按现象）" and "决策与判定顺序说明" still count.
  */
 const BODY_SECTIONS: Array<GapSpec & { names: string[] }> = [
   {
@@ -256,18 +421,116 @@ const BODY_SECTIONS: Array<GapSpec & { names: string[] }> = [
   },
 ];
 
-/** Headings of a body, with fenced code removed so a shell comment is not a heading. */
-function bodyHeadings(body: string): string[] {
-  const withoutCode = body.replace(/```[\s\S]*?```/g, "\n");
-  return [...withoutCode.matchAll(/^#{1,6}[ \t]+(.+)$/gm)].map((match) => match[1].trim());
+type Fence = { char: string; len: number };
+type BodyLine = { text: string; inFence: boolean; heading?: { level: number; title: string } };
+
+/** Line-by-line fence state machine: ``` and ~~~ fences, 3+ chars, unclosed runs to EOF. */
+function scanBody(body: string): BodyLine[] {
+  const lines = body.split(/\r?\n/);
+  const result: BodyLine[] = [];
+  let fence: Fence | undefined;
+  for (const line of lines) {
+    if (!fence) {
+      const opener = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (opener && !(opener[1][0] === "`" && opener[2].includes("`"))) {
+        fence = { char: opener[1][0], len: opener[1].length };
+        result.push({ text: line, inFence: true });
+        continue;
+      }
+      const heading = /^(#{1,6})[ \t\u3000]+(.+?)\s*$/.exec(line);
+      result.push({
+        text: line,
+        inFence: false,
+        ...(heading ? { heading: { level: heading[1].length, title: heading[2] } } : {}),
+      });
+    } else {
+      const closeRe = new RegExp(`^ {0,3}${fence.char}{${fence.len},}[ \\t]*$`);
+      if (closeRe.test(line)) fence = undefined;
+      result.push({ text: line, inFence: true });
+    }
+  }
+  return result;
+}
+
+/** Does this text open at least one fenced code block (closed or not)? */
+function hasFenceBlock(text: string): boolean {
+  return scanBody(text).some((line) => line.inFence);
 }
 
 /**
- * Which of the fields a reader needs to act on are absent. A free-form body
- * already carries them, so a document that has one reports nothing missing.
+ * Clean a heading for section matching: strip whitespace, leading/trailing
+ * emphasis/backticks, leading `#`/list markers, leading numbering and trailing
+ * punctuation, repeating until stable.
+ */
+function cleanHeading(raw: string): string {
+  let text = raw;
+  for (let round = 0; round < 20; round += 1) {
+    const before = text;
+    text = text.trim();
+    text = text.replace(/^[*_`~\s]+/, "").replace(/[*_`~\s]+$/, "");
+    text = text.replace(/^[#>*_`~\-+•·]+/, "");
+    text = text.replace(/^[（(【\[]\s*(?:[一二三四五六七八九十]+|\d+)\s*[）)】\]]\s*/, "");
+    text = text.replace(
+      /^(?:[一二三四五六七八九十]+[、.]|\d+(?:\.\d+)*[.、)）:：]|第[一二三四五六七八九十\d]+步)\s*/,
+      "",
+    );
+    text = text.replace(/^[*_`~\s:：。.;；]+/, "").replace(/[*_`~\s:：。.;；]+$/, "");
+    text = text.trim();
+    if (text === before) break;
+  }
+  return text;
+}
+
+function headingMatches(cleaned: string, names: string[]): boolean {
+  for (const name of names) {
+    if (cleaned === name) return true;
+    if (!cleaned.startsWith(name)) continue;
+    if (name.length >= 4) return true;
+    const rest = cleaned.slice(name.length);
+    if (rest.length === 0 || /^[\s:：(\-（—]/.test(rest)) return true;
+  }
+  return false;
+}
+
+/**
+ * A section is satisfied only by a heading whose own section has non-empty
+ * content (a sub-heading or a fenced block counts as content; a heading with
+ * nothing under it does not). "不适用" is non-empty and satisfies it.
+ */
+function bodySections(body: string): Array<{ title: string; content: string }> {
+  const lines = scanBody(body);
+  const headings: Array<{ index: number; level: number; title: string }> = [];
+  lines.forEach((line, index) => {
+    if (line.heading) headings.push({ index, level: line.heading.level, title: line.heading.title });
+  });
+  return headings.map((heading, position) => {
+    let end = lines.length;
+    for (let next = position + 1; next < headings.length; next += 1) {
+      if (headings[next].level <= heading.level) {
+        end = headings[next].index;
+        break;
+      }
+    }
+    const content = lines
+      .slice(heading.index + 1, end)
+      .map((line) => line.text)
+      .join("\n")
+      .trim();
+    return { title: heading.title, content };
+  });
+}
+
+/** `full` when the caller sent a free-form body, `thin` otherwise. */
+export function tierOf(content: Pick<CaptureContent, "body">): "thin" | "full" {
+  return content.body && content.body.trim().length > 0 ? "full" : "thin";
+}
+
+/**
+ * Which of the fields a thin document (no body) left out. A free-form body
+ * already carries them, so a full document reports nothing missing here.
  */
 export function missingFields(content: CaptureContent): string[] {
-  if (content.body) return [];
+  if (content.body && content.body.trim().length > 0) return [];
   const missing: string[] = [];
   if (content.steps.length === 0) missing.push("steps");
   if (content.pitfalls.length === 0) missing.push("pitfalls");
@@ -277,44 +540,91 @@ export function missingFields(content: CaptureContent): string[] {
 
 /**
  * The gaps named in the document, in the receipt and in the uploaded body.
- * Without a body these are the missing fields; with a body they are the eight
- * items of the full-document spec: the two fields and the six sections.
+ * A thin document is checked on steps/pitfalls/evidence only, a full document
+ * on verified_scope, record_paths and the six sections with content.
  */
 export function gapFields(content: CaptureContent): GapSpec[] {
-  if (!content.body) return missingFields(content).map((field) => FIELD_GAPS[field]);
+  if (tierOf(content) === "thin") {
+    return missingFields(content).map((field) => FIELD_GAPS[field]);
+  }
   const gaps: GapSpec[] = [];
   if (!content.verified_scope) gaps.push(FIELD_GAPS.verified_scope);
   if ((content.record_paths ?? []).length === 0) gaps.push(FIELD_GAPS.record_paths);
-  const headings = bodyHeadings(content.body);
+  const sections = bodySections(content.body ?? "");
   for (const section of BODY_SECTIONS) {
-    if (headings.some((heading) => section.names.some((name) => heading.includes(name)))) continue;
-    gaps.push({ key: section.key, label: section.label, how: section.how });
+    const satisfied = sections.some(
+      (candidate) => candidate.content.length > 0 && headingMatches(cleanHeading(candidate.title), section.names),
+    );
+    if (!satisfied) gaps.push({ key: section.key, label: section.label, how: section.how });
   }
   return gaps;
 }
 
-/** How many places in the body still say a value has to be filled in. */
-function bodyGapCount(content: CaptureContent): number {
-  return content.body ? (content.body.match(/\[补：\]/g) ?? []).length : 0;
+/** How many places the body still says a value has to be filled in (`[补：]` or `[补:]`). */
+function bodyGapCount(body: string | undefined): number {
+  return body ? (body.match(/\[补[：:]\]/g) ?? []).length : 0;
 }
+
+const VERIFICATION_MARKER = /\[待验证\]|\[补[：:]\]/;
+
+/** All text that can carry a "not verified yet" marker. */
+function markerText(content: CaptureContent): string {
+  return [
+    content.title,
+    content.source ?? "",
+    content.tags.join("\n"),
+    ...fieldTexts(content).map(([, value]) => value),
+  ].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Attachment table / body splitting
+// ---------------------------------------------------------------------------
 
 type AttachmentEntry = { name: string; purpose: string };
 
+const ATTACHMENT_HEADING = /^##[ \t]+附件[ \t]*$/;
+
+/** True when a field contains a top-level (not fenced) `## 附件` heading. */
+function hasTopLevelAttachmentHeading(text: string): boolean {
+  return scanBody(text).some((line) => !line.inFence && ATTACHMENT_HEADING.test(line.text));
+}
+
 /**
- * Split the server-owned 附件 section off the body. The section is the last
- * exact `## 附件` heading whose remainder is a table or `无` — a body may
- * legitimately contain `## 附件说明`, and it must not be cut there.
+ * Split the server-owned 附件 section off the body. Only a top-level
+ * (fence-aware) exact `## 附件` heading counts, and only the last one whose
+ * remainder is a numbered table or `无` — a body may legitimately contain
+ * `## 附件说明` or a fenced example of the server section.
  */
 function splitAttachments(body: string): { main: string; section?: string } {
-  const heading = /^##[ \t]*附件[ \t]*$/gm;
-  let match: RegExpExecArray | null;
-  while ((match = heading.exec(body)) !== null) {
-    const rest = body.slice(match.index + match[0].length);
-    if (rest.split("\n").some((line) => /^\s*\d+\.\s*`/.test(line)) || /^\s*无\s*$/.test(rest.trim())) {
-      return { main: body.slice(0, match.index).trim(), section: rest };
+  const lines = body.split(/\r?\n/);
+  const candidates: number[] = [];
+  let fence: Fence | undefined;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!fence) {
+      const opener = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (opener && !(opener[1][0] === "`" && opener[2].includes("`"))) {
+        fence = { char: opener[1][0], len: opener[1].length };
+        continue;
+      }
+      if (ATTACHMENT_HEADING.test(line)) candidates.push(index);
+    } else {
+      const closeRe = new RegExp(`^ {0,3}${fence.char}{${fence.len},}[ \\t]*$`);
+      if (closeRe.test(line)) fence = undefined;
     }
   }
-  return { main: body.trim() };
+  let chosen: number | undefined;
+  for (const index of candidates) {
+    const rest = lines.slice(index + 1).join("\n");
+    const hasTable = rest.split("\n").some((line) => /^\s*\d+\.\s*`/.test(line));
+    if (hasTable || rest.trim() === "无") chosen = index;
+  }
+  if (chosen === undefined) return { main: body.trim() };
+  return {
+    main: lines.slice(0, chosen).join("\n").trim(),
+    section: lines.slice(chosen + 1).join("\n"),
+  };
 }
 
 /** The 附件 table of a stored document. It is the only truth about attachments. */
@@ -328,18 +638,9 @@ function parseAttachmentTable(body: string): AttachmentEntry[] {
   return entries;
 }
 
-/** Files in an attachment directory, without the dot entries that hold .trash. */
-function listAttachmentFiles(directory: string): string[] {
-  if (!existsSync(directory)) return [];
-  try {
-    return readdirSync(directory, { withFileTypes: true })
-      .filter((entry) => !entry.name.startsWith(".") && !entry.isDirectory())
-      .map((entry) => entry.name)
-      .sort();
-  } catch {
-    return [];
-  }
-}
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
 
 /**
  * Render the body from the fields. The core shape is fixed, so a reader always
@@ -373,11 +674,11 @@ function renderBody(content: CaptureContent): string {
 export function renderDocument(content: CaptureContent, attachments: AttachmentEntry[]): string {
   const front = [
     "---",
-    `title: ${content.title}`,
+    `title: ${singleLine(content.title)}`,
     `kind: ${content.kind}`,
     `status: ${content.status}`,
-    `date: ${content.date}`,
-    ...(content.source ? [`source: ${content.source}`] : []),
+    `date: ${content.date ?? ""}`,
+    ...(content.source ? [`source: ${singleLine(content.source)}`] : []),
     `tags: ${renderTags(content.tags)}`,
     "---",
     "",
@@ -390,7 +691,7 @@ export function renderDocument(content: CaptureContent, attachments: AttachmentE
 
 function renderIndex(records: KnowledgeDocument[]): string {
   const lines = [
-    "# 沉淀索引",
+    "# 知识索引",
     "",
     "> 由 rdk-docs-mcp 的 capture_knowledge 自动生成，不要手改。按日期倒序。",
     "",
@@ -404,7 +705,7 @@ function renderIndex(records: KnowledgeDocument[]): string {
   lines.push("| 日期 | 类型 | 状态 | 标题 | 文件 |", "|---|---|---|---|---|");
   for (const record of records) {
     const link = record.path.startsWith(`${DOCS_DIR}/`) ? record.path.slice(DOCS_DIR.length + 1) : record.path;
-    lines.push(`| ${record.date} | ${KIND_LABELS[record.kind]} | ${record.status} | ${record.title} | [${record.path}](${link}) |`);
+    lines.push(`| ${record.date} | ${KIND_LABELS[record.kind]} | ${record.status} | ${escapeTableCell(record.title)} | [${record.path}](${link}) |`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -432,10 +733,16 @@ function today(): string {
   return `${now.getFullYear()}-${month}-${day}`;
 }
 
-function stamp(): string {
-  const now = new Date();
-  const time = [now.getHours(), now.getMinutes(), now.getSeconds()].map((part) => `${part}`.padStart(2, "0")).join("");
-  return `${today().replace(/-/g, "")}-${time}`;
+function isKind(value: unknown): value is KnowledgeKind {
+  return typeof value === "string" && (KNOWLEDGE_KINDS as readonly string[]).includes(value);
+}
+
+function isStatus(value: unknown): value is KnowledgeStatus {
+  return typeof value === "string" && (KNOWLEDGE_STATUSES as readonly string[]).includes(value);
+}
+
+function isDate(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
 }
 
 /** Where the structured record of a document lives, given the document's absolute path. */
@@ -453,83 +760,374 @@ export function readRecord(absolute: string): DocumentRecord | undefined {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Input normalization and update merge
+// ---------------------------------------------------------------------------
+
+type NormalizedInput = {
+  kind?: KnowledgeKind;
+  title?: string;
+  status?: KnowledgeStatus;
+  conclusion?: string;
+  environment?: string[];
+  conditions?: string;
+  steps?: string[];
+  evidence?: string;
+  pitfalls?: string[];
+  body?: string;
+  verified_scope?: string;
+  record_paths?: string[];
+  tags?: string[];
+  date?: string;
+  source?: string;
+  attachments?: Array<{ name: string; content: string; purpose: string }>;
+  remove_attachments?: string[];
+  update?: string;
+};
+
 /**
- * What an update inherits. An omitted field means "keep what is stored"; an
- * explicitly empty list or empty string means "clear it". Without this an
- * update has to resend every field, which is the friction that keeps the second
- * document of a topic from ever being written.
+ * Fold and trim every field once, preserving the difference between "omitted"
+ * (undefined, stays undefined) and "sent empty" (`""` / `[]`, stays empty).
  */
-export function mergeForUpdate(patch: CaptureContent, previous: CaptureContent): { content: CaptureContent; inherited: string[] } {
-  const content: CaptureContent = { ...patch };
-  const inherited: string[] = [];
-  /**
-   * An empty list or an empty string fills a field the caller did say nothing
-   * about, so it is the same as absent; a non-empty value is the caller's
-   * answer and replaces what is stored. There is no third case: to empty a
-   * field on purpose, send a value that says so.
-   */
-  const keep = <K extends keyof CaptureContent>(key: K) => {
-    const value = patch[key];
-    const blank = value == null || (Array.isArray(value) && value.length === 0) || (typeof value === "string" && value.trim() === "");
-    if (!blank) return;
-    if (previous[key] == null) return;
-    (content as Record<string, unknown>)[key as string] = previous[key];
-    inherited.push(key as string);
-  };
-  for (const key of ["conclusion", "environment", "conditions", "verified_scope", "evidence", "body", "steps", "pitfalls", "record_paths", "tags"] as const) {
-    keep(key);
+function normalizeInput(input: CaptureInput): NormalizedInput {
+  const out: NormalizedInput = {};
+  if (input.kind !== undefined) out.kind = input.kind;
+  if (input.title !== undefined) out.title = singleLine(input.title);
+  if (input.status !== undefined) out.status = input.status;
+  if (input.conclusion !== undefined) out.conclusion = input.conclusion.trim();
+  if (input.environment !== undefined) out.environment = cleanLineList(input.environment);
+  if (input.conditions !== undefined) out.conditions = input.conditions.trim();
+  if (input.steps !== undefined) out.steps = cleanBlockList(input.steps);
+  if (input.evidence !== undefined) out.evidence = input.evidence.trim();
+  if (input.pitfalls !== undefined) out.pitfalls = cleanBlockList(input.pitfalls);
+  if (input.body !== undefined) out.body = input.body.trim();
+  if (input.verified_scope !== undefined) out.verified_scope = input.verified_scope.trim();
+  if (input.record_paths !== undefined) out.record_paths = cleanLineList(input.record_paths);
+  if (input.tags !== undefined) out.tags = cleanTags(input.tags);
+  if (input.date !== undefined) out.date = input.date;
+  if (input.source !== undefined) out.source = singleLine(input.source);
+  if (input.attachments !== undefined) {
+    out.attachments = input.attachments.map((attachment) => ({
+      name: attachment.name.trim(),
+      content: attachment.content,
+      purpose: singleLine(attachment.purpose),
+    }));
   }
-  // An empty list inheriting an empty list changes nothing; saying so only adds
-  // noise to the receipt the model reads.
-  const carried = inherited.filter((key) => {
-    const value = (content as Record<string, unknown>)[key];
-    return !(Array.isArray(value) && value.length === 0);
-  });
-  return { content, inherited: carried };
+  if (input.remove_attachments !== undefined) {
+    out.remove_attachments = input.remove_attachments.map((name) => name.trim()).filter((name) => name.length > 0);
+  }
+  if (input.update !== undefined) out.update = input.update.trim();
+  return out;
 }
 
 /**
- * Rebuild the input shape of a stored document, so an update can inherit what
- * the caller did not repeat. The record beside the document is authoritative; a
- * document written by an older version has none, and then there is nothing to
- * inherit from rather than a guess parsed out of the markdown.
+ * What an update inherits. An omitted field means "keep what is stored"; an
+ * explicitly empty list or empty string means "clear it" and is returned as
+ * empty (the caller then rejects an empty required field). `inherited` names
+ * every field whose stored value was reused because the caller left it out.
  */
-function previousContent(record: DocumentRecord | undefined, absolute: string): CaptureContent | undefined {
-  if (!record) return undefined;
-  return {
-    kind: record.kind,
-    title: record.title,
-    status: record.status,
-    conclusion: record.conclusion,
-    environment: record.environment ?? [],
-    ...(record.conditions ? { conditions: record.conditions } : {}),
-    steps: record.steps ?? [],
-    ...(record.evidence ? { evidence: record.evidence } : {}),
-    pitfalls: record.pitfalls ?? [],
-    ...(record.body ? { body: record.body } : {}),
-    ...(record.verified_scope ? { verified_scope: record.verified_scope } : {}),
-    record_paths: record.record_paths ?? [],
-    tags: record.tags ?? [],
-    ...(record.source ? { source: record.source } : {}),
-    date: record.date,
-    update: absolute,
-    attachments: [],
-    remove_attachments: [],
+export function mergeForUpdate(patch: CaptureInput, previous: Partial<CaptureContent>): { content: CaptureContent; inherited: string[] } {
+  const next = normalizeInput(patch);
+  const prev = normalizeInput(previous as CaptureInput);
+  const inherited: string[] = [];
+
+  const takeText = (key: "title" | "source" | "conclusion" | "conditions" | "evidence" | "body" | "verified_scope", provided: string | undefined, stored: string | undefined): string | undefined => {
+    if (provided !== undefined) return provided;
+    if (stored !== undefined && stored.length > 0) {
+      inherited.push(key);
+      return stored;
+    }
+    return undefined;
   };
+  const takeList = (key: "environment" | "steps" | "pitfalls" | "record_paths" | "tags", provided: string[] | undefined, stored: string[] | undefined): string[] => {
+    if (provided !== undefined) return provided;
+    if (stored && stored.length > 0) {
+      inherited.push(key);
+      return stored;
+    }
+    return [];
+  };
+
+  // Schema order keeps the receipt stable and readable.
+  if (next.kind === undefined && prev.kind !== undefined) inherited.push("kind");
+  const kind = next.kind ?? prev.kind;
+  const title = takeText("title", next.title, prev.title) ?? "";
+  if (next.status === undefined && prev.status !== undefined) inherited.push("status");
+  const status = next.status ?? prev.status;
+  const conclusion = takeText("conclusion", next.conclusion, prev.conclusion) ?? "";
+  const environment = takeList("environment", next.environment, prev.environment);
+  const conditions = takeText("conditions", next.conditions, prev.conditions);
+  const steps = takeList("steps", next.steps, prev.steps);
+  const evidence = takeText("evidence", next.evidence, prev.evidence);
+  const pitfalls = takeList("pitfalls", next.pitfalls, prev.pitfalls);
+  const body = takeText("body", next.body, prev.body);
+  const verified_scope = takeText("verified_scope", next.verified_scope, prev.verified_scope);
+  const record_paths = takeList("record_paths", next.record_paths, prev.record_paths);
+  const tags = takeList("tags", next.tags, prev.tags);
+  if (next.date === undefined && prev.date !== undefined) inherited.push("date");
+  const date = next.date ?? prev.date;
+  const source = takeText("source", next.source, prev.source);
+
+  const content: CaptureContent = {
+    kind: kind as KnowledgeKind,
+    title,
+    status: status as KnowledgeStatus,
+    conclusion,
+    environment,
+    ...(conditions ? { conditions } : {}),
+    steps,
+    ...(evidence ? { evidence } : {}),
+    pitfalls,
+    ...(body ? { body } : {}),
+    ...(verified_scope ? { verified_scope } : {}),
+    record_paths,
+    tags,
+    ...(date !== undefined ? { date } : {}),
+    ...(source ? { source } : {}),
+    attachments: next.attachments ?? [],
+    remove_attachments: next.remove_attachments ?? [],
+    ...(next.update ? { update: next.update } : {}),
+  };
+  return { content, inherited };
 }
+
+// ---------------------------------------------------------------------------
+// Note hashing
+// ---------------------------------------------------------------------------
+
+function noteHash(date: string, label: string, content: string): string {
+  return createHash("sha256").update(`${date}\u0000${label}\u0000${content}`).digest("hex");
+}
+
+// ---------------------------------------------------------------------------
+// Search helpers
+// ---------------------------------------------------------------------------
+
+// Server-rendered skeleton headings: every one of these is dropped from the
+// searchable text so querying 记录/证据/附件/结论 does not hit the whole library.
+const SKELETON_PREFIX = ["结论", "环境"];
+const SKELETON_OPTIONAL = ["适用条件", "状态与验证范围", "步骤", "证据", "坑"];
+
+/**
+ * The searchable content of a rendered markdown body: server skeleton heading
+ * lines, the `> 未记录：…` line, the trailing `## 原始记录` list and the
+ * server-owned `## 附件` section are removed; every other line — the structured
+ * fields' content and the caller's free body — is kept. Deriving this from the
+ * markdown (rather than the record) means an edit made outside the tool is
+ * picked up by the next search, and a legacy document without a record works
+ * the same way.
+ */
+function searchableContent(body: string): string {
+  const lines = body.split(/\r?\n/);
+  type Heading = { index: number; title: string };
+  const headings: Heading[] = [];
+  let fence: Fence | undefined;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!fence) {
+      const opener = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (opener && !(opener[1][0] === "`" && opener[2].includes("`"))) {
+        fence = { char: opener[1][0], len: opener[1].length };
+        continue;
+      }
+      const heading = /^##[ \t]+(.+?)\s*$/.exec(line);
+      if (heading) headings.push({ index, title: heading[1].trim() });
+    } else {
+      const closeRe = new RegExp(`^ {0,3}${fence.char}{${fence.len},}[ \\t]*$`);
+      if (closeRe.test(line)) fence = undefined;
+    }
+  }
+
+  // The server-owned 附件 section is always last.
+  let attachmentIndex = -1;
+  for (let position = headings.length - 1; position >= 0; position -= 1) {
+    if (headings[position].title === "附件") {
+      attachmentIndex = headings[position].index;
+      break;
+    }
+  }
+  const stopAt = attachmentIndex >= 0 ? attachmentIndex : lines.length;
+
+  // A trailing `## 原始记录` section is server-rendered when record_paths is
+  // non-empty: it is followed only by its `- path` list and blank lines.
+  let recordPathsIndex = -1;
+  for (let position = headings.length - 1; position >= 0; position -= 1) {
+    const heading = headings[position];
+    if (heading.title !== "原始记录" || heading.index >= stopAt) continue;
+    const remainder = lines.slice(heading.index + 1, stopAt).filter((line) => line.trim().length > 0);
+    if (remainder.every((line) => /^\s*-\s+/.test(line))) {
+      recordPathsIndex = heading.index;
+      break;
+    }
+  }
+
+  const drop = new Set<number>();
+  if (headings.length > 0 && headings[0].title === SKELETON_PREFIX[0]) {
+    // Consume the server prefix: 结论, 环境, then any subset of the optional
+    // sections in their fixed render order. The first heading after that is
+    // caller content and stays untouched, even if it looks like a skeleton name.
+    let prefix = 0;
+    let optional = 0;
+    let started = false;
+    for (const heading of headings) {
+      if (prefix < SKELETON_PREFIX.length) {
+        if (heading.title === SKELETON_PREFIX[prefix]) {
+          drop.add(heading.index);
+          prefix += 1;
+          if (prefix === SKELETON_PREFIX.length) started = true;
+        } else break;
+        continue;
+      }
+      if (!started) break;
+      let found = -1;
+      for (let candidate = optional; candidate < SKELETON_OPTIONAL.length; candidate += 1) {
+        if (SKELETON_OPTIONAL[candidate] === heading.title) {
+          found = candidate;
+          break;
+        }
+      }
+      if (found < 0) break;
+      drop.add(heading.index);
+      optional = found + 1;
+    }
+  }
+
+  const kept: string[] = [];
+  let inFence = false;
+  let fenceState: Fence | undefined;
+  for (let index = 0; index < lines.length; index += 1) {
+    if (index >= stopAt || (recordPathsIndex >= 0 && index >= recordPathsIndex)) break;
+    const line = lines[index];
+    if (!fenceState) {
+      const opener = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (opener && !(opener[1][0] === "`" && opener[2].includes("`"))) {
+        fenceState = { char: opener[1][0], len: opener[1].length };
+        inFence = true;
+        kept.push(line);
+        continue;
+      }
+      inFence = false;
+    } else {
+      const closeRe = new RegExp(`^ {0,3}${fenceState.char}{${fenceState.len},}[ \\t]*$`);
+      if (closeRe.test(line)) {
+        fenceState = undefined;
+        inFence = false;
+      }
+      kept.push(line);
+      continue;
+    }
+    if (drop.has(index)) continue;
+    if (!inFence && /^>\s*未记录[:：]/.test(line.trim())) continue;
+    kept.push(line);
+  }
+  return kept.join("\n").trim();
+}
+
+/** Single CJK stop characters that must never turn into a match-all query. */
+const SINGLE_CJK_STOP = new Set(["的", "了", "吗", "呢", "啊", "吧", "把", "是", "有", "个", "和", "或", "在", "给", "去", "到", "太", "很"]);
+
+function statusRank(status: string): number {
+  return status === "verified" ? 3 : status === "unverified" ? 2 : status === "draft" ? 1 : 0;
+}
+
+/**
+ * Knowledge-local matcher: long ASCII tokens get a trailing boundary so
+ * `hrt_model_exec` no longer matches `hrt_model_executor`. Short tokens and
+ * CJK tokens keep the shared lexical behavior; `lexical.ts` is untouched.
+ */
+function knowledgeMatcher(token: string): (text: string) => boolean {
+  if (!/^[a-z0-9][a-z0-9_.-]*$/.test(token)) return (text) => text.includes(token);
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern =
+    token.length > 3 ? new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`) : new RegExp(`(?<![a-z])${escaped}(?![a-z])`);
+  return (text) => pattern.test(text);
+}
+
+function snippetOf(body: string, tokens: string[]): string {
+  const flat = body.replace(/\s+/g, " ").trim();
+  const lowered = flat.toLowerCase();
+  let at = -1;
+  for (const token of tokens) {
+    const found = lowered.indexOf(token);
+    if (found >= 0 && (at < 0 || found < at)) at = found;
+  }
+  if (at < 0) return flat.slice(0, SNIPPET_CHARS);
+  const start = Math.max(0, at - 60);
+  return `${start > 0 ? "…" : ""}${flat.slice(start, start + SNIPPET_CHARS)}${start + SNIPPET_CHARS < flat.length ? "…" : ""}`;
+}
+
+// ---------------------------------------------------------------------------
+// The store
+// ---------------------------------------------------------------------------
 
 export class KnowledgeStore {
   constructor(readonly root: string = defaultKnowledgeRoot()) {}
+
+  // ----- path safety ------------------------------------------------------
+
+  /**
+   * Resolve a path through symlinks: walk up to the nearest existing ancestor,
+   * realpath it, then re-append the non-existing suffix. A dangling symlink is
+   * rejected rather than followed.
+   */
+  private toRealPath(absolute: string): string {
+    const target = resolve(absolute);
+    const suffix: string[] = [];
+    let probe = target;
+    for (;;) {
+      try {
+        const real = realpathSync(probe);
+        return suffix.length ? join(real, ...suffix.reverse()) : real;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          throw new KnowledgeError("invalid_input", "Path cannot be resolved safely inside the knowledge root.");
+        }
+        try {
+          if (lstatSync(probe).isSymbolicLink()) {
+            throw new KnowledgeError("invalid_input", "Path goes through a symlink that cannot be resolved inside the knowledge root.");
+          }
+        } catch (lstatError) {
+          if (lstatError instanceof KnowledgeError) throw lstatError;
+          /* lstat ENOENT is expected for a path that does not exist yet */
+        }
+        const parent = dirname(probe);
+        if (parent === probe) return target;
+        suffix.push(basename(probe));
+        probe = parent;
+      }
+    }
+  }
+
+  /** Throw unless the real path of `absolute` (resolving symlinks) stays in the root. */
+  private assertRealInside(absolute: string): void {
+    const realRoot = this.toRealPath(resolve(this.root));
+    const realTarget = this.toRealPath(absolute);
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + sep)) {
+      throw new KnowledgeError("invalid_input", "Path must stay inside the knowledge root.");
+    }
+  }
+
+  private isRealInside(absolute: string): boolean {
+    try {
+      this.assertRealInside(absolute);
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   /** Resolve a caller-supplied relative path inside the root, or refuse it. */
   private inside(relativePath: string): string {
     if (relativePath.includes("\u0000") || /^[a-zA-Z]:[\\/]/.test(relativePath) || relativePath.startsWith("/") || relativePath.startsWith("\\")) {
       throw new KnowledgeError("invalid_input", "Path must be relative to the knowledge root.");
     }
-    const target = resolve(this.root, relativePath);
-    if (target !== this.root && !target.startsWith(this.root + sep)) {
+    const root = resolve(this.root);
+    const target = resolve(root, relativePath);
+    if (target !== root && !target.startsWith(root + sep)) {
       throw new KnowledgeError("invalid_input", "Path must stay inside the knowledge root.");
     }
+    this.assertRealInside(target);
     return target;
   }
 
@@ -541,68 +1139,140 @@ export class KnowledgeStore {
     return join(DOCS_DIR, kind, `${stem}.md`);
   }
 
+  private pathExists(absolute: string): boolean {
+    try {
+      lstatSync(absolute);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** A path that exists but is not a file (e.g. a directory named `.md`) is refused. */
+  private assertDocumentFile(absolute: string, label: string): void {
+    let stat;
+    try {
+      stat = statSync(absolute);
+    } catch {
+      return;
+    }
+    if (!stat.isFile()) throw new KnowledgeError("invalid_input", `path does not point at a document file: ${label}`);
+  }
+
+  /** Validate `docs/<kind>/<file>.md` and return the kind from the path. */
+  private documentKindOf(parts: string[]): KnowledgeKind {
+    if (
+      parts.length !== 3 ||
+      parts[0] !== DOCS_DIR ||
+      !parts[2].endsWith(".md") ||
+      parts[2].startsWith(".") ||
+      !isKind(parts[1])
+    ) {
+      throw new KnowledgeError("invalid_input", "path must point at docs/<类型>/<file>.md");
+    }
+    return parts[1];
+  }
+
+  // ----- cross-process lock ------------------------------------------------
+
   /**
-   * Parsed documents keyed by absolute path, with the file signature they were
-   * parsed from. A capture reads the whole library three times (duplicate
-   * check, near-duplicate hint, index rebuild), so without this every archived
-   * document costs a full re-parse of everything archived before it — 79ms per
-   * capture at 1000 documents, nearly all of it re-reading unchanged files.
-   *
-   * `known` is the set of files the last walk found, in the order the index
-   * wants them. When it is populated and the caller says nothing changed on
-   * disk, `list` verifies only those files instead of walking every kind
-   * directory again; every entry is still checked against its size and mtime,
-   * so an edit in a text editor is always picked up.
+   * Serialize writes across processes: a `.lock` file is created atomically
+   * (`wx`) under the root; a lock older than 30s is considered stale and a
+   * waiter gives up after 5s. `Atomics.wait` gives a synchronous sleep so the
+   * whole capture/remove/note stays in one critical section.
    */
+  private withLock<T>(run: () => T): T {
+    mkdirSync(this.root, { recursive: true });
+    const lockPath = join(this.root, LOCK_FILE);
+    const started = Date.now();
+    let fd: number | undefined;
+    const owner = randomUUID();
+    while (fd === undefined) {
+      try {
+        fd = openSync(lockPath, "wx");
+        try {
+          writeFileSync(fd, JSON.stringify({ owner, pid: process.pid, at: new Date().toISOString() }));
+        } catch {
+          /* the lock itself is what matters */
+        }
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "EEXIST") {
+          throw new KnowledgeError("knowledge_unavailable", "The local knowledge base could not be locked. Check the directory permissions and the RDK_KNOWLEDGE_DIR setting.");
+        }
+        let stale = false;
+        try {
+          stale = Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS;
+        } catch {
+          // The lock path exists (O_EXCL said so) but cannot be stat'ed: a
+          // dangling symlink is not a lock, so clear it; a vanished file is
+          // simply retried.
+          try {
+            if (lstatSync(lockPath).isSymbolicLink()) stale = true;
+          } catch {
+            continue;
+          }
+        }
+        if (stale) {
+          rmSync(lockPath, { force: true });
+          continue;
+        }
+        if (Date.now() - started >= LOCK_TIMEOUT_MS) {
+          throw new KnowledgeError("knowledge_unavailable", "The knowledge base is busy: another write is still in progress. Try again in a moment.");
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+    }
+    try {
+      return run();
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        /* already closed */
+      }
+      try {
+        // Only release the lock this call owns: if it went stale and another
+        // process replaced it, deleting the file here would let a third writer in.
+        const current = JSON.parse(readFileSync(lockPath, "utf8")) as { owner?: string };
+        if (current.owner === owner) rmSync(lockPath, { force: true });
+      } catch {
+        /* best-effort release; an unreadable lock is left for stale cleanup */
+      }
+    }
+  }
+
+  // ----- listing / index ---------------------------------------------------
+
   private readonly cache = new Map<string, { signature: string; document: KnowledgeDocument }>();
-  private known: string[] = [];
 
-  /** Force the next `list` to walk the directories again. */
+  /** Drop the parsed-document cache. `list` already walks the directories on every call. */
   invalidate(): void {
-    this.known = [];
+    this.cache.clear();
   }
 
   /**
-   * Take one document into the known set, at its directory position. A capture
-   * reads the library and then writes a document, so without this the very next
-   * `list` would answer from a set that predates the write and the document that
-   * was just archived would be missing from the duplicate check, the index and
-   * the search that follow it.
+   * Every stored document, newest first. The directories are walked on every
+   * call (readdir + stat), so a document added, removed or edited by another
+   * process is seen immediately; only unchanged files skip re-parsing, keyed
+   * by size and mtime. Escaping symlinks and malformed files are skipped.
    */
-  private register(absolute: string): void {
-    if (this.known.includes(absolute)) return;
-    const directory = dirname(absolute);
-    const siblings = this.known.filter((path) => dirname(path) === directory);
-    const after = siblings.find((path) => basename(path).localeCompare(basename(absolute)) > 0);
-    if (after) this.known.splice(this.known.indexOf(after), 0, absolute);
-    else this.known.push(absolute);
-    // The walk order groups by kind; a new file in a new kind directory has to
-    // be placed after the earlier kinds, which `push` already does.
-  }
-
-  /** Drop one document from the known set. */
-  private deregister(absolute: string): void {
-    this.known = this.known.filter((path) => path !== absolute);
-    this.cache.delete(absolute);
-  }
-
-  /**
-   * Every stored document, newest first. Unreadable or malformed files are
-   * skipped. `fresh: true` re-walks the directories; the default trusts the
-   * file set found by the last walk and only re-checks the signatures.
-   */
-  list(options: { fresh?: boolean } = {}): KnowledgeDocument[] {
-    const walk = options.fresh === true || this.known.length === 0;
+  list(_options: { fresh?: boolean } = {}): KnowledgeDocument[] {
     const documents: KnowledgeDocument[] = [];
-    const seen: string[] = [];
+    const seen = new Set<string>();
     const consider = (absolute: string, kind: KnowledgeKind) => {
-      seen.push(absolute);
+      seen.add(absolute);
+      if (!this.isRealInside(absolute)) {
+        this.cache.delete(absolute);
+        return;
+      }
       let signature: string;
       try {
         const stat = statSync(absolute);
+        if (!stat.isFile()) return;
         signature = `${stat.size}:${stat.mtimeMs}`;
       } catch {
-        // A file that vanished between the walk and now is not a document.
         return;
       }
       const cached = this.cache.get(absolute);
@@ -610,7 +1280,6 @@ export class KnowledgeStore {
         if (cached.document.kind === kind) documents.push(cached.document);
         return;
       }
-
       let text: string;
       try {
         text = readFileSync(absolute, "utf8");
@@ -627,7 +1296,7 @@ export class KnowledgeStore {
         path: this.relative(absolute),
         kind,
         title: meta.title || basename(absolute),
-        status: (KNOWLEDGE_STATUSES as readonly string[]).includes(meta.status) ? (meta.status as KnowledgeStatus) : "-",
+        status: isStatus(meta.status) ? meta.status : "-",
         date: meta.date || "-",
         tags: parseTags(meta.tags),
         ...(meta.source ? { source: meta.source } : {}),
@@ -637,32 +1306,36 @@ export class KnowledgeStore {
       documents.push(document);
     };
 
-    if (walk) {
-      for (const kind of KNOWLEDGE_KINDS) {
-        const directory = join(this.root, DOCS_DIR, kind);
+    for (const kind of KNOWLEDGE_KINDS) {
+      const directory = join(this.root, DOCS_DIR, kind);
+      if (!this.isRealInside(directory)) continue;
+      let entries: string[];
+      try {
         if (!existsSync(directory)) continue;
-        for (const name of readdirSync(directory).sort()) {
-          if (!name.endsWith(".md") || name.startsWith(".")) continue;
-          consider(join(directory, name), kind);
-        }
+        entries = readdirSync(directory).sort();
+      } catch {
+        continue;
       }
-      this.known = seen;
-    } else {
-      for (const absolute of this.known) {
-        const kind = this.relative(absolute).split("/")[1] as KnowledgeKind;
-        if (!(KNOWLEDGE_KINDS as readonly string[]).includes(kind)) continue;
-        consider(absolute, kind);
+      for (const name of entries) {
+        if (!name.endsWith(".md") || name.startsWith(".")) continue;
+        consider(join(directory, name), kind);
       }
     }
-    for (const absolute of this.cache.keys()) if (!seen.includes(absolute)) this.cache.delete(absolute);
+    for (const absolute of this.cache.keys()) if (!seen.has(absolute)) this.cache.delete(absolute);
     return documents.sort((a, b) => (a.date === b.date ? a.title.localeCompare(b.title) : b.date.localeCompare(a.date)));
   }
 
   rebuildIndex(): { path: string; total: number } {
+    return this.withLock(() => this.rebuildIndexUnlocked());
+  }
+
+  private rebuildIndexUnlocked(): { path: string; total: number } {
     const documents = this.list();
     writeAtomic(join(this.root, INDEX_FILE), renderIndex(documents));
     return { path: INDEX_FILE, total: documents.length };
   }
+
+  // ----- secrets -----------------------------------------------------------
 
   private assertClean(text: string, label: string): void {
     const findings = scanSecrets(text);
@@ -675,20 +1348,48 @@ export class KnowledgeStore {
     );
   }
 
+  private assertContentClean(content: CaptureContent): void {
+    const scans: Array<[string, string]> = [
+      ["the title", content.title],
+      ...(content.source ? ([["source", content.source]] as Array<[string, string]>) : []),
+      ["conclusion", content.conclusion],
+      ["environment", content.environment.join("\n")],
+      ...(content.conditions ? ([["conditions", content.conditions]] as Array<[string, string]>) : []),
+      ["steps", content.steps.join("\n")],
+      ...(content.evidence ? ([["evidence", content.evidence]] as Array<[string, string]>) : []),
+      ["pitfalls", content.pitfalls.join("\n")],
+      ...(content.body ? ([["body", content.body]] as Array<[string, string]>) : []),
+      ...(content.verified_scope ? ([["verified_scope", content.verified_scope]] as Array<[string, string]>) : []),
+      ["record_paths", content.record_paths.join("\n")],
+      ...content.tags.map((tag): [string, string] => ["a tag", tag]),
+      ...content.attachments.flatMap((attachment): Array<[string, string]> => [
+        ["an attachment name", attachment.name],
+        ["an attachment purpose", attachment.purpose],
+        [`attachment ${attachment.name}`, attachment.content],
+      ]),
+    ];
+    for (const [label, value] of scans) this.assertClean(value, label);
+  }
+
+  // ----- validation --------------------------------------------------------
+
   /**
    * Refuse what the server cannot own, and hand back the status the document
    * is actually written with. A gap never costs a document: `verified` with
    * nothing behind it is written as `unverified` instead of being refused.
    */
-  private validate(content: CaptureContent): { status: KnowledgeStatus; downgraded?: StatusDowngrade } {
+  private validate(content: CaptureContent, preservedAttachmentEvidence = false): { status: KnowledgeStatus; downgraded?: StatusDowngrade } {
     const problems: string[] = [];
     const fields = fieldTexts(content);
-    const all = fields.map(([, value]) => value).join("\n");
     for (const [label, value] of fields) {
       if (/^---\r?\n/.test(value.trim())) problems.push(`${label} must not start with front matter; the server writes it`);
-      if (/^##\s*附件\s*$/m.test(value)) problems.push(`${label} must not contain a 附件 section; pass attachments instead`);
+      if (hasTopLevelAttachmentHeading(value)) problems.push(`${label} must not contain a 附件 section; pass attachments instead`);
     }
-    if (content.kind === "tool" && content.attachments.length === 0 && !/```/.test(all)) {
+    // An attachment already on disk that this update keeps is evidence/source too.
+    const hasSourceAttachment =
+      preservedAttachmentEvidence || content.attachments.some((attachment) => attachment.content.trim().length > 0);
+    const hasFence = hasFenceBlock(content.body ?? "") || content.steps.some((step) => hasFenceBlock(step));
+    if (content.kind === "tool" && !hasSourceAttachment && !hasFence) {
       problems.push("kind=tool needs runnable source: put it in attachments or in a fenced code block inside steps or body");
     }
     if (problems.length > 0) {
@@ -696,40 +1397,84 @@ export class KnowledgeStore {
     }
     if (content.status !== "verified") return { status: content.status };
     // `verified_scope` is where an unverified path is declared, so plain
-    // 未验证 never downgrades: only the [待验证] / [补：] markers do.
-    const reason: StatusDowngrade["reason"] | undefined =
-      !content.evidence && content.attachments.length === 0 && !/```/.test(content.body ?? "")
-        ? "no_evidence"
-        : /\[待验证\]|\[补：\]/.test(all)
-          ? "marker"
-          : undefined;
+    // 未验证 never downgrades: only the [待验证] / [补：] / [补:] markers do.
+    // An empty attachment is not evidence and neither is a code block outside the body.
+    const noEvidence = !content.evidence && !hasSourceAttachment && !hasFenceBlock(content.body ?? "");
+    const marker = VERIFICATION_MARKER.test(markerText(content));
+    const reason: StatusDowngrade["reason"] | undefined = noEvidence ? "no_evidence" : marker ? "marker" : undefined;
     if (!reason) return { status: content.status };
     return { status: "unverified", downgraded: { from: content.status, to: "unverified", reason } };
+  }
+
+  // ----- attachments -------------------------------------------------------
+
+  /** Files in an attachment directory, without dot entries and escaping symlinks. */
+  private listAttachmentFiles(directory: string): string[] {
+    try {
+      if (!this.pathExists(directory)) return [];
+      const directoryStat = lstatSync(directory);
+      if (directoryStat.isSymbolicLink()) {
+        const real = statSync(directory);
+        if (!real.isDirectory()) return [];
+      } else if (!directoryStat.isDirectory()) {
+        return [];
+      }
+      return readdirSync(directory, { withFileTypes: true })
+        .filter((entry) => {
+          if (entry.name.startsWith(".") || entry.isDirectory()) return false;
+          const full = join(directory, entry.name);
+          if (entry.isSymbolicLink()) {
+            try {
+              return statSync(full).isFile() && this.isRealInside(full);
+            } catch {
+              return false;
+            }
+          }
+          return entry.isFile();
+        })
+        .map((entry) => entry.name)
+        .sort();
+    } catch {
+      return [];
+    }
+  }
+
+  /** Validates attachment names/sizes without echoing a possibly-secret name. */
+  private validateAttachmentInputs(content: CaptureContent): void {
+    for (const attachment of content.attachments) {
+      if (!isValidAttachmentName(attachment.name)) {
+        throw new KnowledgeError(
+          "invalid_input",
+          "Attachment name must be a plain file name: no directory, no backtick, no control character, and not starting with '.'.",
+        );
+      }
+    }
+    for (const attachment of content.attachments) {
+      if (Buffer.byteLength(attachment.content, "utf8") > MAX_ATTACHMENT_BYTES) {
+        throw new KnowledgeError("invalid_input", `An attachment exceeds ${MAX_ATTACHMENT_BYTES} bytes`);
+      }
+    }
   }
 
   /**
    * Converge the attachment directory on what this call asks for. What is on
    * disk and not named here is kept: an update that sends no attachments must
    * never delete the files an earlier call archived. A name in
-   * `remove_attachments` is moved to .trash, which is a backup rather than a
-   * delete.
+   * `remove_attachments` is moved to .trash (backup, not delete); an existing
+   * backup with the same name is never overwritten — the new one gets a suffix.
    */
   private writeAttachments(
     directory: string,
     content: CaptureContent,
     previous: { onDisk: string[]; table: AttachmentEntry[] },
-  ): { table: AttachmentEntry[]; written: string[]; kept: string[]; trashed: string[] } {
+  ): { table: AttachmentEntry[]; written: string[]; kept: string[]; trashed: string[]; trashedFrom: string[] } {
     const names: string[] = [];
     for (const attachment of content.attachments) {
       const name = attachment.name;
-      if (name !== basename(name) || name.startsWith(".") || name.includes("/") || name.includes("\\") || name === ".." ) {
-        throw new KnowledgeError("invalid_input", `Attachment name must be a plain file name: ${name}`);
+      if (!isValidAttachmentName(name)) {
+        throw new KnowledgeError("invalid_input", "Attachment name must be a plain file name: no directory, no backtick, no control character, and not starting with '.'.");
       }
       if (names.includes(name)) throw new KnowledgeError("invalid_input", `Duplicate attachment name: ${name}`);
-      if (Buffer.byteLength(attachment.content, "utf8") > MAX_ATTACHMENT_BYTES) {
-        throw new KnowledgeError("invalid_input", `Attachment ${name} exceeds ${MAX_ATTACHMENT_BYTES} bytes`);
-      }
-      this.assertClean(attachment.content, `attachment ${name}`);
       names.push(name);
     }
     const removals = content.remove_attachments ?? [];
@@ -741,29 +1486,52 @@ export class KnowledgeStore {
     const written: AttachmentEntry[] = content.attachments.map((attachment) => ({ name: attachment.name, purpose: attachment.purpose }));
     const purposes = new Map(previous.table.map((entry) => [entry.name, entry.purpose]));
     const kept: AttachmentEntry[] = [];
-    const trashed: string[] = [];
+    const trashedFrom: string[] = [];
     for (const name of previous.onDisk) {
       if (names.includes(name)) continue;
       if (removals.includes(name)) {
-        trashed.push(name);
+        trashedFrom.push(name);
         continue;
       }
       kept.push({ name, purpose: purposes.get(name) ?? KEPT_PURPOSE });
     }
+    // Validate every path before writing anything, so a symlink escape in the
+    // second attachment cannot leave the first one written behind.
+    this.assertRealInside(directory);
+    for (const name of names) this.assertRealInside(join(directory, name));
+    if (trashedFrom.length > 0) this.assertRealInside(join(directory, TRASH_DIR));
     mkdirSync(directory, { recursive: true });
-    for (const [index, name] of names.entries()) writeAtomic(join(directory, name), content.attachments[index].content);
-    if (trashed.length > 0) {
-      const trash = join(directory, TRASH_DIR);
-      mkdirSync(trash, { recursive: true });
-      for (const name of trashed) renameSync(join(directory, name), join(trash, name));
+    for (const [index, name] of names.entries()) {
+      const file = join(directory, name);
+      this.assertRealInside(file);
+      writeAtomic(file, content.attachments[index].content);
     }
-    return { table: [...written, ...kept], written: names, kept: kept.map((entry) => entry.name), trashed };
+    const trashed: string[] = [];
+    if (trashedFrom.length > 0) {
+      const trash = join(directory, TRASH_DIR);
+      this.assertRealInside(trash);
+      mkdirSync(trash, { recursive: true });
+      for (const name of trashedFrom) {
+        let actual = name;
+        if (this.pathExists(join(trash, actual))) {
+          let index = 1;
+          while (this.pathExists(join(trash, `${name}.${index}`))) index += 1;
+          actual = `${name}.${index}`;
+        }
+        const destination = join(trash, actual);
+        this.assertRealInside(destination);
+        renameSync(join(directory, name), destination);
+        trashed.push(actual);
+      }
+    }
+    return { table: [...written, ...kept], written: names, kept: kept.map((entry) => entry.name), trashed, trashedFrom };
   }
 
   /** What an existing document already has on disk and in its 附件 table. */
   private attachmentState(absolute: string): { onDisk: string[]; table: AttachmentEntry[] } {
     const directory = join(dirname(absolute), basename(absolute, ".md"));
-    const onDisk = listAttachmentFiles(directory);
+    this.assertRealInside(directory);
+    const onDisk = this.listAttachmentFiles(directory);
     let table: AttachmentEntry[] = [];
     try {
       table = parseAttachmentTable(parseFrontMatter(readFileSync(absolute, "utf8")).body);
@@ -773,225 +1541,502 @@ export class KnowledgeStore {
     return { onDisk, table };
   }
 
-  /** How many confirmed notes exist, in total, across the note files. */
-  private confirmedNotes(): string[] {
-    const entries: string[] = [];
-    for (const path of this.noteFiles()) {
-      let text: string;
-      try {
-        text = readFileSync(this.inside(path), "utf8");
-      } catch {
-        continue;
+  // ----- notes -------------------------------------------------------------
+
+  private noteFiles(): string[] {
+    const paths: string[] = [];
+    const rootFile = join(this.root, CAPTURE_FILE);
+    if (this.pathExists(rootFile)) paths.push(CAPTURE_FILE);
+    const directory = join(this.root, CAPTURE_DIR);
+    try {
+      if (this.pathExists(directory) && this.isRealInside(directory) && statSync(directory).isDirectory()) {
+        for (const name of readdirSync(directory).sort()) {
+          if (!name.endsWith(".md") || name.startsWith(".")) continue;
+          paths.push(`${CAPTURE_DIR}/${name}`);
+        }
       }
-      for (const line of text.split("\n")) {
-        const match = /^- \d{4}-\d{2}-\d{2} \[已确认\] (.+)$/.exec(line);
-        if (match) entries.push(match[1].trim());
+    } catch {
+      /* an unreadable notes directory is simply not listed */
+    }
+    return paths;
+  }
+
+  private noteFileText(path: string): string | undefined {
+    try {
+      return readFileSync(this.inside(path), "utf8");
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Every note entry line, whatever its label. */
+  private noteEntriesTotal(): number {
+    let total = 0;
+    for (const path of this.noteFiles()) {
+      const text = this.noteFileText(path);
+      if (text === undefined) continue;
+      total += text.split(/\r?\n/).filter((line) => /^- \d{4}-\d{2}-\d{2} \[/.test(line)).length;
+    }
+    return total;
+  }
+
+  /** Confirmed notes with their stable content hash: sha256(date \0 label \0 content). */
+  private confirmedNoteEntries(): Array<{ hash: string; content: string }> {
+    const entries: Array<{ hash: string; content: string }> = [];
+    for (const path of this.noteFiles()) {
+      const text = this.noteFileText(path);
+      if (text === undefined) continue;
+      for (const line of text.split(/\r?\n/)) {
+        const match = /^- (\d{4}-\d{2}-\d{2}) \[([^\]]+)\] (.*)$/.exec(line);
+        if (!match || match[2] !== "已确认") continue;
+        const content = match[3].trim();
+        entries.push({ hash: noteHash(match[1], match[2], content), content });
       }
     }
     return entries;
   }
 
-  /** Every note entry, whatever its label: the size of the window a capture closes. */
-  private noteEntries(): { total: number } {
-    let total = 0;
-    for (const path of this.noteFiles()) {
-      try {
-        total += readFileSync(this.inside(path), "utf8").split("\n").filter((line) => /^- \d{4}-\d{2}-\d{2} \[/.test(line)).length;
-      } catch {
-        /* a note file that cannot be read is not counted */
+  private safeReadRecord(absolute: string): DocumentRecord | undefined {
+    try {
+      this.assertRealInside(recordPathFor(absolute));
+      return readRecord(absolute);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Which confirmed notes are already consumed. New records list the hashes
+   * they consumed; records written before 0.5.4 only carry
+   * `confirmed_notes_at_capture`, which is honoured as a prefix count.
+   */
+  private noteConsumption(): { hashes: Set<string>; legacyConsumed: number } {
+    const hashes = new Set<string>();
+    let legacyConsumed = 0;
+    for (const document of this.list()) {
+      const record = this.safeReadRecord(resolve(this.root, document.path));
+      if (!record) continue;
+      if (Array.isArray(record.consumed_note_hashes)) {
+        for (const hash of record.consumed_note_hashes) if (typeof hash === "string") hashes.add(hash);
+      } else if (typeof record.confirmed_notes_at_capture === "number") {
+        legacyConsumed = Math.max(legacyConsumed, record.confirmed_notes_at_capture);
       }
     }
-    return { total };
+    return { hashes, legacyConsumed };
   }
 
   /**
-   * How many confirmed notes were already on disk when the most recent capture
-   * happened. A note is "consumed" once a capture that saw it went through,
-   * which is what lets the receipt name the pending ones without naming them
-   * for ever.
-   */
-  private consumedNotes(): number {
-    let consumed = 0;
-    for (const document of this.list()) {
-      const record = readRecord(this.inside(document.path));
-      const taken = record?.confirmed_notes_at_capture;
-      if (typeof taken === "number" && taken > consumed) consumed = taken;
-    }
-    return consumed;
-  }
-
-  /**
-   * The confirmed notes no archived document has taken up yet. A note marked
-   * 已确认 is the clearest signal that a conclusion is ready to archive, and
-   * without this the notes are a one-way hole: written every session, read
-   * never.
+   * The confirmed notes no archived document has consumed yet. Computed after
+   * the record is written, so a new capture never reports the notes it just
+   * consumed as pending; an update does not consume, so it can still report
+   * notes that arrived since the last new document.
    */
   private pendingNotes(): { count: number; entries: string[] } {
-    const fresh = this.confirmedNotes().slice(this.consumedNotes());
-    return { count: fresh.length, entries: fresh.slice(0, MAX_PENDING_NOTES).map((entry) => entry.slice(0, 120)) };
+    const confirmed = this.confirmedNoteEntries();
+    const { hashes, legacyConsumed } = this.noteConsumption();
+    const fresh = confirmed.filter((entry, index) => index >= legacyConsumed && !hashes.has(entry.hash));
+    return { count: fresh.length, entries: fresh.slice(0, MAX_PENDING_NOTES).map((entry) => entry.content.slice(0, 120)) };
   }
 
-  private noteFiles(): string[] {
-    const paths: string[] = [];
-    if (existsSync(join(this.root, CAPTURE_FILE))) paths.push(CAPTURE_FILE);
-    const directory = join(this.root, CAPTURE_DIR);
-    if (existsSync(directory)) {
-      try {
-        for (const name of readdirSync(directory).sort()) {
-          if (!name.endsWith(".md") || name.startsWith(".")) continue;
-          paths.push(`${CAPTURE_DIR}/${name}`);
-        }
-      } catch {
-        /* an unreadable notes directory is simply not listed */
-      }
+  /** Notes (all labels) since the newest capture baseline; used for the note advice. */
+  private lastNoteBaseline(): number {
+    let baseline = 0;
+    for (const document of this.list()) {
+      const record = this.safeReadRecord(resolve(this.root, document.path));
+      if (!record) continue;
+      const value =
+        typeof record.notes_at_capture === "number"
+          ? record.notes_at_capture
+          : typeof record.confirmed_notes_at_capture === "number"
+            ? record.confirmed_notes_at_capture
+            : 0;
+      if (value > baseline) baseline = value;
     }
-    return paths.slice(0, MAX_NOTE_FILES);
+    return baseline;
   }
 
   /** The working notes that exist beside the documents: paths and entry counts, never text. */
   private notes(): { paths: string[]; entries: number } {
-    const candidates: string[] = [];
-    if (existsSync(join(this.root, CAPTURE_FILE))) candidates.push(CAPTURE_FILE);
-    const directory = join(this.root, CAPTURE_DIR);
-    if (existsSync(directory)) {
-      try {
-        for (const name of readdirSync(directory).sort()) {
-          if (!name.endsWith(".md") || name.startsWith(".")) continue;
-          candidates.push(`${CAPTURE_DIR}/${name}`);
-        }
-      } catch {
-        /* an unreadable notes directory is simply not listed */
-      }
-    }
-    const paths = candidates.slice(0, MAX_NOTE_FILES);
+    const paths = this.noteFiles();
     let entries = 0;
     for (const path of paths) {
-      try {
-        entries += readFileSync(join(this.root, path), "utf8").split("\n").filter((line) => /^- \d{4}-\d{2}-\d{2} \[/.test(line)).length;
-      } catch {
-        /* a note file that cannot be read is not counted */
-      }
+      const text = this.noteFileText(path);
+      if (text === undefined) continue;
+      entries += text.split(/\r?\n/).filter((line) => /^- \d{4}-\d{2}-\d{2} \[/.test(line)).length;
     }
     return { paths, entries };
   }
 
-  capture(input: CaptureContent): Record<string, unknown> {
-    const requested: CaptureContent & { date?: string } = { ...input, date: input.date ?? today() };
+  // ----- capture -----------------------------------------------------------
 
-    // Resolve the target before validation: an update inherits what the caller
-    // left out, and the verdict has to be reached on the document that is
-    // actually written, not on the patch.
-    const existing = this.list().find((document) => normalizeTitle(document.title) === normalizeTitle(requested.title));
+  private duplicateError(
+    existing: { path: string; kind: KnowledgeKind; title: string; date: string; status: KnowledgeStatus | "-" },
+    message?: string,
+  ): KnowledgeError {
+    const howToExtend = `capture_knowledge(update="${existing.path}", kind="${existing.kind}", ...) with the fields that change; 其余字段会沿用已存文档，不必重发`;
+    return new KnowledgeError(
+      "duplicate",
+      message ??
+        `A document with this title already exists: ${existing.path}. Only the fields that change are needed: call again with update="${existing.path}" and send those, the rest is inherited.`,
+      { existing, how_to_extend: howToExtend },
+    );
+  }
+
+  private summaryOf(document: KnowledgeDocument): { path: string; kind: KnowledgeKind; title: string; date: string; status: KnowledgeStatus | "-" } {
+    return { path: document.path, kind: document.kind, title: document.title, date: document.date, status: document.status };
+  }
+
+  /**
+   * Read a stored document as the previous state of an update. A record is
+   * authoritative; a document written by an older version has none, and then
+   * the markdown alone is the previous state — its front matter and its old
+   * body (minus the server-owned 附件 section) are preserved, while fields that
+   * cannot be recovered reliably (conclusion, environment) must be provided.
+   */
+  private previousForUpdate(
+    absolute: string,
+    pathKind: KnowledgeKind,
+    record: DocumentRecord | undefined,
+    meta: Record<string, string>,
+    rawBody: string,
+  ): { previous: Partial<CaptureContent>; legacy: boolean } {
+    if (record) {
+      const previous: Partial<CaptureContent> = {
+        kind: pathKind,
+        title: record.title ? singleLine(String(record.title)) : meta.title ? singleLine(meta.title) : basename(absolute, ".md"),
+        ...(isStatus(record.status) ? { status: record.status } : isStatus(meta.status) ? { status: meta.status } : {}),
+        ...(isDate(record.date) ? { date: record.date } : isDate(meta.date) ? { date: meta.date } : {}),
+        ...(record.source ? { source: singleLine(String(record.source)) } : meta.source ? { source: singleLine(meta.source) } : {}),
+        ...(typeof record.conclusion === "string" && record.conclusion ? { conclusion: record.conclusion } : {}),
+        environment: Array.isArray(record.environment) ? cleanLineList(record.environment) : [],
+        ...(record.conditions ? { conditions: record.conditions } : {}),
+        steps: Array.isArray(record.steps) ? cleanBlockList(record.steps) : [],
+        ...(record.evidence ? { evidence: record.evidence } : {}),
+        pitfalls: Array.isArray(record.pitfalls) ? cleanBlockList(record.pitfalls) : [],
+        ...(record.body ? { body: String(record.body).trim() } : {}),
+        ...(record.verified_scope ? { verified_scope: record.verified_scope } : {}),
+        record_paths: Array.isArray(record.record_paths) ? cleanLineList(record.record_paths) : [],
+        tags: Array.isArray(record.tags) ? cleanTags(record.tags) : [],
+        attachments: [],
+        remove_attachments: [],
+      };
+      return { previous, legacy: false };
+    }
+    const main = splitAttachments(rawBody).main;
+    const previous: Partial<CaptureContent> = {
+      kind: pathKind,
+      title: meta.title ? singleLine(meta.title) : basename(absolute, ".md"),
+      ...(isStatus(meta.status) ? { status: meta.status } : {}),
+      ...(isDate(meta.date) ? { date: meta.date } : {}),
+      ...(meta.source ? { source: singleLine(meta.source) } : {}),
+      tags: cleanTags(parseTags(meta.tags)),
+      ...(main ? { body: main } : {}),
+      environment: [],
+      steps: [],
+      pitfalls: [],
+      record_paths: [],
+      attachments: [],
+      remove_attachments: [],
+    };
+    return { previous, legacy: true };
+  }
+
+  /**
+   * Write or update one document. Reading the library, the duplicate check,
+   * both writes and the index rebuild happen inside the cross-process lock, so
+   * two writers cannot interleave. Readers do not take the lock; a reader that
+   * needs the record and the document as one pair reads the record after the
+   * document. Returns the internal receipt (no process-log line).
+   */
+  capture(rawInput: CaptureInput): Record<string, unknown> {
+    return this.withLock(() => this.captureLocked(rawInput));
+  }
+
+  private captureLocked(rawInput: CaptureInput): Record<string, unknown> {
+    const patch = normalizeInput(rawInput);
+    const updatePath = patch.update ? patch.update : undefined;
+    const capturedAt = new Date().toISOString();
+
+    let content: CaptureContent & { date: string };
     let target: string;
+    let targetRelative: string;
     let inherited: string[] = [];
-    let subject: CaptureContent = requested;
-    if (requested.update) {
-      const absolute = this.inside(requested.update);
-      if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No document at ${requested.update}.`);
-      const parts = this.relative(absolute).split("/");
-      if (parts.length !== 3 || parts[0] !== DOCS_DIR || parts[1] !== requested.kind || !parts[2].endsWith(".md")) {
-        throw new KnowledgeError("invalid_input", `update must point at docs/${requested.kind}/<file>.md; got ${requested.update}.`);
+    let legacyUpdate = false;
+    let updateRecord: DocumentRecord | undefined;
+    let previousTitle: string | undefined;
+
+    if (updatePath) {
+      const absolute = this.inside(updatePath);
+      if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No document at ${updatePath}.`);
+      this.assertDocumentFile(absolute, updatePath);
+      const relativePath = this.relative(absolute);
+      const parts = relativePath.split("/");
+      if (
+        parts.length !== 3 ||
+        parts[0] !== DOCS_DIR ||
+        !parts[2].endsWith(".md") ||
+        parts[2].startsWith(".") ||
+        !isKind(parts[1])
+      ) {
+        throw new KnowledgeError("invalid_input", `update must point at docs/<类型>/<file>.md; got ${updatePath}.`);
       }
-      if (existing && existing.path !== this.relative(absolute)) {
-        throw new KnowledgeError("duplicate", `Another document already uses this title: ${existing.path}.`, { existing });
+      const pathKind = parts[1];
+      if (patch.kind !== undefined && patch.kind !== pathKind) {
+        throw new KnowledgeError("invalid_input", `update must point at docs/${patch.kind}/<file>.md; got ${updatePath}.`);
       }
       target = absolute;
-      const record = readRecord(absolute);
-      const previous = record ? previousContent(record, requested.update) : undefined;
-      if (previous) {
-        const merged = mergeForUpdate(requested as CaptureContent, previous);
-        subject = merged.content;
-        inherited = merged.inherited;
+      targetRelative = relativePath;
+      const oldText = readFileSync(absolute, "utf8");
+      const { meta, body: oldBody } = parseFrontMatter(oldText);
+      updateRecord = this.safeReadRecord(absolute);
+      previousTitle = updateRecord?.title || (meta.title ? singleLine(meta.title) : undefined);
+      const resolved = this.previousForUpdate(absolute, pathKind, updateRecord, meta, oldBody);
+      legacyUpdate = resolved.legacy;
+      const merged = mergeForUpdate(rawInput, resolved.previous);
+      inherited = merged.inherited;
+      const mergedContent = merged.content;
+
+      // Required fields: an explicitly sent empty value is an input error; an
+      // omitted value on a legacy document is reported as the legacy case.
+      const missingLegacy: string[] = [];
+      if (!mergedContent.title) {
+        if (patch.title !== undefined) throw new KnowledgeError("invalid_input", "title must not be empty.");
+        throw new KnowledgeError("invalid_input", "title is required.");
       }
+      if (!mergedContent.conclusion) {
+        if (patch.conclusion !== undefined) throw new KnowledgeError("invalid_input", "conclusion must not be empty on an update; send a new conclusion or leave it out to keep the stored one.");
+        missingLegacy.push("conclusion");
+      }
+      if (mergedContent.environment.length === 0) {
+        if (patch.environment !== undefined) throw new KnowledgeError("invalid_input", "environment must have at least one item.");
+        missingLegacy.push("environment");
+      }
+      if (missingLegacy.length > 0) {
+        if (legacyUpdate) {
+          throw new KnowledgeError(
+            "invalid_input",
+            "旧文档没有 .capture.json，请同时提供 conclusion 与 environment；旧正文会原样保留。",
+            { legacy: true, missing: missingLegacy },
+          );
+        }
+        throw new KnowledgeError("invalid_input", `An update needs ${missingLegacy.join(" and ")} because the stored document has none.`, {
+          missing: missingLegacy,
+        });
+      }
+      if (!isStatus(mergedContent.status)) {
+        throw new KnowledgeError("invalid_input", "status is required on update because the stored document has no valid status.");
+      }
+      if (mergedContent.date !== undefined && !isDate(mergedContent.date)) {
+        throw new KnowledgeError("invalid_input", "date must be YYYY-MM-DD.");
+      }
+      content = {
+        kind: pathKind,
+        title: singleLine(mergedContent.title),
+        status: mergedContent.status,
+        conclusion: mergedContent.conclusion.trim(),
+        environment: mergedContent.environment,
+        ...(mergedContent.conditions ? { conditions: mergedContent.conditions } : {}),
+        steps: mergedContent.steps,
+        ...(mergedContent.evidence ? { evidence: mergedContent.evidence } : {}),
+        pitfalls: mergedContent.pitfalls,
+        ...(mergedContent.body ? { body: mergedContent.body } : {}),
+        ...(mergedContent.verified_scope ? { verified_scope: mergedContent.verified_scope } : {}),
+        record_paths: mergedContent.record_paths,
+        tags: mergedContent.tags,
+        date: mergedContent.date ?? today(),
+        ...(mergedContent.source ? { source: mergedContent.source } : {}),
+        attachments: patch.attachments ?? [],
+        remove_attachments: patch.remove_attachments ?? [],
+        update: targetRelative,
+      };
+
+      // A title may change on update; the path stays. A final title that
+      // collides with another document's normalized title is refused.
+      const normalized = normalizeTitle(content.title);
+      const collision = this.list().find(
+        (document) => document.path !== targetRelative && normalizeTitle(document.title) === normalized,
+      );
+      if (collision) throw this.duplicateError(this.summaryOf(collision));
     } else {
-      if (existing) {
+      if (patch.kind === undefined) throw new KnowledgeError("invalid_input", "kind is required when creating a document.");
+      if (!isKind(patch.kind)) throw new KnowledgeError("invalid_input", "kind must be one of knowledge, method, case, tool, template.");
+      if (!patch.status) throw new KnowledgeError("invalid_input", "status is required when creating a document.");
+      if (!isStatus(patch.status)) throw new KnowledgeError("invalid_input", "status must be one of verified, unverified, draft.");
+      if (!patch.title) throw new KnowledgeError("invalid_input", "title is required when creating a document.");
+      if (!patch.conclusion) throw new KnowledgeError("invalid_input", "conclusion is required when creating a document.");
+      if (!patch.environment || patch.environment.length === 0) {
+        throw new KnowledgeError("invalid_input", "environment is required when creating a document and needs at least one item.");
+      }
+      if (patch.date !== undefined && !isDate(patch.date)) throw new KnowledgeError("invalid_input", "date must be YYYY-MM-DD.");
+      const kind = patch.kind;
+      const date = patch.date ?? today();
+      const title = singleLine(patch.title);
+      content = {
+        kind,
+        title,
+        status: patch.status,
+        conclusion: patch.conclusion,
+        environment: patch.environment,
+        ...(patch.conditions ? { conditions: patch.conditions } : {}),
+        steps: patch.steps ?? [],
+        ...(patch.evidence ? { evidence: patch.evidence } : {}),
+        pitfalls: patch.pitfalls ?? [],
+        ...(patch.body ? { body: patch.body } : {}),
+        ...(patch.verified_scope ? { verified_scope: patch.verified_scope } : {}),
+        record_paths: patch.record_paths ?? [],
+        tags: patch.tags ?? [],
+        date,
+        ...(patch.source ? { source: patch.source } : {}),
+        attachments: patch.attachments ?? [],
+        remove_attachments: patch.remove_attachments ?? [],
+      };
+
+      const normalized = normalizeTitle(title);
+      const existing = this.list().find((document) => normalizeTitle(document.title) === normalized);
+      if (existing) throw this.duplicateError(this.summaryOf(existing));
+
+      targetRelative = this.documentPath(kind, `${date.replace(/-/g, "")}-${slugify(title)}`).split(sep).join("/");
+      target = this.inside(targetRelative);
+      // Even a file `list` did not see must never be overwritten.
+      if (this.pathExists(target)) {
+        let meta: Record<string, string> = {};
+        try {
+          meta = parseFrontMatter(readFileSync(target, "utf8")).meta;
+        } catch {
+          /* unreadable target: still a collision */
+        }
+        const fileTitle = meta.title ? singleLine(meta.title) : basename(target, ".md");
+        const existingInfo = {
+          path: targetRelative,
+          kind,
+          title: fileTitle,
+          date: isDate(meta.date) ? meta.date : "-",
+          status: isStatus(meta.status) ? meta.status : ("-" as const),
+        };
+        if (normalizeTitle(fileTitle) === normalized) throw this.duplicateError(existingInfo);
+        const howToExtend = `capture_knowledge(update="${targetRelative}", kind="${kind}", ...) with the fields that change; 其余字段会沿用已存文档，不必重发`;
         throw new KnowledgeError(
-          "duplicate",
-          `A document with this title already exists: ${existing.path}. Only the fields that change are needed: call again with update="${existing.path}" and send those, the rest is inherited.`,
-          {
-            existing: { path: existing.path, kind: existing.kind, title: existing.title, date: existing.date, status: existing.status },
-            how_to_extend: `capture_knowledge(update="${existing.path}", ...) with the fields that change; 其余字段会沿用已存文档，不必重发`,
-          },
+          "invalid_input",
+          `A file already exists at ${targetRelative} with a different title (${fileTitle}); it was not overwritten. Update that document or choose another title.`,
+          { existing: existingInfo, target: targetRelative, how_to_extend: howToExtend },
         );
       }
-      target = this.inside(this.documentPath(requested.kind, `${(requested.date ?? today()).replace(/-/g, "")}-${slugify(requested.title)}`));
     }
 
-    const parsed: CaptureContent & { date: string } = { ...subject, date: subject.date ?? requested.date ?? today() };
-    const verdict = this.validate(parsed);
-    for (const [label, value] of fieldTexts(parsed)) this.assertClean(value, label);
-    this.assertClean(parsed.title, "the title");
-    if (parsed.source) this.assertClean(parsed.source, "source");
-    const content: CaptureContent & { date: string } = { ...parsed, status: verdict.status };
-
+    // Read the old attachment state before validation: an attachment this
+    // update keeps still counts as evidence (and as runnable source for a tool).
     const stem = basename(target, ".md");
     const directory = join(dirname(target), stem);
-    // The old document has to be read before it is overwritten: its 附件 table
-    // is what gives a kept attachment its purpose.
-    const previous = content.update ? this.attachmentState(target) : { onDisk: [], table: [] as AttachmentEntry[] };
-    const attachments = this.writeAttachments(directory, content, previous);
-    writeAtomic(target, renderDocument(content, attachments.table));
-    this.register(target);
-    const missing = missingFields(content);
-    const gaps = gapFields(content);
-    const bodyGaps = bodyGapCount(content);
-    // The notes waiting for a document are counted before this one's record is
-    // written: a capture that consumed them must not then report them as
-    // pending, or the same reminder repeats for ever.
-    const pendingNotes = this.pendingNotes();
-    // The record beside the document is what the upload and the next update
-    // read. A document is never parsed back into fields.
+    const previousAttachments = updatePath ? this.attachmentState(target) : { onDisk: [], table: [] as AttachmentEntry[] };
+    let preservedAttachmentEvidence = false;
+    if (updatePath) {
+      const newNames = new Set((patch.attachments ?? []).map((attachment) => attachment.name));
+      const removals = new Set(patch.remove_attachments ?? []);
+      for (const name of previousAttachments.onDisk) {
+        if (newNames.has(name) || removals.has(name)) continue;
+        try {
+          const file = join(directory, name);
+          this.assertRealInside(file);
+          if (readFileSync(file, "utf8").trim().length > 0) {
+            preservedAttachmentEvidence = true;
+            break;
+          }
+        } catch {
+          /* an unreadable kept file is not evidence; the write step reports escaping links */
+        }
+      }
+    }
+    const verdict = this.validate(content, preservedAttachmentEvidence);
+    this.validateAttachmentInputs(content);
+    this.assertContentClean(content);
+    const finalContent: CaptureContent & { date: string } = { ...content, status: verdict.status };
+
+    const attachments = this.writeAttachments(directory, finalContent, previousAttachments);
+    writeAtomic(target, renderDocument(finalContent, attachments.table));
+    // Our own write must never be answered from the parsed cache, even if the
+    // filesystem timestamp resolution happens to collide with the old file.
+    this.cache.delete(target);
+
+    const missing = missingFields(finalContent);
+    const gaps = gapFields(finalContent);
+    const bodyGaps = bodyGapCount(finalContent.body);
+    const tier = tierOf(finalContent);
+    const noteEntries = this.noteEntriesTotal();
+
+    // Note consumption: a new document consumes every confirmed note that
+    // exists now; an update inherits the previous record's consumption and
+    // consumes nothing new. This is what keeps an update from swallowing notes.
+    const isUpdate = Boolean(finalContent.update);
+    const confirmed = isUpdate ? [] : this.confirmedNoteEntries();
     const record: DocumentRecord = {
       schema: 1,
-      kind: content.kind,
-      title: content.title,
-      status: content.status,
-      date: content.date,
-      tags: content.tags,
-      ...(content.source ? { source: content.source } : {}),
-      conclusion: content.conclusion,
-      environment: content.environment,
-      steps: content.steps,
-      pitfalls: content.pitfalls,
-      record_paths: content.record_paths ?? [],
-      ...(content.conditions ? { conditions: content.conditions } : {}),
-      ...(content.evidence ? { evidence: content.evidence } : {}),
-      ...(content.verified_scope ? { verified_scope: content.verified_scope } : {}),
-      body: content.body ?? "",
+      kind: finalContent.kind,
+      title: finalContent.title,
+      ...(isUpdate && previousTitle && previousTitle !== finalContent.title ? { previous_title: previousTitle } : {}),
+      status: finalContent.status,
+      date: finalContent.date,
+      tags: finalContent.tags,
+      ...(finalContent.source ? { source: finalContent.source } : {}),
+      conclusion: finalContent.conclusion,
+      environment: finalContent.environment,
+      steps: finalContent.steps,
+      pitfalls: finalContent.pitfalls,
+      record_paths: finalContent.record_paths,
+      ...(finalContent.conditions ? { conditions: finalContent.conditions } : {}),
+      ...(finalContent.evidence ? { evidence: finalContent.evidence } : {}),
+      ...(finalContent.verified_scope ? { verified_scope: finalContent.verified_scope } : {}),
+      body: finalContent.body ?? "",
       gaps: gaps.map((gap) => ({ key: gap.key, label: gap.label })),
+      tier,
+      captured_at: capturedAt,
+      body_gaps: bodyGaps,
       ...(verdict.downgraded ? { status_downgraded: verdict.downgraded } : {}),
-      confirmed_notes_at_capture: this.confirmedNotes().length,
+      ...(isUpdate
+        ? {
+            ...(typeof updateRecord?.notes_at_capture === "number" ? { notes_at_capture: updateRecord.notes_at_capture } : {}),
+            ...(Array.isArray(updateRecord?.consumed_note_hashes)
+              ? { consumed_note_hashes: updateRecord.consumed_note_hashes }
+              : {}),
+            ...(typeof updateRecord?.confirmed_notes_at_capture === "number"
+              ? { confirmed_notes_at_capture: updateRecord.confirmed_notes_at_capture }
+              : {}),
+          }
+        : {
+            notes_at_capture: noteEntries,
+            consumed_note_hashes: [...new Set(confirmed.map((entry) => entry.hash))],
+            confirmed_notes_at_capture: confirmed.length,
+          }),
     };
+    this.assertRealInside(recordPathFor(target));
     writeAtomic(recordPathFor(target), `${JSON.stringify(record, null, 2)}\n`);
-    const index = this.rebuildIndex();
-    const nearDuplicate = this.nearDuplicate(content, this.relative(target));
+
+    const index = this.rebuildIndexUnlocked();
+    const nearDuplicate = this.nearDuplicate(finalContent, targetRelative);
     const relativeDirectory = this.relative(directory);
+    // Computed after the record is written: a new capture has just consumed
+    // these notes and must not report them as pending; an update did not, so
+    // it can still surface notes that arrived since the last new document.
+    const pendingNotes = this.pendingNotes();
     const clauses: string[] = [];
-    if (missing.length > 0) clauses.push(`未记录 ${missing.join("、")}`);
-    else if (gaps.length > 0) clauses.push(`未记录 ${gaps.map((gap) => gap.label).join("、")}`);
-    if (bodyGaps > 0) clauses.push(`正文还有 ${bodyGaps} 处 [补：]`);
-    if (verdict.downgraded) {
-      clauses.push(`状态已从 ${verdict.downgraded.from} 降为 ${verdict.downgraded.to}（${verdict.downgraded.reason === "no_evidence" ? "无证据" : "含待验证标记"}）`);
-    }
-    if (inherited.length > 0) clauses.push(`沿用 ${inherited.join("、")}`);
-    if (attachments.kept.length > 0) clauses.push(`保留旧附件 ${attachments.kept.join("、")}`);
-    if (attachments.trashed.length > 0) clauses.push(`已移入 .trash ${attachments.trashed.join("、")}`);
-    if (nearDuplicate) clauses.push(`可能是同题：${nearDuplicate.path}`);
     if (pendingNotes.count > 0) clauses.push(`还有 ${pendingNotes.count} 条已确认笔记未落成文档`);
+
     return {
-      path: this.relative(target),
-      kind: content.kind,
-      title: content.title,
-      status: content.status,
-      date: content.date,
-      tags: content.tags,
+      path: targetRelative,
+      kind: finalContent.kind,
+      title: finalContent.title,
+      status: finalContent.status,
+      date: finalContent.date,
+      tags: finalContent.tags,
       attachments: attachments.written.map((name) => `${relativeDirectory}/${name}`),
       ...(attachments.kept.length > 0 ? { attachments_kept: attachments.kept.map((name) => `${relativeDirectory}/${name}`) } : {}),
-      ...(attachments.trashed.length > 0 ? { attachments_trashed: attachments.trashed.map((name) => `${relativeDirectory}/${TRASH_DIR}/${name}`) } : {}),
+      ...(attachments.trashed.length > 0
+        ? { attachments_trashed: attachments.trashed.map((name) => `${relativeDirectory}/${TRASH_DIR}/${name}`) }
+        : {}),
       index: index.path,
       total: index.total,
-      updated: Boolean(content.update),
+      updated: Boolean(finalContent.update),
       ...(inherited.length > 0 ? { inherited } : {}),
+      ...(legacyUpdate ? { inherited_from: "markdown" } : {}),
       ...(nearDuplicate ? { near_duplicate: nearDuplicate } : {}),
       ...(pendingNotes.count > 0 ? { pending_notes: pendingNotes } : {}),
       ...(missing.length > 0 ? { missing } : {}),
@@ -999,77 +2044,150 @@ export class KnowledgeStore {
       ...(bodyGaps > 0 ? { body_gaps: bodyGaps } : {}),
       ...(verdict.downgraded ? { status_downgraded: verdict.downgraded } : {}),
       notes: this.notes(),
-      report: `沉淀：${KIND_LABELS[content.kind]} 1 篇（${content.status}），${index.path} 已更新，共 ${index.total} 篇${clauses.length > 0 ? `；${clauses.join("；")}` : ""}`,
     };
   }
+
+  // ----- notes -------------------------------------------------------------
 
   note(input: { label: CaptureLabel; content: string; topic?: string; session?: string }): Record<string, unknown> {
-    this.assertClean(input.content, "the note");
-    const relativePath = input.session
-      ? join("CAPTURE", `${stamp()}_${slugify(input.topic ?? "session")}_${input.session.replace(/[^\w-]+/g, "-")}.md`)
-      : CAPTURE_FILE;
-    const absolute = this.inside(relativePath);
-    mkdirSync(dirname(absolute), { recursive: true });
-    const fresh = !existsSync(absolute);
-    if (fresh) writeAtomic(absolute, `# 过程记录\n\n`);
-    appendFileSync(absolute, `- ${today()} [${input.label}] ${input.content.trim()}\n`);
-    const consumed = this.consumedNotes();
-    const sinceArchive = this.noteEntries().total - consumed;
-    return {
-      path: this.relative(absolute),
-      label: input.label,
-      appended: true,
-      created: fresh,
-      ...(sinceArchive >= 2
-        ? {
-            advice: `本次已记 ${sinceArchive} 条笔记还没有落成文档：把够格的结论用 capture_knowledge 归档（结论 + 环境即可），笔记是素材，不是文档`,
-          }
-        : {}),
-    };
+    return this.withLock(() => {
+      if (!(CAPTURE_LABELS as readonly string[]).includes(input.label)) {
+        throw new KnowledgeError("invalid_input", "label must be one of 事实, 已确认, 待验证, 坑.");
+      }
+      const content = singleLine(input.content);
+      if (!content) throw new KnowledgeError("invalid_input", "The note content must not be empty.");
+      const topic = input.topic !== undefined ? singleLine(input.topic) : undefined;
+      const session = input.session !== undefined ? singleLine(input.session) : undefined;
+      this.assertClean(content, "the note");
+      if (topic) this.assertClean(topic, "the note topic");
+      if (session) this.assertClean(session, "the note session");
+
+      // A session's notes live in one stable file: topic (or session) slug plus
+      // a session slug carrying a digest of the raw id, so non-ASCII or
+      // punctuation-only ids cannot collide; without a session everything goes
+      // to CAPTURE.md.
+      const relativePath = session
+        ? join(CAPTURE_DIR, `${slugify(topic || session)}_${sessionFileSlug(session)}.md`)
+        : CAPTURE_FILE;
+      const absolute = this.inside(relativePath);
+      mkdirSync(dirname(absolute), { recursive: true });
+      if (this.pathExists(absolute)) this.assertDocumentFile(absolute, relativePath);
+      const fresh = !existsSync(absolute);
+      if (fresh) writeAtomic(absolute, `# 过程记录\n\n`);
+      appendFileSync(absolute, `- ${today()} [${input.label}] ${content}\n`);
+      const sinceArchive = this.noteEntriesTotal() - this.lastNoteBaseline();
+      return {
+        path: this.relative(absolute),
+        label: input.label,
+        appended: true,
+        created: fresh,
+        ...(sinceArchive >= 2
+          ? {
+              advice: `本次已记 ${sinceArchive} 条记录还没有整理成文档，可把结论用 capture_knowledge 存下来（结论 + 环境即可）；笔记是素材，不是文档`,
+            }
+          : {}),
+      };
+    });
   }
 
-  search(input: { query: string; kind?: KnowledgeKind; status?: KnowledgeStatus; tag?: string; limit: number }): Record<string, unknown> {
-    const plan = prepareLexical(input.query);
+  // ----- search ------------------------------------------------------------
+
+  private searchableText(document: KnowledgeDocument): { title: string; tags: string; content: string; full: string } {
+    const title = document.title;
+    const tags = document.tags.join(" ");
+    const content = searchableContent(document.body);
+    return { title, tags, content, full: [title, tags, content].filter((part) => part.length > 0).join("\n") };
+  }
+
+  search(input: { query?: string; kind?: KnowledgeKind; status?: KnowledgeStatus; tag?: string; limit?: number }): Record<string, unknown> {
+    const query = (input.query ?? "").trim();
+    const limit = input.limit ?? 5;
     const documents = this.list();
-    const hits = documents
+    const filtered = documents
       .filter((document) => !input.kind || document.kind === input.kind)
       .filter((document) => !input.status || document.status === input.status)
-      .filter((document) => !input.tag || document.tags.some((tag) => tag.toLowerCase() === input.tag!.toLowerCase()))
+      .filter((document) => !input.tag || document.tags.some((tag) => tag.toLowerCase() === input.tag!.toLowerCase()));
+
+    if (!query) {
+      // Empty query enumerates the library (filtered by kind/status/tag),
+      // newest first, title as tie-break; limit does not hide documents.
+      const ordered = filtered
+        .slice()
+        .sort((a, b) => (a.date === b.date ? a.title.localeCompare(b.title) : b.date.localeCompare(a.date)));
+      const hits = ordered.map((document) => {
+        const text = this.searchableText(document);
+        return {
+          path: document.path,
+          kind: document.kind,
+          title: document.title,
+          status: document.status,
+          date: document.date,
+          tags: document.tags,
+          score: 0,
+          snippet: snippetOf(text.content, []),
+        };
+      });
+      return { root: this.root, query, total_documents: documents.length, total_hits: hits.length, hits };
+    }
+
+    const plan = prepareLexical(query);
+    // A query made only of a single CJK stop character (e.g. 的) has no valid
+    // token and must return nothing, rather than matching every Chinese document.
+    const tokens = plan.tokens.filter((token) => !(token.length === 1 && SINGLE_CJK_STOP.has(token)));
+    if (tokens.length === 0) {
+      return { root: this.root, query, total_documents: documents.length, total_hits: 0, hits: [] };
+    }
+    const matchers = tokens.map((token) => knowledgeMatcher(token));
+    const scored = filtered
       .map((document) => {
-        const title = document.title.toLowerCase();
-        const tags = document.tags.join(" ").toLowerCase();
-        const body = document.body.toLowerCase();
+        const text = this.searchableText(document);
+        const title = text.title.toLowerCase();
+        const tags = text.tags.toLowerCase();
+        const content = text.content.toLowerCase();
         let score = 0;
         let matched = 0;
-        for (const matcher of plan.matchers) {
+        for (const matcher of matchers) {
           let hit = false;
-          if (matcher.test(title)) { score += 10; hit = true; }
-          if (matcher.test(tags)) { score += 6; hit = true; }
-          if (matcher.test(body)) { score += 3; hit = true; }
+          if (matcher(title)) {
+            score += 10;
+            hit = true;
+          }
+          if (matcher(tags)) {
+            score += 6;
+            hit = true;
+          }
+          if (matcher(content)) {
+            score += 3;
+            hit = true;
+          }
           if (hit) matched += 1;
         }
-        if (plan.matchers.length > 0) score += Math.round((matched / plan.matchers.length) * 8);
-        return { document, score, matched };
+        if (matched > 0) score += Math.round((matched / matchers.length) * 8);
+        return { document, text, score };
       })
       .filter((entry) => entry.score > 0)
-      .sort((a, b) => (b.score === a.score ? b.document.date.localeCompare(a.document.date) : b.score - a.score))
-      .slice(0, input.limit);
-    return {
-      root: this.root,
-      query: input.query,
-      total_documents: documents.length,
-      hits: hits.map(({ document, score }) => ({
-        path: document.path,
-        kind: document.kind,
-        title: document.title,
-        status: document.status,
-        date: document.date,
-        tags: document.tags,
-        score,
-        snippet: snippetOf(document.body, plan.tokens),
-      })),
-    };
+      .sort(
+        (a, b) =>
+          b.score - a.score ||
+          statusRank(b.document.status) - statusRank(a.document.status) ||
+          b.document.date.localeCompare(a.document.date) ||
+          a.document.title.localeCompare(b.document.title),
+      );
+    const totalHits = scored.length;
+    const hits = scored.slice(0, limit).map(({ document, text, score }) => ({
+      path: document.path,
+      kind: document.kind,
+      title: document.title,
+      status: document.status,
+      date: document.date,
+      tags: document.tags,
+      score,
+      snippet: snippetOf(text.full, tokens),
+    }));
+    return { root: this.root, query, total_documents: documents.length, total_hits: totalHits, hits };
   }
+
+  // ----- read / remove / upload document -----------------------------------
 
   read(relativePath: string): Record<string, unknown> {
     const absolute = this.inside(relativePath);
@@ -1077,26 +2195,28 @@ export class KnowledgeStore {
     const parts = relative.split("/");
     if (isNotePath(parts)) {
       if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No notes at ${relativePath}.`);
+      this.assertDocumentFile(absolute, relativePath);
       const text = readFileSync(absolute, "utf8");
       const entries = text
-        .split("\n")
+        .split(/\r?\n/)
         .map((line) => /^- (\d{4}-\d{2}-\d{2}) \[([^\]]+)\] (.*)$/.exec(line))
         .filter((match): match is RegExpExecArray => match !== null)
         .map((match) => ({ date: match[1], label: match[2], content: match[3] }));
       return { path: relative, kind: "notes", body: text, entries, attachments: [] };
     }
-    if (parts.length !== 3 || parts[0] !== DOCS_DIR || !parts[2].endsWith(".md")) {
-      throw new KnowledgeError("invalid_input", "path must point at docs/<类型>/<file>.md");
-    }
+    this.documentKindOf(parts);
     if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No document at ${relativePath}.`);
+    this.assertDocumentFile(absolute, relativePath);
     const { meta, body } = parseFrontMatter(readFileSync(absolute, "utf8"));
     const stem = basename(absolute, ".md");
+    const attachmentDirectory = join(dirname(absolute), stem);
+    this.assertRealInside(attachmentDirectory);
     // The 附件 table is the only truth: a file on disk that the table does not
     // name is drift, and is reported as an orphan rather than shown as an
     // attachment. Dot entries such as .trash are neither.
     const table = parseAttachmentTable(body);
     const names = table.map((entry) => entry.name);
-    const orphanFiles = listAttachmentFiles(join(dirname(absolute), stem)).filter((name) => !names.includes(name));
+    const orphanFiles = this.listAttachmentFiles(attachmentDirectory).filter((name) => !names.includes(name));
     return { path: relative, front_matter: meta, body: body.trim(), attachments: table, orphan_files: orphanFiles };
   }
 
@@ -1105,6 +2225,7 @@ export class KnowledgeStore {
     path: string;
     kind: KnowledgeKind;
     title: string;
+    previous_title?: string;
     status: string;
     date?: string;
     tags: string[];
@@ -1120,49 +2241,105 @@ export class KnowledgeStore {
     record_paths?: string[];
     gaps?: Array<{ key: string; label: string }>;
     status_downgraded?: StatusDowngrade;
+    tier?: "thin" | "full";
+    body_gaps?: number;
+    captured_at?: string;
     attachments: Array<{ name: string; purpose: string; content: string }>;
   } {
     const absolute = this.inside(relativePath);
+    const relative = this.relative(absolute);
+    const parts = relative.split("/");
+    const kind = this.documentKindOf(parts);
     if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No document at ${relativePath}.`);
+    this.assertDocumentFile(absolute, relativePath);
     const text = readFileSync(absolute, "utf8");
     const { meta, body } = parseFrontMatter(text);
-    const kind = (KNOWLEDGE_KINDS as readonly string[]).includes(meta.kind) ? (meta.kind as KnowledgeKind) : "knowledge";
     const stem = basename(absolute, ".md");
     const attachmentDirectory = join(dirname(absolute), stem);
+    this.assertRealInside(attachmentDirectory);
     const main = splitAttachments(body).main;
     const attachments: Array<{ name: string; purpose: string; content: string }> = [];
     for (const entry of parseAttachmentTable(body)) {
+      if (!isValidAttachmentName(entry.name)) {
+        throw new KnowledgeError("invalid_input", "The attachment table names a file that is not a plain file name.");
+      }
       const file = join(attachmentDirectory, entry.name);
+      this.assertRealInside(file);
       if (!existsSync(file)) continue;
+      try {
+        if (!statSync(file).isFile()) continue;
+      } catch {
+        continue;
+      }
       attachments.push({ name: entry.name, purpose: entry.purpose, content: readFileSync(file, "utf8") });
     }
     // The record beside the document carries the fields the reader would
-    // otherwise have to re-parse out of headings. A document written by an older
-    // version has none, and then only the markdown is sent.
-    const record = readRecord(absolute);
+    // otherwise have to re-parse out of headings, and it is authoritative for
+    // the front matter fields. A document written by an older version has none,
+    // and then only the markdown is sent.
+    const record = this.safeReadRecord(absolute);
+    // A record written before 0.5.4 has no captured_at. Falling back to the
+    // document's mtime keeps preview hashes stable and equal to the payload
+    // the next upload sends; an update writes a fresh captured_at.
+    let fallbackCapturedAt: string | undefined;
+    try {
+      fallbackCapturedAt = statSync(absolute).mtime.toISOString();
+    } catch {
+      /* an unreadable stat leaves the timestamp to the uploader */
+    }
+    const capturedAt = record?.captured_at || fallbackCapturedAt;
+    if (!record) {
+      return {
+        path: relative,
+        kind,
+        title: meta.title || stem,
+        status: meta.status || "draft",
+        ...(meta.date ? { date: meta.date } : {}),
+        tags: parseTags(meta.tags),
+        ...(meta.source ? { source: meta.source } : {}),
+        body: main,
+        ...(capturedAt ? { captured_at: capturedAt } : {}),
+        attachments,
+      };
+    }
+    const tier: "thin" | "full" =
+      record.tier === "full" || record.tier === "thin"
+        ? record.tier
+        : record.body && record.body.trim().length > 0
+          ? "full"
+          : "thin";
+    const bodyGaps =
+      typeof record.body_gaps === "number" && Number.isFinite(record.body_gaps) && record.body_gaps >= 0
+        ? record.body_gaps
+        : bodyGapCount(record.body ?? "");
+    const title = record.title || meta.title || stem;
+    const status = isStatus(record.status) ? record.status : meta.status ?? "draft";
+    const date = record.date || meta.date;
+    const tags = Array.isArray(record.tags) ? record.tags : parseTags(meta.tags);
+    const source = record.source ?? meta.source;
     return {
-      path: this.relative(absolute),
+      path: relative,
       kind,
-      title: meta.title ?? stem,
-      status: meta.status ?? "draft",
-      ...(meta.date ? { date: meta.date } : {}),
-      tags: parseTags(meta.tags),
-      ...(meta.source ? { source: meta.source } : {}),
+      title,
+      ...(record.previous_title ? { previous_title: record.previous_title } : {}),
+      status,
+      ...(date ? { date } : {}),
+      tags,
+      ...(source ? { source } : {}),
       body: main,
-      ...(record
-        ? {
-            conclusion: record.conclusion,
-            environment: record.environment ?? [],
-            ...(record.conditions ? { conditions: record.conditions } : {}),
-            steps: record.steps ?? [],
-            ...(record.evidence ? { evidence: record.evidence } : {}),
-            pitfalls: record.pitfalls ?? [],
-            ...(record.verified_scope ? { verified_scope: record.verified_scope } : {}),
-            record_paths: record.record_paths ?? [],
-            gaps: record.gaps ?? [],
-            ...(record.status_downgraded ? { status_downgraded: record.status_downgraded } : {}),
-          }
-        : {}),
+      conclusion: record.conclusion,
+      environment: record.environment ?? [],
+      ...(record.conditions ? { conditions: record.conditions } : {}),
+      steps: record.steps ?? [],
+      ...(record.evidence ? { evidence: record.evidence } : {}),
+      pitfalls: record.pitfalls ?? [],
+      ...(record.verified_scope ? { verified_scope: record.verified_scope } : {}),
+      record_paths: record.record_paths ?? [],
+      gaps: record.gaps ?? [],
+      ...(record.status_downgraded ? { status_downgraded: record.status_downgraded } : {}),
+      tier,
+      body_gaps: bodyGaps,
+      ...(capturedAt ? { captured_at: capturedAt } : {}),
       attachments,
     };
   }
@@ -1188,37 +2365,34 @@ export class KnowledgeStore {
   }
 
   remove(relativePath: string): Record<string, unknown> {
-    const absolute = this.inside(relativePath);
-    const parts = this.relative(absolute).split("/");
-    if (isNotePath(parts)) {
-      throw new KnowledgeError("invalid_input", "CAPTURE notes are read-only: they cannot be removed.");
-    }
-    if (parts.length !== 3 || parts[0] !== DOCS_DIR || !parts[2].endsWith(".md")) {
-      throw new KnowledgeError("invalid_input", "path must point at docs/<类型>/<file>.md");
-    }
-    if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No document at ${relativePath}.`);
-    const removed = [this.relative(absolute)];
-    rmSync(absolute, { force: true });
-    this.deregister(absolute);
-    const attachmentDirectory = join(dirname(absolute), basename(absolute, ".md"));
-    if (existsSync(attachmentDirectory)) {
-      rmSync(attachmentDirectory, { recursive: true, force: true });
-      removed.push(this.relative(attachmentDirectory) + "/");
-    }
-    const index = this.rebuildIndex();
-    return { removed, index: index.path, total: index.total };
+    return this.withLock(() => {
+      const absolute = this.inside(relativePath);
+      const relative = this.relative(absolute);
+      const parts = relative.split("/");
+      if (isNotePath(parts)) {
+        throw new KnowledgeError("invalid_input", "CAPTURE notes are read-only: they cannot be removed.");
+      }
+      this.documentKindOf(parts);
+      if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No document at ${relativePath}.`);
+      this.assertDocumentFile(absolute, relativePath);
+      const attachmentDirectory = join(dirname(absolute), basename(absolute, ".md"));
+      this.assertRealInside(attachmentDirectory);
+      const removed = [relative];
+      rmSync(absolute, { force: true });
+      this.cache.delete(absolute);
+      if (this.pathExists(attachmentDirectory)) {
+        const stat = lstatSync(attachmentDirectory);
+        if (stat.isSymbolicLink()) {
+          // An internal symlink (escaping ones were refused above): drop the link only.
+          unlinkSync(attachmentDirectory);
+          removed.push(`${this.relative(attachmentDirectory)}/`);
+        } else if (stat.isDirectory()) {
+          rmSync(attachmentDirectory, { recursive: true, force: true });
+          removed.push(`${this.relative(attachmentDirectory)}/`);
+        }
+      }
+      const index = this.rebuildIndexUnlocked();
+      return { removed, index: index.path, total: index.total };
+    });
   }
-}
-
-function snippetOf(body: string, tokens: string[]): string {
-  const flat = body.replace(/\s+/g, " ").trim();
-  const lowered = flat.toLowerCase();
-  let at = -1;
-  for (const token of tokens) {
-    const found = lowered.indexOf(token);
-    if (found >= 0 && (at < 0 || found < at)) at = found;
-  }
-  if (at < 0) return flat.slice(0, SNIPPET_CHARS);
-  const start = Math.max(0, at - 60);
-  return `${start > 0 ? "…" : ""}${flat.slice(start, start + SNIPPET_CHARS)}${start + SNIPPET_CHARS < flat.length ? "…" : ""}`;
 }

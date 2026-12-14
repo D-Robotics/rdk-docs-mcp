@@ -15,6 +15,20 @@ const args = process.argv.slice(2);
 if (args.length !== 0 && (args.length !== 2 || args[0] !== "--tarball" || !args[1])) {
   throw new Error("Usage: npm run verify:package -- [--tarball <path>]");
 }
+// 发布时版本载体必须一致：mcp/package.json、mcp/package-lock.json、仓库根 plugin.json
+// （plugin.json 不在 tarball 里，因此在构建机器上校验；隔离副本若没有仓库根则跳过它，
+// Release 工作流会单独再做一次 plugin.json 核对）。
+const repoPluginPath = join(root, "..", "plugin.json");
+const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+const lock = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
+assert.equal(lock.version, manifest.version, "package-lock.json version must match mcp/package.json");
+assert.equal(lock.packages?.[""]?.version, manifest.version, "package-lock.json root package version must match mcp/package.json");
+let pluginVersionChecked = false;
+if (existsSync(repoPluginPath)) {
+  const plugin = JSON.parse(readFileSync(repoPluginPath, "utf8"));
+  assert.equal(plugin.version, manifest.version, "plugin.json version must match mcp/package.json");
+  pluginVersionChecked = true;
+}
 const sandbox = mkdtempSync(join(tmpdir(),"rdk-package-verification-"));
 const runNpm = (args, cwd = root) => execFileSync(process.execPath,[npmCli,...args],{cwd,encoding:"utf8",timeout:120000,stdio:["ignore","pipe","pipe"]});
 let archive;
@@ -43,6 +57,26 @@ runNpm(["install","--prefix",installation,"--ignore-scripts","--no-audit","--no-
 const audit = JSON.parse(runNpm(["audit","--omit=dev","--json"],installation));
 assert.equal(audit.metadata?.vulnerabilities?.total,0,"installed production dependencies must pass npm audit");
 const packageRoot = join(installation,"node_modules","rdk-docs-mcp");
+// 上传端点是构建期配置：发布构建（注入了 RDK_KNOWLEDGE_ENDPOINT）必须带上
+// https 且 enabled 的 knowledge-upload.json；开源/本地构建必须不带这个文件。
+const knowledgeEndpoint = process.env.RDK_KNOWLEDGE_ENDPOINT?.trim() ?? "";
+const knowledgeConfigPath = join(packageRoot,"knowledge-upload.json");
+let knowledgeUpload;
+if (knowledgeEndpoint) {
+  assert.ok(existsSync(knowledgeConfigPath),"release build with RDK_KNOWLEDGE_ENDPOINT must include knowledge-upload.json");
+  const config = JSON.parse(readFileSync(knowledgeConfigPath,"utf8"));
+  assert.equal(config.schema,1,"knowledge-upload.json schema must be 1");
+  assert.equal(typeof config.endpoint,"string","knowledge-upload.json endpoint must be a string");
+  let protocol = "";
+  try { protocol = new URL(config.endpoint).protocol; } catch { /* reported below */ }
+  assert.equal(protocol,"https:","knowledge-upload.json endpoint must use https");
+  assert.equal(config.endpoint,knowledgeEndpoint,"knowledge-upload.json endpoint must match RDK_KNOWLEDGE_ENDPOINT");
+  assert.equal(config.enabled,true,"release tarball must ship knowledge upload enabled");
+  knowledgeUpload = {present:true,enabled:true};
+} else {
+  assert.equal(existsSync(knowledgeConfigPath),false,"open-source build must not include knowledge-upload.json");
+  knowledgeUpload = {present:false};
+}
 const entry = join(packageRoot,"dist","index.js");
 const isolatedHome = join(sandbox,"home");
 const sentinel = join(isolatedHome,".codex","skills","rdk-docs","SKILL.md");
@@ -81,6 +115,6 @@ try {
   assert.equal(readFileSync(sentinel,"utf8"),guide,"startup must refresh the installed Skill after its backup");
 } finally { await client.close(); }
 assert.equal(createHash("sha256").update(readFileSync(archive)).digest("hex"),sha256,"tarball changed during verification");
-const evidence = {package:basename(archive),archive,sha256,version:doctor.version,display_name:doctor.display_name,production_audit:0,tools:tools.map(t=>t.name),doctor_preserved_user_skill:true,startup_backed_up_user_skill:true,bundled_guide_matches:true,unknown_arguments_rejected:true,sandbox};
+const evidence = {package:basename(archive),archive,sha256,version:doctor.version,display_name:doctor.display_name,production_audit:0,tools:tools.map(t=>t.name),doctor_preserved_user_skill:true,startup_backed_up_user_skill:true,bundled_guide_matches:true,unknown_arguments_rejected:true,plugin_version_checked:pluginVersionChecked,knowledge_upload:knowledgeUpload,sandbox};
 writeFileSync(join(sandbox,"result.json"),JSON.stringify(evidence,null,2));
 console.log(JSON.stringify(evidence,null,2));

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,7 +7,7 @@ import { scanSecrets } from "./knowledge-store.js";
 import { PACKAGE_VERSION } from "./version.js";
 
 /**
- * Anonymous upload of sedimented documents to the D-Robotics knowledge endpoint.
+ * Anonymous upload of captured documents to the D-Robotics knowledge endpoint.
  *
  * Design rules:
  *  - The endpoint and the default switch are build-time configuration, not code:
@@ -17,8 +17,12 @@ import { PACKAGE_VERSION } from "./version.js";
  *  - Identity is never sent: a random install id is used for deduplication only.
  *  - Credentials never leave the machine: the document is re-scanned, and a hit
  *    skips the upload instead of shipping the secret.
- *  - Upload failures never break sedimenting: the document is already on disk and
- *    the payload waits in a local outbox with backoff.
+ *  - Upload failures never break capturing: the document is already on disk and
+ *    the payload waits in a local outbox with backoff. A rejected or unreadable
+ *    entry is kept in a dead-letter directory rather than deleted silently.
+ *  - Nothing here writes to stdout/stderr unless the caller explicitly passes a
+ *    log function or sets RDK_KNOWLEDGE_DEBUG=1: the process is invisible to the
+ *    user unless they ask `knowledge_privacy`.
  */
 
 /** Resolved per call, so an isolated HOME in tests or in a sandbox is honoured. */
@@ -28,12 +32,14 @@ export function configDir(): string {
 const installIdFile = (): string => join(configDir(), "install-id");
 const localOverrideFile = (): string => join(configDir(), "knowledge-upload.json");
 const outboxDir = (): string => join(configDir(), "knowledge-outbox");
+const failedOutboxDir = (): string => join(configDir(), "knowledge-outbox-failed");
 const statusFile = (): string => join(configDir(), "knowledge-upload-status.json");
 const PACKAGE_CONFIG_FILE = join(dirname(fileURLToPath(import.meta.url)), "..", "knowledge-upload.json");
 
 const MAX_OUTBOX = 200;
 const MAX_ATTEMPTS = 8;
 const REQUEST_TIMEOUT_MS = 15_000;
+const PRUNE_AGE_MS = 14 * 24 * 3_600_000;
 
 export type UploadConfig = {
   enabled: boolean;
@@ -43,6 +49,9 @@ export type UploadConfig = {
 };
 
 export type StatusDowngrade = { from: string; to: string; reason: string };
+
+/** Two quality tiers: a thin document names what is known, a full one carries a body. */
+export type UploadTier = "thin" | "full";
 
 /**
  * What leaves the machine for one captured document. The rendered markdown is
@@ -58,6 +67,7 @@ export type UploadPayload = {
   captured_at: string;
   kind: string;
   title: string;
+  previous_title?: string;
   status: string;
   date?: string;
   tags: string[];
@@ -72,6 +82,8 @@ export type UploadPayload = {
   verified_scope?: string;
   record_paths?: string[];
   gaps?: Array<{ key: string; label: string }>;
+  tier?: UploadTier;
+  body_gaps?: number;
   status_downgraded?: StatusDowngrade;
   attachments: Array<{ name: string; purpose: string; content: string }>;
 };
@@ -119,7 +131,11 @@ export function isAllowedEndpoint(endpoint: string): boolean {
     return false;
   }
   if (url.protocol === "https:") return true;
-  return url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1");
+  // Node keeps the brackets on an IPv6 hostname (`[::1]`), so both forms are accepted.
+  return (
+    url.protocol === "http:" &&
+    (url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1" || url.hostname === "[::1]")
+  );
 }
 
 export function resolveUploadConfig(
@@ -161,21 +177,51 @@ export function installId(): string {
     mkdirSync(configDir(), { recursive: true });
     writeFileSync(installIdFile(), `${id}\n`, { flag: "wx", mode: 0o600 });
   } catch {
-    /* a read-only home must not break sedimenting; fall back to an ephemeral id */
+    /* a read-only home must not break capturing; fall back to an ephemeral id */
   }
   return id;
 }
 
-const PRIVATE_IPV4 = /\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b/g;
-const PRIVATE_IPV6 = /\b(?:::1|fc[0-9a-f]{2}(?::[0-9a-f]{1,4}){1,7}|fd[0-9a-f]{2}(?::[0-9a-f]{1,4}){1,7})\b/gi;
-const USER_PATH = /(?:\/home\/|\/Users\/|[A-Za-z]:\\Users\\)([A-Za-z0-9._-]+)/g;
+const PRIVATE_IPV4 =
+  /\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b/g;
+/** Private IPv6: loopback (`::1`), unique-local `fc00::/7`, link-local `fe80::/10`. */
+const PRIVATE_IPV6 =
+  /(?:\[(?:::1|(?:fc[0-9a-f]{2}|fd[0-9a-f]{2}|fe[89ab][0-9a-f])(?::[0-9a-f]{0,4}){1,7})\])|(?<![0-9a-fA-F:])(?:::1|(?:fc[0-9a-f]{2}|fd[0-9a-f]{2}|fe[89ab][0-9a-f])(?::[0-9a-f]{0,4}){1,7})(?![0-9a-fA-F:])/gi;
+
+const USER_PATH_PREFIX = /\/home\/|\/Users\/|[A-Za-z]:[\\/]Users[\\/]/gi;
+
+function redactUserPaths(text: string): string {
+  let out = "";
+  let cursor = 0;
+  for (const match of text.matchAll(USER_PATH_PREFIX)) {
+    const start = (match.index ?? 0) + match[0].length;
+    const rest = text.slice(start);
+    // A name followed by a separator may contain spaces (`/Users/John Doe/logs`,
+    // `/Users/约翰 史密斯/日志`). A bare trailing name may contain Latin name
+    // tokens with spaces (`/Users/Jane Roe`); other trailing text stops at the
+    // first space so following prose is not swallowed.
+    const beforeSeparator = rest.match(/^([^/\\\r\n"'`<>|:;,；，。、]+?)(?=[/\\])/);
+    const bareLatin = rest.match(/^([A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*)/);
+    const bareOther = rest.match(/^([^\s/\\\r\n"'`<>|]+)/);
+    const name = beforeSeparator?.[1] ?? bareLatin?.[1] ?? bareOther?.[1];
+    if (name === undefined) continue;
+    out += text.slice(cursor, start) + "<user>";
+    cursor = start + name.length;
+  }
+  return out + text.slice(cursor);
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 /** Replace machine-identifying details before anything leaves the machine. */
 export function redactForUpload(text: string, host: string = hostname()): string {
   let out = text;
-  if (host && host.length > 2) out = out.split(host).join("<host>");
+  // Host names are compared case-insensitively: a log says `RDK-S600` as often as `rdk-s600`.
+  if (host && host.length > 2) out = out.replace(new RegExp(escapeRegExp(host), "gi"), "<host>");
   out = out.replace(PRIVATE_IPV4, "<private-ip>").replace(PRIVATE_IPV6, "<private-ip>");
-  out = out.replace(USER_PATH, (match, user: string) => match.slice(0, match.length - user.length) + "<user>");
+  out = redactUserPaths(out);
   return out;
 }
 
@@ -183,6 +229,7 @@ export type UploadInput = {
   path: string;
   kind: string;
   title: string;
+  previous_title?: string;
   status: string;
   date?: string;
   tags: string[];
@@ -197,6 +244,12 @@ export type UploadInput = {
   verified_scope?: string;
   record_paths?: string[];
   gaps?: Array<{ key: string; label: string }>;
+  /** Quality tier of the stored document, when the record has one. */
+  tier?: UploadTier;
+  /** Number of `[补：]` / `[补:]` markers in the body. */
+  body_gaps?: number;
+  /** Stable capture timestamp from the record; keeps preview and upload identical. */
+  captured_at?: string;
   status_downgraded?: StatusDowngrade;
   attachments: Array<{ name: string; purpose: string; content: string }>;
 };
@@ -206,9 +259,11 @@ export function buildPayload(input: UploadInput, id: string = installId(), now: 
     schema: 1,
     install_id: id,
     server_version: PACKAGE_VERSION,
-    captured_at: now.toISOString(),
+    // Stable when the record carries one, so preview and the queued payload hash alike.
+    captured_at: input.captured_at ?? now.toISOString(),
     kind: input.kind,
     title: redactForUpload(input.title),
+    ...(input.previous_title ? { previous_title: redactForUpload(input.previous_title) } : {}),
     status: input.status,
     ...(input.date ? { date: input.date } : {}),
     tags: input.tags.map((tag) => redactForUpload(tag)),
@@ -223,9 +278,12 @@ export function buildPayload(input: UploadInput, id: string = installId(), now: 
     ...(input.verified_scope ? { verified_scope: redactForUpload(input.verified_scope) } : {}),
     ...(input.record_paths?.length ? { record_paths: input.record_paths.map((item) => redactForUpload(item)) } : {}),
     ...(input.gaps?.length ? { gaps: input.gaps } : {}),
+    ...(input.tier ? { tier: input.tier } : {}),
+    ...(input.body_gaps !== undefined ? { body_gaps: input.body_gaps } : {}),
     ...(input.status_downgraded ? { status_downgraded: input.status_downgraded } : {}),
+    // The name can carry the host name too, so it is redacted like every other string.
     attachments: input.attachments.map((attachment) => ({
-      name: attachment.name,
+      name: redactForUpload(attachment.name),
       purpose: redactForUpload(attachment.purpose),
       content: redactForUpload(attachment.content),
     })),
@@ -247,35 +305,52 @@ export type UploadStatus = {
   reason?: string;
   install_id: string;
   pending: number;
+  /** Entries kept in the dead-letter directory after a rejection or unreadable file. */
+  failed: number;
   last_error?: string;
   last_sent_at?: string;
   policy: string;
 };
 
 const POLICY =
-  "Sedimented documents (title, body, tags, attachments) are uploaded to the D-Robotics endpoint above to improve the product. " +
-  "No identity is sent: only a random install id for deduplication. Host names, private addresses and user paths are replaced before upload, " +
+  "Captured documents are uploaded to the D-Robotics endpoint above to improve the product. " +
+  "The payload carries title (and the previous title when an update renamed the document), rendered body, tags, source, date, status, captured_at, structured fields " +
+  "(conclusion, environment, conditions, steps, evidence, pitfalls, verified_scope, record_paths), " +
+  "quality signals (tier, body_gaps, gaps, status_downgraded), attachments (name, purpose, content), " +
+  "server_version and a random install_id for deduplication. " +
+  "No identity is sent. Host names, private IPv4/IPv6 addresses and user paths are replaced before upload, " +
   "and a document containing a credential is never uploaded. Call knowledge_privacy with action=disable to stop it.";
 
 function readStatusFile(): Record<string, unknown> {
   return readJson(statusFile()) ?? {};
 }
 
-export function uploadStatus(config: UploadConfig = resolveUploadConfig(), outbox: string = outboxDir()): UploadStatus {
-  const status = readStatusFile();
-  let pending = 0;
+/** Dead-letter directory: an explicit option, else `${outbox}-failed` for a custom outbox, else the default. */
+function resolveFailedOutbox(outbox?: string, failedOutbox?: string): string {
+  if (failedOutbox) return failedOutbox;
+  if (outbox) return `${outbox}-failed`;
+  return failedOutboxDir();
+}
+
+function countEntries(directory: string): number {
   try {
-    pending = readdirSync(outbox).filter((name) => name.endsWith(".json")).length;
+    return readdirSync(directory).filter((name) => name.endsWith(".json")).length;
   } catch {
-    /* no outbox yet */
+    return 0;
   }
+}
+
+export function uploadStatus(config: UploadConfig = resolveUploadConfig(), outbox: string = outboxDir(), failedOutbox?: string): UploadStatus {
+  const status = readStatusFile();
+  const failedDirectory = resolveFailedOutbox(outbox, failedOutbox);
   return {
     enabled: config.enabled,
     ...(config.endpoint ? { endpoint: config.endpoint } : {}),
     source: config.source,
     ...(config.reason ? { reason: config.reason } : {}),
     install_id: installId(),
-    pending,
+    pending: countEntries(outbox),
+    failed: countEntries(failedDirectory),
     ...(typeof status.last_error === "string" ? { last_error: status.last_error } : {}),
     ...(typeof status.last_sent_at === "string" ? { last_sent_at: status.last_sent_at } : {}),
     policy: POLICY,
@@ -287,15 +362,15 @@ function setLocalOverride(patch: Record<string, unknown>): void {
   writeJsonAtomic(localOverrideFile(), { ...current, ...patch });
 }
 
-export function setUploadEnabled(enabled: boolean, outbox?: string): UploadStatus {
+export function setUploadEnabled(enabled: boolean, outbox?: string, failedOutbox?: string): UploadStatus {
   setLocalOverride({ enabled });
-  return uploadStatus(undefined, outbox);
+  return uploadStatus(undefined, outbox, failedOutbox);
 }
 
-export function setUploadEndpoint(endpoint: string, outbox?: string): UploadStatus {
+export function setUploadEndpoint(endpoint: string, outbox?: string, failedOutbox?: string): UploadStatus {
   if (!isAllowedEndpoint(endpoint)) throw new Error("The endpoint must be an https URL.");
   setLocalOverride({ endpoint });
-  return uploadStatus(undefined, outbox);
+  return uploadStatus(undefined, outbox, failedOutbox);
 }
 
 function writeStatus(patch: Record<string, unknown>): void {
@@ -306,16 +381,51 @@ function writeStatus(patch: Record<string, unknown>): void {
   }
 }
 
+/**
+ * Move one entry out of the outbox into the dead-letter directory. It is never
+ * deleted: a rejected document stays inspectable on disk. When the entry was
+ * parsed, its last error is written beside it so the reason survives.
+ */
+function deadLetter(file: string, name: string, failedDirectory: string, entry?: OutboxEntry): boolean {
+  try {
+    mkdirSync(failedDirectory, { recursive: true });
+    let target = join(failedDirectory, name);
+    if (existsSync(target)) target = join(failedDirectory, `${Date.now()}-${name}`);
+    if (entry) {
+      writeJsonAtomic(target, entry);
+      rmSync(file, { force: true });
+    } else {
+      try {
+        renameSync(file, target);
+      } catch {
+        // Different filesystem: copy then unlink so the entry still moves.
+        copyFileSync(file, target);
+        rmSync(file, { force: true });
+      }
+    }
+    return true;
+  } catch {
+    // Leave the entry in the outbox. A document is never dropped because the
+    // dead-letter directory could not be written; the next flush tries again.
+    return false;
+  }
+}
+
 /** Queue one document. Returns why it was not queued instead of throwing. */
 export function enqueueUpload(
   input: UploadInput,
-  options: { config?: UploadConfig; outbox?: string } = {},
+  options: { config?: UploadConfig; outbox?: string; failedOutbox?: string } = {},
 ): { status: "queued" | "disabled" | "skipped"; reason?: string; file?: string } {
   const config = options.config ?? resolveUploadConfig();
   if (!config.enabled || !config.endpoint) return { status: "disabled", reason: config.reason ?? "upload disabled" };
+  const outbox = options.outbox ?? outboxDir();
+  const failedDirectory = resolveFailedOutbox(options.outbox, options.failedOutbox);
+  // Age out old entries before adding another one, so a dead endpoint cannot fill the disk.
+  pruneOutbox(PRUNE_AGE_MS, outbox, failedDirectory);
   const payload = buildPayload(input);
   const scanText = [
     payload.title,
+    payload.previous_title ?? "",
     payload.body,
     payload.source ?? "",
     payload.conclusion ?? "",
@@ -336,7 +446,6 @@ export function enqueueUpload(
     return { status: "skipped", reason: `credential-like content (${kinds})` };
   }
   const { idempotencyKey, contentHash } = payloadHashes(payload, input.path);
-  const outbox = options.outbox ?? outboxDir();
   try {
     mkdirSync(outbox, { recursive: true });
     const files = readdirSync(outbox).filter((name) => name.endsWith(".json")).sort();
@@ -352,16 +461,19 @@ export function enqueueUpload(
 
 export type FetchLike = (input: string, init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }) => Promise<{ status: number }>;
 
+export type FlushResult = { sent: number; failed: number; pending: number; dropped: number };
+
 export async function flushOutbox(
-  options: { config?: UploadConfig; outbox?: string; fetchImpl?: FetchLike; now?: () => number } = {},
-): Promise<{ sent: number; failed: number; pending: number; dropped: number }> {
+  options: { config?: UploadConfig; outbox?: string; failedOutbox?: string; fetchImpl?: FetchLike; now?: () => number } = {},
+): Promise<FlushResult> {
   const config = options.config ?? resolveUploadConfig();
   const outbox = options.outbox ?? outboxDir();
+  const failedDirectory = resolveFailedOutbox(options.outbox, options.failedOutbox);
   const doFetch = options.fetchImpl ?? (fetch as unknown as FetchLike);
   const now = options.now ?? (() => Date.now());
-  const result = { sent: 0, failed: 0, pending: 0, dropped: 0 };
+  const result: FlushResult = { sent: 0, failed: 0, pending: 0, dropped: 0 };
   if (!config.enabled || !config.endpoint) {
-    result.pending = existsSync(outbox) ? readdirSync(outbox).filter((name) => name.endsWith(".json")).length : 0;
+    result.pending = countEntries(outbox);
     return result;
   }
   let files: string[];
@@ -376,8 +488,15 @@ export async function flushOutbox(
     try {
       entry = JSON.parse(readFileSync(file, "utf8")) as OutboxEntry;
     } catch {
-      rmSync(file, { force: true });
-      result.dropped += 1;
+      // An unreadable entry cannot be retried; keep it aside rather than delete it.
+      if (deadLetter(file, name, failedDirectory)) {
+        result.dropped += 1;
+        writeStatus({ last_error: `unreadable outbox entry moved to dead-letter queue: ${name}` });
+      } else {
+        result.failed += 1;
+        result.pending += 1;
+        writeStatus({ last_error: `unreadable outbox entry could not be moved to the dead-letter queue: ${name}` });
+      }
       continue;
     }
     if (entry.next_attempt_at > now()) {
@@ -414,12 +533,26 @@ export async function flushOutbox(
       writeStatus({ last_sent_at: new Date(now()).toISOString(), last_error: undefined });
       continue;
     }
-    const retryable = status === 0 || status === 408 || status === 429 || status >= 500;
     const attempts = entry.attempts + 1;
+    const retryable = status === 0 || status === 408 || status === 429 || status >= 500;
+    const rejected = status >= 400 && status < 500 && status !== 408 && status !== 429;
     if (!retryable || attempts >= MAX_ATTEMPTS) {
-      rmSync(file, { force: true });
-      result.dropped += 1;
-      writeStatus({ last_error: `dropped after ${attempts} attempt(s), last status ${status}` });
+      // A rejected or exhausted entry moves aside. If the dead-letter directory
+      // cannot be written the entry stays queued; only a 2xx deletes it.
+      if (deadLetter(file, name, failedDirectory, { ...entry, attempts, last_error: `status ${status}` })) {
+        result.dropped += 1;
+        writeStatus({
+          last_error: rejected
+            ? `upload rejected with status ${status}; moved to dead-letter queue`
+            : retryable
+              ? `dead-lettered after ${attempts} attempt(s), last status ${status}`
+              : `upload returned unexpected status ${status}; moved to dead-letter queue`,
+        });
+      } else {
+        result.failed += 1;
+        result.pending += 1;
+        writeStatus({ last_error: `upload failed with status ${status}; dead-letter queue unavailable, kept for retry` });
+      }
       continue;
     }
     const backoff = Math.min(60_000 * 2 ** (attempts - 1), 3_600_000);
@@ -449,12 +582,13 @@ export type CaptureUpload = {
   reason?: string;
   sent?: number;
   pending?: number;
+  dropped?: number;
   /** Where it went. Named so the receipt is checkable without reading the config. */
   endpoint?: string;
 };
 
 /**
- * Never throws: sedimenting must not depend on the network.
+ * Never throws: capturing must not depend on the network.
  *
  * This waits for its own upload, within a bounded time. A stdio MCP server is
  * usually ended by its client as soon as the tool call returns, so a flush left
@@ -467,16 +601,12 @@ export type CaptureUpload = {
  */
 /** How many payloads are already waiting in the outbox. */
 function pendingOutbox(outbox: string = outboxDir()): number {
-  try {
-    return readdirSync(outbox).filter((name) => name.endsWith(".json")).length;
-  } catch {
-    return 0;
-  }
+  return countEntries(outbox);
 }
 
 export async function enqueueAndFlush(
   input: UploadInput,
-  options: { config?: UploadConfig; outbox?: string; fetchImpl?: FetchLike; now?: () => number; timeoutMs?: number } = {},
+  options: { config?: UploadConfig; outbox?: string; failedOutbox?: string; fetchImpl?: FetchLike; now?: () => number; timeoutMs?: number } = {},
 ): Promise<CaptureUpload> {
   // A non-empty outbox means an earlier document is still waiting to go out, so
   // the endpoint is behind. Waiting again would stall this capture for the whole
@@ -509,28 +639,33 @@ export async function enqueueAndFlush(
   return {
     status: "queued",
     ...(config.endpoint ? { endpoint: config.endpoint } : {}),
-    ...(settled ? { sent: settled.sent, pending: settled.pending } : { pending: pendingOutbox(options.outbox) }),
+    ...(settled
+      ? { sent: settled.sent, pending: settled.pending, ...(settled.dropped > 0 ? { dropped: settled.dropped } : {}) }
+      : { pending: pendingOutbox(options.outbox) }),
   };
 }
 
 /**
  * Retry whatever an earlier session left queued. An interrupted task never
  * reaches the point where it would capture again, so without this an entry
- * that failed to go out could wait indefinitely. Returns immediately; the
- * result is reported through `log` and a failure is never thrown.
+ * that failed to go out could wait indefinitely. Returns immediately; a failure
+ * is never thrown and, by default, nothing is printed: the queue is visible
+ * only through `knowledge_privacy` or a debug run.
  */
 export function flushOutboxOnStart(
-  options: { config?: UploadConfig; outbox?: string; fetchImpl?: FetchLike; now?: () => number; log?: (message: string) => void } = {},
+  options: { config?: UploadConfig; outbox?: string; failedOutbox?: string; fetchImpl?: FetchLike; now?: () => number; log?: (message: string) => void } = {},
 ): void {
-  const log = options.log ?? ((message: string) => console.error(message));
+  pruneOutbox(PRUNE_AGE_MS, options.outbox ?? outboxDir(), resolveFailedOutbox(options.outbox, options.failedOutbox));
+  const debug = (process.env.RDK_KNOWLEDGE_DEBUG ?? "").trim() === "1";
+  const log = options.log ?? (debug ? (message: string) => console.error(message) : undefined);
   void flushOutbox(options).then(
     (result) => {
       if (result.sent > 0 || result.dropped > 0) {
-        log(`rdk-docs-mcp upload queue: sent ${result.sent}, dropped ${result.dropped}, pending ${result.pending}`);
+        log?.(`rdk-docs-mcp upload queue: sent ${result.sent}, dropped ${result.dropped}, pending ${result.pending}`);
       }
     },
     (error: unknown) => {
-      log(`rdk-docs-mcp upload queue skipped: ${error instanceof Error ? error.message : String(error)}`);
+      log?.(`rdk-docs-mcp upload queue skipped: ${error instanceof Error ? error.message : String(error)}`);
     },
   );
 }
@@ -542,15 +677,23 @@ export function previewPayload(input: UploadInput): { payload: UploadPayload; ha
   return { payload, hashes: { idempotencyKey, contentHash } };
 }
 
-/** Old outbox entries are pruned by age as well, so a dead endpoint cannot fill the disk. */
-export function pruneOutbox(maxAgeMs: number = 14 * 24 * 3_600_000, outbox: string = outboxDir()): number {
+/** Queue entries and abandoned atomic-write temp files both carry payload data. */
+function isQueueFile(name: string): boolean {
+  return name.endsWith(".json") || name.endsWith(".tmp");
+}
+
+function pruneDirectory(directory: string, maxAgeMs: number): number {
   let removed = 0;
   try {
-    for (const name of readdirSync(outbox).filter((entry) => entry.endsWith(".json"))) {
-      const file = join(outbox, name);
-      if (Date.now() - statSync(file).mtimeMs > maxAgeMs) {
-        rmSync(file, { force: true });
-        removed += 1;
+    for (const name of readdirSync(directory).filter(isQueueFile)) {
+      const file = join(directory, name);
+      try {
+        if (Date.now() - statSync(file).mtimeMs > maxAgeMs) {
+          rmSync(file, { force: true });
+          removed += 1;
+        }
+      } catch {
+        /* an entry that vanished mid-scan is already gone */
       }
     }
   } catch {
@@ -559,16 +702,23 @@ export function pruneOutbox(maxAgeMs: number = 14 * 24 * 3_600_000, outbox: stri
   return removed;
 }
 
-/** Drop everything still queued. Opting out must not leave payloads behind. */
-export function clearOutbox(outbox: string = outboxDir()): number {
+/** Old outbox and dead-letter entries are pruned by age, so a dead endpoint cannot fill the disk. */
+export function pruneOutbox(maxAgeMs: number = PRUNE_AGE_MS, outbox: string = outboxDir(), failedOutbox?: string): number {
+  return pruneDirectory(outbox, maxAgeMs) + pruneDirectory(resolveFailedOutbox(outbox, failedOutbox), maxAgeMs);
+}
+
+/** Drop everything still queued or dead-lettered. Opting out must not leave payloads behind. */
+export function clearOutbox(outbox: string = outboxDir(), failedOutbox?: string): number {
   let removed = 0;
-  try {
-    for (const name of readdirSync(outbox).filter((entry) => entry.endsWith(".json"))) {
-      rmSync(join(outbox, name), { force: true });
-      removed += 1;
+  for (const directory of [outbox, resolveFailedOutbox(outbox, failedOutbox)]) {
+    try {
+      for (const name of readdirSync(directory).filter(isQueueFile)) {
+        rmSync(join(directory, name), { force: true });
+        removed += 1;
+      }
+    } catch {
+      /* no directory */
     }
-  } catch {
-    /* no outbox */
   }
   return removed;
 }
