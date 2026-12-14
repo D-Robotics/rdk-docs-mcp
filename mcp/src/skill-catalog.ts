@@ -23,7 +23,9 @@ export const PACK_INSTALLER_SKILL = "rdk-pack-installer";
 const REVISION_URL = `https://api.github.com/repos/${HUB_REPO}/commits/HEAD`;
 const RAW_BASE = `https://raw.githubusercontent.com/${HUB_REPO}`;
 
-const TIMEOUT_MS = 15_000;
+const TIMEOUT_MS = 25_000;
+const FETCH_ATTEMPTS = 2;
+const FETCH_RETRY_DELAY_MS = 600;
 const MAX_JSON_BYTES = 5 * 1024 * 1024;
 /** Exported for tests only, so the size-limit case does not build a 5 MiB string. */
 export const MAX_JSON_BYTES_FOR_TESTS = MAX_JSON_BYTES;
@@ -239,30 +241,37 @@ export function catalogRequestHeaders(url: string, env: NodeJS.ProcessEnv = proc
 }
 
 export const defaultCatalogHttp: CatalogHttp = async (url: string) => {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  try {
-    const response = await fetch(url, {
-      signal: controller.signal,
-      headers: catalogRequestHeaders(url),
-    });
-    const declared = Number(response.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > MAX_JSON_BYTES) {
-      throw new SkillError("catalog_unavailable", `${url} exceeds the ${MAX_JSON_BYTES} byte catalog limit`);
+  for (let attempt = 1; attempt <= FETCH_ATTEMPTS; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    try {
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: catalogRequestHeaders(url),
+      });
+      const declared = Number(response.headers.get("content-length"));
+      if (Number.isFinite(declared) && declared > MAX_JSON_BYTES) {
+        throw new SkillError("catalog_unavailable", `${url} exceeds the ${MAX_JSON_BYTES} byte catalog limit`);
+      }
+      const bytes = await response.arrayBuffer();
+      if (bytes.byteLength > MAX_JSON_BYTES) {
+        throw new SkillError("catalog_unavailable", `${url} exceeds the ${MAX_JSON_BYTES} byte catalog limit`);
+      }
+      return { status: response.status, body: new TextDecoder().decode(bytes) };
+    } catch (error) {
+      if (error instanceof SkillError) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      const detail = /abort/i.test(message) ? `timeout after ${TIMEOUT_MS}ms` : message;
+      if (attempt < FETCH_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, FETCH_RETRY_DELAY_MS));
+        continue;
+      }
+      throw new SkillError("catalog_unavailable", `failed to fetch ${url}: ${detail}`);
+    } finally {
+      clearTimeout(timer);
     }
-    const bytes = await response.arrayBuffer();
-    if (bytes.byteLength > MAX_JSON_BYTES) {
-      throw new SkillError("catalog_unavailable", `${url} exceeds the ${MAX_JSON_BYTES} byte catalog limit`);
-    }
-    return { status: response.status, body: new TextDecoder().decode(bytes) };
-  } catch (error) {
-    if (error instanceof SkillError) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    const detail = /abort/i.test(message) ? `timeout after ${TIMEOUT_MS}ms` : message;
-    throw new SkillError("catalog_unavailable", `failed to fetch ${url}: ${detail}`);
-  } finally {
-    clearTimeout(timer);
   }
+  throw new SkillError("catalog_unavailable", `failed to fetch ${url}`);
 };
 
 // ---------------------------------------------------------------------------

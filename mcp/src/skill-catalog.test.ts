@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { searchSkills } from "./skill-service.js";
 import {
   MAX_JSON_BYTES_FOR_TESTS,
@@ -9,6 +9,7 @@ import {
   SKILL_INDEX_PATH,
   SkillError,
   catalogRequestHeaders,
+  defaultCatalogHttp,
   defaultPackBoardFamilies,
   loadSkillCatalog,
   packBoardFamilies,
@@ -579,5 +580,24 @@ describe("GitHub API authentication for the Skill catalog", () => {
     expect(raw.Authorization).toBeUndefined();
     const anonymous = catalogRequestHeaders("https://api.github.com/repos/D-Robotics/rdk-skills/commits/HEAD", {});
     expect(anonymous.Authorization).toBeUndefined();
+  });
+});
+
+
+describe("Skill catalog transport retry", () => {
+  it("retries one stale connection before failing", async () => {
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("socket hang up");
+      return new Response(JSON.stringify({ sha: "a".repeat(40) }), { status: 200, headers: { "content-length": "52" } });
+    });
+    try {
+      const result = await defaultCatalogHttp("https://api.github.com/repos/D-Robotics/rdk-skills/commits/HEAD");
+      expect(result.status).toBe(200);
+      expect(calls).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
