@@ -30,6 +30,7 @@
  *   INDEX_MIN_RATIO   记录数相对基线的下限比例（默认 0.8，仅 Docusaurus）
  *   INDEX_AGE_DAYS    索引绝对年龄上限，超过只记警告（默认 45）
  *   GITHUB_TOKEN      查仓库最近文档提交用；本地没有则 warn，CI 没有则 fail
+ *   HEALTH_GITHUB_TOKEN  可选，能读取私有文档仓库的 PAT；未配置时私有仓库只 warn
  *   HEALTH_REPORT_FILE / HEALTH_FAILS_FILE  报告与失败清单的输出路径（CI 用）
  * 有 fail 时退出码为 1，供 CI 告警；脚本异常时写清「失败清单未产出」并以 1 退出。
  */

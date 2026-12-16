@@ -28,12 +28,14 @@ export const SOURCES = {
   "audio-kit": { repo: "accessories_audio_kit_doc", path: "docs" },
   "rdk-studio": { repo: "rdk_studio_doc", path: "docs" },
   xburn: { repo: "xburn_doc", path: "docs" },
-  "oe-s": { repo: "oe_s_doc", path: "j6/docs", builtWithSite: true },
-  "oe-llm-s100": { repo: "oe_llm_s100p_doc", path: "j6/docs", builtWithSite: true },
-  // 只在打 tag 时发布，main 上的改动未发版属预期，只把原本 ok 的行降为警告。
-  "oe-llm-s600": { repo: "oe_llm_s600_doc", path: "j6/docs", builtWithSite: true, releasedByTag: true },
-  "oe-x5": { repo: "oe_x5_doc", path: "x5/cn", builtWithSite: true },
-  "oe-x3": { repo: "oe_x3_doc", path: "xj3/cn", builtWithSite: true },
+  "oe-s": { repo: "oe_s_doc", private: true, path: "j6/docs", builtWithSite: true },
+  "oe-llm-s100": { repo: "oe_llm_s100p_doc", private: true, path: "j6/docs", builtWithSite: true },
+  // oe_* 是私有仓库：Actions 内置 GITHUB_TOKEN 只覆盖本仓库，读不到它们；
+  // 配置 HEALTH_GITHUB_TOKEN 后可读；读不到时标 warn，不把工作流判红。
+  // oe-llm-s600 只在打 tag 时发布，main 上的改动未发版属预期，只把原本 ok 的行降为警告。
+  "oe-llm-s600": { repo: "oe_llm_s600_doc", private: true, path: "j6/docs", builtWithSite: true, releasedByTag: true },
+  "oe-x5": { repo: "oe_x5_doc", private: true, path: "x5/cn", builtWithSite: true },
+  "oe-x3": { repo: "oe_x3_doc", private: true, path: "xj3/cn", builtWithSite: true },
   // 文档源是 Sphinx 构建后的静态 HTML（D-Robotics/sdk_doc 的 html/）；
   // 索引 last-modified 与最后改动 html/ 的提交做比对。
   "x5-sdk": { repo: "sdk_doc", path: "html" },
@@ -118,6 +120,9 @@ export async function fetchDocCommit(source, { token = "", fetchImpl = fetch, ti
   });
   // GitHub returns 409 for an empty or unavailable repository; both cannot be compared.
   if (res.status === 409) return { state: "empty" };
+  // A token scoped to this repository sees another private repository as 404.
+  // That is a token-scope limit, not a broken check; report a warning so CI stays usable.
+  if (res.status === 404 && source.private) return { state: "private-unavailable" };
   if (!res.ok) throw new Error(`GitHub API ${res.status}`);
   const list = await res.json();
   if (!Array.isArray(list) || list.length === 0) return { state: "empty" };
@@ -147,6 +152,8 @@ export async function fetchDocCommit(source, { token = "", fetchImpl = fetch, ti
  *     由构建决定，包内快照记录数不可比）。
  *   - 无 Last-Modified、无 token、GitHub API 失败、仓库无文档提交都属于「无法
  *     完成判定」：本地 warn，CI（ci: true）fail，绝不静默放过。
+ *   - 标记 private 的文档源在 token 无权限（GitHub 返回 404）时只 warn，提示
+ *     配置 HEALTH_GITHUB_TOKEN，不把整条 CI 判红。
  *   - 显式 noSource 的手册备注「未配置来源仓库，仅检查索引」并至少 warn。
  *   - 索引绝对年龄超限只记 warn（即使 CI 也不算故障）。
  *   - 构建期抓正文的手册（如 rdk-ultra）优先读包内快照；快照年龄超过 manifest
@@ -240,6 +247,10 @@ export function evaluateManual(obs, options = {}) {
     degrade("未配置 GITHUB_TOKEN，跳过文档提交比对");
   } else if (docState === "skipped-no-source") {
     warnAtLeast(source.note ?? "未配置来源仓库，仅检查索引");
+  } else if (docState === "private-unavailable") {
+    warnAtLeast(
+      `私有仓库 ${source.repo ?? "?"}，当前 token 无读取权限，跳过文档提交比对（可配置 HEALTH_GITHUB_TOKEN）`,
+    );
   } else if (docState === "error") {
     degrade(`文档提交查询失败：${obs.docError ?? "未知错误"}`);
   } else {

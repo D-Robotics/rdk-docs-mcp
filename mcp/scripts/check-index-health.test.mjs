@@ -427,6 +427,31 @@ test("fetchDocCommit：409 与空列表都返回 empty", async () => {
   );
 });
 
+test("fetchDocCommit：私有仓库无权限的 404 返回 private-unavailable，公开仓库仍抛错", async () => {
+  const notFound = async () => ({ ok: false, status: 404, json: async () => ({}) });
+  assert.deepEqual(
+    await fetchDocCommit({ repo: "oe_s_doc", path: "j6/docs", private: true }, { token: "t", fetchImpl: notFound }),
+    { state: "private-unavailable" },
+  );
+  await assert.rejects(
+    () => fetchDocCommit(okSource, { token: "t", fetchImpl: notFound }),
+    /GitHub API 404/,
+  );
+});
+
+test("私有仓库无权限只 warn（CI 也不变红），已有 fail 保持 fail", () => {
+  const source = { repo: "oe_s_doc", path: "j6/docs", private: true };
+  for (const ci of [false, true]) {
+    const row = evaluate(baseObs({ id: "oe-s", source, docState: "private-unavailable", commit: null }), { ci });
+    assert.equal(row.status, "warn", `ci=${ci}`);
+    assert.match(row.notes.join("；"), /私有仓库 oe_s_doc.*HEALTH_GITHUB_TOKEN/);
+  }
+  const failed = evaluate(
+    baseObs({ id: "oe-s", source, docState: "private-unavailable", commit: null, live: 0 }),
+  );
+  assert.equal(failed.status, "fail");
+});
+
 test("fetchDocCommit：成功时解析 SHA/时间并带 token 请求文档路径", async () => {
   const calls = [];
   const fetchImpl = async (url, init) => {

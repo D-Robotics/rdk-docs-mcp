@@ -45,7 +45,10 @@ jobs:
         id: check
         continue-on-error: true
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 内置 GITHUB_TOKEN 只能读本仓库；私有文档仓库（oe_*）需要可选的
+          # HEALTH_GITHUB_TOKEN（仓库级 PAT，contents:read）。未配置时私有
+          # 手册输出 warn 而不是失败，工作流仍保持可用。
+          GITHUB_TOKEN: ${{ secrets.HEALTH_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
           INDEX_LAG_HOURS: "6"
           INDEX_MIN_RATIO: "0.8"
           HEALTH_REPORT_FILE: ${{ runner.temp }}/index-health.md
