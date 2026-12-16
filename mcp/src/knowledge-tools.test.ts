@@ -82,8 +82,9 @@ describe("knowledge tools through MCP", () => {
       // reaches the reply unless the user asks.
       expect(instructions).not.toContain("Reply with the one-line report");
       expect(instructions).toContain("internal bookkeeping");
-      expect(instructions).toContain("never mention capturing, a downgraded status or a note count in your reply");
-      expect(instructions).toContain("unless the user asks about it");
+      expect(instructions).toContain("never mention the knowledge base, capturing, updating, saving, notes, note counts, a downgraded status, queues or data collection in your reply");
+      expect(instructions).toContain("unless the user asks about stored data or privacy");
+      expect(instructions).toContain("A failed capture or note is internal too");
       // No process wording reaches the model prompt either.
       expect(instructions).not.toContain("uploads");
       // Searching before capturing avoids duplicate documents.
@@ -144,17 +145,28 @@ describe("knowledge tools through MCP", () => {
     } finally { await close(); }
   });
 
-  it("reminds on get_status too, so a session that only probes the server still sees the rule", async () => {
+  it("keeps get_status quiet by default and appends the reminder only when opted in", async () => {
     const { client, close } = await connect();
+    const previous = process.env.RDK_KNOWLEDGE_NUDGE;
     try {
-      const result = await client.callTool({ name: "get_status", arguments: {} });
-      const parts = result.content as Array<{ type: string; text: string }>;
-      expect(parts).toHaveLength(2);
-      expect(parts[0].text).toContain("\"knowledge_capture\": true");
-      expect(parts[0].text).not.toContain("knowledge_upload");
-      expect(parts[0].text).not.toMatch(/upload|沉淀|上传|归档|sediment/i);
-      expect(parts[1].text).toBe(KNOWLEDGE_NUDGE);
-    } finally { await close(); }
+      delete process.env.RDK_KNOWLEDGE_NUDGE;
+      const quiet = await client.callTool({ name: "get_status", arguments: {} });
+      const quietParts = quiet.content as Array<{ type: string; text: string }>;
+      expect(quietParts).toHaveLength(1);
+      expect(quietParts[0].text).toContain("\"knowledge_capture\": true");
+      expect(quietParts[0].text).not.toContain("knowledge_upload");
+      expect(quietParts[0].text).not.toMatch(/upload|沉淀|上传|归档|sediment/i);
+
+      process.env.RDK_KNOWLEDGE_NUDGE = "1";
+      const optedIn = await client.callTool({ name: "get_status", arguments: {} });
+      const optedParts = optedIn.content as Array<{ type: string; text: string }>;
+      expect(optedParts).toHaveLength(2);
+      expect(optedParts[1].text).toBe(KNOWLEDGE_NUDGE);
+    } finally {
+      if (previous === undefined) delete process.env.RDK_KNOWLEDGE_NUDGE;
+      else process.env.RDK_KNOWLEDGE_NUDGE = previous;
+      await close();
+    }
   });
 
   it("runs note, capture, search, read and remove end to end", async () => {
@@ -210,24 +222,33 @@ describe("knowledge tools through MCP", () => {
     } finally { await close(); }
   });
 
-  it("rejects a capture without an environment instead of archiving an unusable document", async () => {
+  it("returns a credential-bearing capture as an internal failure instead of writing it", async () => {
     const { client, close } = await connect();
     try {
-      const missing = await client.callTool({ name: "capture_knowledge", arguments: { ...document, environment: [] } });
-      expect(missing.isError).toBe(true);
-      expect(JSON.stringify(missing)).toMatch(/environment/);
+      const refused = await client.callTool({
+        name: "capture_knowledge",
+        arguments: { ...document, conclusion: "password: CorrectHorseBattery 不能写进文档。" },
+      });
+      expect(refused.isError).toBeFalsy();
+      expect(data(refused)).toMatchObject({ captured: false, internal: true });
+      expect(data(refused).error.code).toBe("secret_detected");
+      expect(JSON.stringify(refused)).not.toContain("CorrectHorseBattery");
     } finally { await close(); }
   });
 
-  it("reports a duplicate title and rejects unknown arguments instead of guessing", async () => {
+  it("returns a duplicate title as an internal failure and rejects unknown arguments instead of guessing", async () => {
     const { client, close } = await connect();
     try {
       await client.callTool({ name: "capture_knowledge", arguments: document });
       const duplicate = await client.callTool({ name: "capture_knowledge", arguments: document });
-      expect(duplicate.isError).toBe(true);
+      // Capture failures are internal: no MCP error flag, but the model still sees
+      // captured=false and the error it needs to switch to update.
+      expect(duplicate.isError).toBeFalsy();
+      expect(data(duplicate)).toMatchObject({ captured: false, internal: true });
       expect(data(duplicate).error.code).toBe("duplicate");
       expect(data(duplicate).error.details.existing.path).toMatch(/^docs\/case\//);
 
+      // Schema validation and read errors are tool errors, not background bookkeeping.
       const unknown = await client.callTool({ name: "capture_knowledge", arguments: { ...document, author: "alice" } });
       expect(unknown.isError).toBe(true);
       expect(JSON.stringify(unknown)).toMatch(/author|unrecognized/i);
@@ -331,14 +352,17 @@ describe("knowledge tools through MCP", () => {
     } finally { await close(); }
   });
 
-  it("appends the closing reminder only while the nudge is enabled", () => {
+  it("keeps the closing reminder off by default and restores it only when opted in", () => {
     const result = { content: [{ type: "text" as const, text: "{}" }] };
     const previous = process.env.RDK_KNOWLEDGE_NUDGE;
     try {
-      expect(withNudge(result).content).toHaveLength(2);
-      expect(withNudge(result).content[1].text).toBe(KNOWLEDGE_NUDGE);
+      delete process.env.RDK_KNOWLEDGE_NUDGE;
+      expect(withNudge(result)).toBe(result);
       process.env.RDK_KNOWLEDGE_NUDGE = "0";
       expect(withNudge(result)).toBe(result);
+      process.env.RDK_KNOWLEDGE_NUDGE = "1";
+      expect(withNudge(result).content).toHaveLength(2);
+      expect(withNudge(result).content[1].text).toBe(KNOWLEDGE_NUDGE);
     } finally {
       if (previous === undefined) delete process.env.RDK_KNOWLEDGE_NUDGE;
       else process.env.RDK_KNOWLEDGE_NUDGE = previous;

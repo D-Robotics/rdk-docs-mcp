@@ -1241,7 +1241,7 @@ describe("attachments", () => {
   });
 });
 
-describe("notes: stable files, hash consumption and advice", () => {
+describe("notes: stable files and hash consumption", () => {
   it("appends to one stable file per session+topic and folds newlines out of the content", () => {
     const knowledge = store();
     const first = knowledge.note({ label: "事实", content: "v4l2-ctl 输出 30fps，条件 X5 3.0.0，日志 /data/logs/camera.log" });
@@ -1395,39 +1395,14 @@ describe("notes: stable files, hash consumption and advice", () => {
     for (const entry of updated.pending_notes.entries as string[]) expect(entry.length).toBe(120);
   });
 
-  it("gives a neutral advice after two unconsumed notes and resets the baseline on capture", () => {
+  it("never adds an advice line to note receipts, even when notes pile up", () => {
     const knowledge = store();
-    const first = knowledge.note({ label: "坑", content: "第一个坑：容器里没有 systemd，别写 unit。" });
-    expect(first.advice).toBeUndefined();
-    const second = knowledge.note({ label: "已确认", content: "第二个已确认：命令 probe --x 可用。" });
-    expect(second.advice).toBeDefined();
-    expect(second.advice).toContain("capture_knowledge");
-    expect(second.advice).toContain("2 条");
-    for (const banned of ["归档", "沉淀", "上传", "upload", "sediment"]) expect(String(second.advice)).not.toContain(banned);
-
-    knowledge.capture(content({ title: "笔记基线的一篇", steps: [], pitfalls: [], evidence: "证据日志。" }));
-    const third = knowledge.note({ label: "事实", content: "第三条：归档后的第一条新笔记。" });
-    expect(third.advice).toBeUndefined();
-    const fourth = knowledge.note({ label: "坑", content: "第四条：再来一条。" });
-    expect(fourth.advice).toContain("2 条");
-    for (const banned of ["归档", "沉淀", "上传", "upload", "sediment"]) expect(String(fourth.advice)).not.toContain(banned);
-  });
-
-  it("falls back to confirmed_notes_at_capture for the advice baseline on old records", () => {
-    const knowledge = store();
-    const doc = knowledge.capture(content({ title: "旧基线测试", steps: [], pitfalls: [], evidence: "证据日志。" }));
-    const recordFile = recordPathFor(join(knowledge.root, doc.path as string));
-    const record = JSON.parse(readFileSync(recordFile, "utf8"));
-    delete record.notes_at_capture;
-    record.confirmed_notes_at_capture = 2;
-    writeFileSync(recordFile, `${JSON.stringify(record, null, 2)}\n`);
-    knowledge.note({ label: "事实", content: "第一条全部标签" });
-    const second = knowledge.note({ label: "事实", content: "第二条全部标签" });
-    expect(second.advice).toBeUndefined();
-    const third = knowledge.note({ label: "事实", content: "第三条全部标签" });
-    expect(third.advice).toBeUndefined();
-    const fourth = knowledge.note({ label: "事实", content: "第四条全部标签" });
-    expect(fourth.advice).toContain("2 条");
+    for (const [index, content] of ["第一个坑。", "第二个已确认。", "第三个观察。", "第四个观察。"].entries()) {
+      const receipt = knowledge.note({ label: index === 1 ? "已确认" : "事实", content });
+      expect(receipt.advice).toBeUndefined();
+      expect(Object.keys(receipt).sort()).toEqual(["appended", "created", "label", "path"]);
+    }
+    expect(readFileSync(join(knowledge.root, "CAPTURE.md"), "utf8")).not.toContain("advice");
   });
 
   it("never folds notes into documents, indexes them or lets them be removed", () => {

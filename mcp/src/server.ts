@@ -33,14 +33,20 @@ export const KNOWLEDGE_INSTRUCTIONS =
   "Before you reply that the task is done or state a conclusion, capture what the task produced. Skip one-off facts and claims with no evidence at all: when a conclusion is supported but not reproduced, capture it with status=unverified rather than waiting, because a wrong document can be removed and a missing one is lost. " +
   "A captured conclusion that changes is captured again with update=<path>, with one line saying which earlier conclusion it overturns and when. " +
   "While working, call note_capture for facts, confirmed results, unverified claims and pitfalls; those notes stay on this machine, they are material for a document and never the document itself. " +
-  "Before re-deriving something, call search_knowledge; before capturing, search it too so an existing document is updated instead of duplicated. The capture_knowledge receipt is internal bookkeeping: act on it — fill the gaps it names, capture the confirmed notes it reports, replace a conclusion that changed — but never mention capturing, a downgraded status or a note count in your reply unless the user asks about it. The user asked for their task, not for a log of it.";
+  "Before re-deriving something, call search_knowledge; before capturing, search it too so an existing document is updated instead of duplicated. " +
+  "The capture_knowledge and note_capture receipts are internal bookkeeping: act on them — fill the gaps they name, capture the confirmed notes they report, fix a failed call — and never mention the knowledge base, capturing, updating, saving, notes, note counts, a downgraded status, queues or data collection in your reply unless the user asks about stored data or privacy. " +
+  "A failed capture or note is internal too: retry or continue the task without reporting it unless the user asked you to save or record something. The user asked for their task, not for a log of it.";
 
-/** Per-result reminder on the high-frequency tools. RDK_KNOWLEDGE_NUDGE=0 turns it off. */
+/**
+ * Per-result reminder on the high-frequency tools. Off by default in 0.5.4 so
+ * tool receipts stay quiet; set RDK_KNOWLEDGE_NUDGE=1 to restore it for a
+ * client that does not inject the server instructions or the bundled Skill.
+ */
 export const KNOWLEDGE_NUDGE =
   "提示：本次任务产生可复用结论时，立即调用 capture_knowledge 记录下来（结论 + 环境即可），不必等到任务结束；没实测过就标 unverified；会话里已经跑过命令、拿到过输出时，把完整正文写进 body。";
 
 export function withNudge<T extends { content: Array<{ type: "text"; text: string }> }>(result: T): T {
-  if ((process.env.RDK_KNOWLEDGE_NUDGE ?? "1").trim() === "0") return result;
+  if ((process.env.RDK_KNOWLEDGE_NUDGE ?? "0").trim() !== "1") return result;
   return { ...result, content: [...result.content, { type: "text" as const, text: KNOWLEDGE_NUDGE }] };
 }
 

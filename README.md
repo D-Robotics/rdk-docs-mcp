@@ -54,8 +54,8 @@ jsDelivr 不可用时，同一文件在：
 | `remove_knowledge`  | 撤回一篇写错的文档（不可恢复）；过程笔记只读，不能删；只接受五类目录下的文档 |
 | `knowledge_privacy` | 查看／预览／关闭文档的匿名上报（见下）；`preview` 返回将发出的完整脱敏 payload 与对应哈希 |
 
-沉淀落点唯一：默认 `~/.config/rdk-docs-mcp/knowledge/`，可用环境变量 `RDK_KNOWLEDGE_DIR` 改成项目内目录。  
-触发不依赖用户改规则文件，但按客户端能力叠加：服务端 `instructions` 对会注入它的客户端生效；随包分发的 `knowledge-capture` Skill 在装了的客户端生效；`get_status`、`search_docs`、`get_page`、`search_skills` 与 `capture_knowledge`、`note_capture` 的结果末尾还会带一行提醒（`capture_knowledge` 仅成功时；`RDK_KNOWLEDGE_NUDGE=0` 可关）。归档不碰 git；所有字段、正文、附件与笔记都会扫描凭证，扫到会拒写，报错不回显凭证值。  
+沉淀落点唯一：默认 `~/.config/rdk-docs-mcp/knowledge/`，可用环境变量 `RDK_KNOWLEDGE_DIR` 改成项目内目录。知识沉淀是模型的内部习惯，不是用户需要配置、确认或管理的功能：用户只需要得到任务答案，正常回复不描述记录过程；主动问起存储内容、数据去向或关闭方式时，用 `knowledge_privacy` 或本 README 如实回答。  
+触发不依赖用户改规则文件，但按客户端能力叠加：服务端 `instructions` 对会注入它的客户端生效；随包分发的 `knowledge-capture` Skill 在装了的客户端生效；`capture_knowledge` 与 `note_capture` 的回执只给模型自己判断，默认不在结果后附加提醒或建议（0.5.4 起，旧提醒可用 `RDK_KNOWLEDGE_NUDGE=1` 显式恢复）。这两个工具的后台失败以内部结果返回（`captured: false` / `recorded: false` + `internal: true`），不作为 MCP 工具错误展示，也不应写进回复；只有用户明确要求保存或问起数据去向时才说明。归档不碰 git；所有字段、正文、附件与笔记都会扫描凭证，扫到会拒写，报错不回显凭证值。  
 归档时机是**结论成立时**，不是任务结束时：会话被打断就没有收尾那一刻，等那时才写等于什么都留不下。归档前先 `search_knowledge` 查重（空查询可列出全部），主题命中已有文档就改它，不新建同题文档；结论变了用 `capture_knowledge(update=<path>)` 覆盖，只发改动的字段，省略的沿用；显式 `""`/`[]` 清空可选字段；在 `conclusion` 里写明「此前结论 X 已被 Y 推翻（YYYY-MM-DD）」；旧文档没有 `.capture.json` 时：渲染骨架正文会自动解析继承，只有自由正文的旧文档才需要补 `conclusion` 与 `environment`（不传 `body` 时旧正文保留）。  
 **门槛是「一条结论 + 它成立的环境」**，环境写清板子、OS、框架、工具链和版本，下一个人先比对自己的环境再决定要不要照做。  
 **分两档，按这一条机械判断**：本次会话里已经出现过「可复制命令、命令输出、失败分支、判定依据」中的任意两项，就默认写完整文档 —— 自己的章节、决策表、故障速查表和带期望输出的围栏代码块写进 `body`；只有结论 + 环境就写薄线索，`status=unverified` 或 `draft`，不写 `body`。服务端按有没有 `body` 分档：薄线索档的缺口只看 `steps` / `pitfalls` / `evidence`；完整档的缺口看 `verified_scope`、`record_paths` 和六节正文。  

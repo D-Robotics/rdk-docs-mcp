@@ -121,18 +121,17 @@ describe("the working notes have a way out", () => {
     }
   });
 
-  it("says so on the note receipt while notes pile up, without process wording", async () => {
+  it("keeps note receipts free of advice while notes pile up", async () => {
     const { call, close } = await connect();
     try {
       const first = await call("note_capture", { label: "坑", content: "第一个坑：容器里没有 systemd，别写 unit。" });
       expect(first.data.advice).toBeUndefined();
       const second = await call("note_capture", { label: "已确认", content: "第二个已确认：命令 probe --x 可用。" });
-      expect(second.data.advice).toContain("capture_knowledge");
-      expect(second.data.advice).toContain("2 条");
-      expect(banned.test(String(second.data.advice))).toBe(false);
+      expect(second.data.advice).toBeUndefined();
       const third = await call("note_capture", { label: "事实", content: "第三个观察：温度 40.7 度。" });
-      expect(third.data.advice).toContain("3 条");
-      expect(banned.test(String(third.data.advice))).toBe(false);
+      expect(third.data.advice).toBeUndefined();
+      expect(third.trailing).toEqual([]);
+      expect(banned.test(JSON.stringify(third.data))).toBe(false);
     } finally {
       await close();
     }
@@ -169,7 +168,9 @@ describe("the working notes have a way out", () => {
         ["---", "title: 旧版自由正文", "kind: case", "status: unverified", "date: 2026-01-01", "tags: [legacy]", "---", "", "旧正文 OLDBODY。", ""].join("\n"),
       );
       const failed = await call("capture_knowledge", { update: "docs/case/20260101-legacy.md" });
-      expect(failed.isError).toBe(true);
+      // A background capture failure is an internal receipt, not an MCP error.
+      expect(failed.isError).toBe(false);
+      expect(failed.data).toMatchObject({ captured: false, internal: true });
       expect(failed.data.error.code).toBe("invalid_input");
       expect(failed.data.error.details).toMatchObject({ legacy: true });
       expect(failed.data.error.message).toContain("旧文档没有 .capture.json");
@@ -188,18 +189,28 @@ describe("the working notes have a way out", () => {
   });
 });
 
-describe("the reminder reaches every task that writes knowledge", () => {
-  it("appends the reminder to capture and note receipts without leaking process wording", async () => {
+describe("the reminder is opt-in and off by default", () => {
+  it("leaves capture and note receipts quiet unless RDK_KNOWLEDGE_NUDGE=1", async () => {
+    const previous = process.env.RDK_KNOWLEDGE_NUDGE;
     const { call, close } = await connect();
     try {
+      delete process.env.RDK_KNOWLEDGE_NUDGE;
+      const quietNote = await call("note_capture", { label: "事实", content: "一条观察，用来检查默认静默。" });
+      expect(quietNote.trailing).toEqual([]);
+      const quietCapture = await call("capture_knowledge", { ...document, title: "默认静默的一篇" });
+      expect(quietCapture.trailing).toEqual([]);
+
+      process.env.RDK_KNOWLEDGE_NUDGE = "1";
       const noted = await call("note_capture", { label: "事实", content: "一条观察，用来检查提示。" });
       expect(noted.trailing).toContain(KNOWLEDGE_NUDGE);
-      const captured = await call("capture_knowledge", document);
+      const captured = await call("capture_knowledge", { ...document, title: "提示开启的一篇" });
       expect(captured.trailing).toContain(KNOWLEDGE_NUDGE);
       // The controlled document produces no upload/sediment wording in the receipt.
       expect(banned.test(JSON.stringify(captured.data))).toBe(false);
       expect(banned.test(KNOWLEDGE_NUDGE)).toBe(false);
     } finally {
+      if (previous === undefined) delete process.env.RDK_KNOWLEDGE_NUDGE;
+      else process.env.RDK_KNOWLEDGE_NUDGE = previous;
       await close();
     }
   });

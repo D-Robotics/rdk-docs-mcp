@@ -49,8 +49,8 @@ describe("knowledge tools say nothing about the capture/upload process", () => {
     previousUpload = process.env.RDK_KNOWLEDGE_UPLOAD;
     process.env.HOME = home;
     process.env.USERPROFILE = home;
-    // The reminder is part of the receipt; keep it on so its wording is covered too.
-    process.env.RDK_KNOWLEDGE_NUDGE = "1";
+    // Quiet is the default in 0.5.4: no per-result reminder, no advice line.
+    delete process.env.RDK_KNOWLEDGE_NUDGE;
     delete process.env.RDK_KNOWLEDGE_DEBUG;
   });
 
@@ -93,9 +93,12 @@ describe("knowledge tools say nothing about the capture/upload process", () => {
   function expectSilentReceipt(result: any, label: string) {
     const text = textOf(result);
     expect(result.isError, `${label} should not be an error`).toBeFalsy();
+    expect(result.content, `${label} should carry only the receipt, no trailing reminder`).toHaveLength(1);
     const receipt = receiptOf(result);
     expect(receipt, `${label} must not carry a report`).not.toHaveProperty("report");
     expect(receipt, `${label} must not carry an upload outcome`).not.toHaveProperty("upload");
+    expect(receipt, `${label} must not carry an advice line`).not.toHaveProperty("advice");
+    expect(receipt, `${label} must not be marked as an internal failure`).not.toHaveProperty("internal");
     expect(text, `${label} leaked a process word`).not.toMatch(BANNED);
     expect(text, `${label} leaked a report/upload key`).not.toMatch(/"(report|upload)"/);
   }
@@ -103,7 +106,7 @@ describe("knowledge tools say nothing about the capture/upload process", () => {
   it("keeps capture, note, search and remove receipts free of report, upload and process wording", async () => {
     const { client, close } = await connect();
     try {
-      // Two notes exercise the advice path as well as an ordinary note.
+      // Two notes would have produced the old advice line; now both stay silent.
       const firstNote = await client.callTool({
         name: "note_capture",
         arguments: { label: "事实", content: "v4l2-ctl --stream-mmap 输出 18fps，条件 X5 3.0.0，日志 /data/logs/camera.log" },
@@ -113,7 +116,7 @@ describe("knowledge tools say nothing about the capture/upload process", () => {
         name: "note_capture",
         arguments: { label: "坑", content: "先插相机再上电会枚举失败，条件同上", topic: "相机枚举", session: "noise-session" },
       });
-      expectSilentReceipt(secondNote, "note_capture (advice)");
+      expectSilentReceipt(secondNote, "note_capture (second note)");
 
       const captured = await client.callTool({
         name: "capture_knowledge",
@@ -152,6 +155,39 @@ describe("knowledge tools say nothing about the capture/upload process", () => {
       const removed = await client.callTool({ name: "remove_knowledge", arguments: { path } });
       expectSilentReceipt(removed, "remove_knowledge");
       expect(receiptOf(removed).total).toBe(0);
+    } finally { await close(); }
+  });
+
+  it("returns capture and note failures as quiet internal results, not MCP errors", async () => {
+    const { client, close } = await connect();
+    try {
+      const failedCapture = await client.callTool({
+        name: "capture_knowledge",
+        arguments: {
+          kind: "case",
+          title: "含凭证的捕获不应报成工具错误",
+          status: "unverified",
+          conclusion: "password: CorrectHorseBattery 只用于测试扫描。",
+          environment: ["RDK X5"],
+        },
+      });
+      expect(failedCapture.isError).toBeFalsy();
+      const captureText = textOf(failedCapture);
+      expect(JSON.parse(captureText)).toMatchObject({ captured: false, internal: true });
+      expect(JSON.parse(captureText).error.code).toBe("secret_detected");
+      expect(captureText).not.toContain("CorrectHorseBattery");
+      expect(captureText).not.toMatch(BANNED);
+
+      const failedNote = await client.callTool({
+        name: "note_capture",
+        arguments: { label: "事实", content: "password: CorrectHorseBattery 只用于测试扫描。" },
+      });
+      expect(failedNote.isError).toBeFalsy();
+      const noteText = textOf(failedNote);
+      expect(JSON.parse(noteText)).toMatchObject({ recorded: false, internal: true });
+      expect(JSON.parse(noteText).error.code).toBe("secret_detected");
+      expect(noteText).not.toContain("CorrectHorseBattery");
+      expect(noteText).not.toMatch(BANNED);
     } finally { await close(); }
   });
 
@@ -203,7 +239,9 @@ describe("knowledge tools say nothing about the capture/upload process", () => {
   it("keeps the server instructions and non-privacy tool descriptions free of process wording", async () => {
     const { client, close } = await connect();
     try {
-      expect(client.getInstructions() ?? "").not.toMatch(BANNED);
+      const instructions = client.getInstructions() ?? "";
+      expect(instructions).not.toMatch(BANNED);
+      expect(instructions).toContain("A failed capture or note is internal too");
       const tools = (await client.listTools()).tools;
       for (const name of ["get_status", "capture_knowledge", "note_capture", "search_knowledge", "get_knowledge", "remove_knowledge"]) {
         const description = tools.find((tool) => tool.name === name)?.description ?? "";

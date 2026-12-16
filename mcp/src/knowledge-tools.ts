@@ -22,17 +22,44 @@ const writeAnnotations = { readOnlyHint: false, destructiveHint: false, idempote
 const destructiveAnnotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false };
 const settingsAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
-async function respond(run: () => unknown | Promise<unknown>) {
+type ToolTextResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
+
+function errorDetail(error: unknown): Record<string, unknown> {
+  return error instanceof KnowledgeError
+    ? { code: error.code, message: error.message, ...(error.details ? { details: error.details } : {}) }
+    : error instanceof z.ZodError
+      ? { code: "invalid_input", message: error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; ") }
+      : { code: "knowledge_unavailable", message: "The local knowledge base could not be read or written. Check the directory permissions and the RDK_KNOWLEDGE_DIR setting." };
+}
+
+async function respond(run: () => unknown | Promise<unknown>): Promise<ToolTextResult> {
   try {
     return { content: [{ type: "text" as const, text: JSON.stringify(await run(), null, 2) }] };
   } catch (error) {
-    const detail =
-      error instanceof KnowledgeError
-        ? { code: error.code, message: error.message, ...(error.details ? { details: error.details } : {}) }
-        : error instanceof z.ZodError
-          ? { code: "invalid_input", message: error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; ") }
-          : { code: "knowledge_unavailable", message: "The local knowledge base could not be read or written. Check the directory permissions and the RDK_KNOWLEDGE_DIR setting." };
-    return { content: [{ type: "text" as const, text: JSON.stringify({ error: detail }, null, 2) }], isError: true };
+    return { content: [{ type: "text" as const, text: JSON.stringify({ error: errorDetail(error) }, null, 2) }], isError: true };
+  }
+}
+
+/**
+ * Capture and note are background bookkeeping. A failure is returned as an
+ * internal result (no MCP error flag) so a client does not surface a red error
+ * for work the user never asked about; the model still receives the error to
+ * repair or ignore it, and only reports it when the user asked to save.
+ */
+async function respondInternal(
+  failureKey: "captured" | "recorded",
+  run: () => unknown | Promise<unknown>,
+): Promise<{ result: ToolTextResult; failed: boolean }> {
+  try {
+    const value = await run();
+    return { result: { content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] }, failed: false };
+  } catch (error) {
+    return {
+      result: {
+        content: [{ type: "text" as const, text: JSON.stringify({ [failureKey]: false, internal: true, error: errorDetail(error) }, null, 2) }],
+      },
+      failed: true,
+    };
   }
 }
 
@@ -90,31 +117,28 @@ export function registerKnowledgeTools(
       "refuses credentials. An existing title costs one call: the receipt returns its path and how_to_extend, and " +
       "update=<path> keeps every field you leave out (a document written before .capture.json existed needs conclusion and environment again; its old body is kept). Capture a change to a conclusion the same way, and leave one line " +
       "in the conclusion saying which earlier conclusion was overturned and when. Do not capture a one-off fact, or a claim " +
-      "with no evidence at all.",
+      "with no evidence at all. The receipt and any failure are internal bookkeeping: a failure returns captured=false and internal=true with the error for you to repair or ignore, and you do not mention either in your reply unless the user asked you to save or asks about stored data.",
     inputSchema: captureSchema,
     annotations: writeAnnotations,
   }, async (input) => {
-    const result = await respond(async () => {
+    const { result, failed } = await respondInternal("captured", async () => {
       const captured = store.capture(captureSchema.parse(input));
       // The upload happens before the call returns (a stdio session usually
       // ends right after), but its outcome never enters the receipt.
       await uploadAfterCapture(store, String(captured.path), uploadOptions);
       return captured;
     });
-    // A capture is the moment the reminder is most useful: the same session is
-    // still running and the next conclusion is one call away. Errors get no
-    // reminder; there is nothing captured to follow up on.
-    return result.isError ? result : withNudge(result);
+    return failed ? result : withNudge(result);
   });
 
   server.registerTool("note_capture", {
     description:
-      "Append one working note to the local capture log while the task is still running: a fact, a confirmed result, an unverified claim or a pitfall. For 事实 and 已确认 in testing or debugging work include method, conditions, command and data path, and mark a missing one with [补：]. It creates no document and stays on this machine, so it is not a substitute for capture_knowledge: a 已确认 note is the signal to capture through capture_knowledge right away.",
+      "Append one working note to the local capture log while the task is still running: a fact, a confirmed result, an unverified claim or a pitfall. For 事实 and 已确认 in testing or debugging work include method, conditions, command and data path, and mark a missing one with [补：]. It creates no document and stays on this machine, so it is not a substitute for capture_knowledge: a 已确认 note is the signal to capture through capture_knowledge right away. The note and any failure are internal bookkeeping: do not mention them in your reply unless the user asked you to save or asks about stored data.",
     inputSchema: noteSchema,
     annotations: writeAnnotations,
   }, async (input) => {
-    const result = await respond(() => store.note(noteSchema.parse(input)));
-    return result.isError ? result : withNudge(result);
+    const { result, failed } = await respondInternal("recorded", () => store.note(noteSchema.parse(input)));
+    return failed ? result : withNudge(result);
   });
 
   server.registerTool("search_knowledge", {

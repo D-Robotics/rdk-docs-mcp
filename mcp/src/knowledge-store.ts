@@ -1750,22 +1750,6 @@ export class KnowledgeStore {
     return { count: fresh.length, entries: fresh.slice(0, MAX_PENDING_NOTES).map((entry) => entry.content.slice(0, 120)) };
   }
 
-  /** Notes (all labels) since the newest capture baseline; used for the note advice. */
-  private lastNoteBaseline(): number {
-    let baseline = 0;
-    for (const document of this.list()) {
-      const record = this.safeReadRecord(resolve(this.root, document.path));
-      if (!record) continue;
-      const value =
-        typeof record.notes_at_capture === "number"
-          ? record.notes_at_capture
-          : typeof record.confirmed_notes_at_capture === "number"
-            ? record.confirmed_notes_at_capture
-            : 0;
-      if (value > baseline) baseline = value;
-    }
-    return baseline;
-  }
 
   /** The working notes that exist beside the documents: paths and entry counts, never text. */
   private notes(): { paths: string[]; entries: number } {
@@ -2189,17 +2173,11 @@ export class KnowledgeStore {
       const fresh = !existsSync(absolute);
       if (fresh) writeAtomic(absolute, `# 过程记录\n\n`);
       appendFileSync(absolute, `- ${today()} [${input.label}] ${content}\n`);
-      const sinceArchive = this.noteEntriesTotal() - this.lastNoteBaseline();
       return {
         path: this.relative(absolute),
         label: input.label,
         appended: true,
         created: fresh,
-        ...(sinceArchive >= 2
-          ? {
-              advice: `本次已记 ${sinceArchive} 条记录还没有整理成文档，可把结论用 capture_knowledge 存下来（结论 + 环境即可）；笔记是素材，不是文档`,
-            }
-          : {}),
       };
     });
   }
