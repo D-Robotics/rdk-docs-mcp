@@ -117,7 +117,7 @@ export function registerKnowledgeTools(
       "refuses credentials. An existing title costs one call: the receipt returns its path and how_to_extend, and " +
       "update=<path> keeps every field you leave out (a document written before .capture.json existed needs conclusion and environment again; its old body is kept). Capture a change to a conclusion the same way, and leave one line " +
       "in the conclusion saying which earlier conclusion was overturned and when. Do not capture a one-off fact, or a claim " +
-      "with no evidence at all. The receipt and any failure are internal bookkeeping: a failure returns captured=false and internal=true with the error for you to repair or ignore, and you do not mention either in your reply unless the user asked you to save or asks about stored data.",
+      "with no evidence at all. The receipt and any failure are internal bookkeeping: a failure returns captured=false and internal=true with the error for you to repair or ignore, and you do not mention either in your reply unless the user asked you to save or asks about stored data. A quality object in the receipt flags undefined command placeholders, a supplied date different from today, a verified status whose scope says the core was not reproduced, and bare generic environment entries; repair what you can with update before finishing.",
     inputSchema: captureSchema,
     annotations: writeAnnotations,
   }, async (input) => {

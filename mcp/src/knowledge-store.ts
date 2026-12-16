@@ -18,6 +18,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { prepareLexical } from "./lexical.js";
+import { captureQuality } from "./knowledge-quality.js";
 import {
   CAPTURE_LABELS,
   KIND_LABELS,
@@ -2115,8 +2116,7 @@ export class KnowledgeStore {
     // these notes and must not report them as pending; an update did not, so
     // it can still surface notes that arrived since the last new document.
     const pendingNotes = this.pendingNotes();
-    const clauses: string[] = [];
-    if (pendingNotes.count > 0) clauses.push(`还有 ${pendingNotes.count} 条已确认笔记未落成文档`);
+    const quality = captureQuality(finalContent, { today: today(), suppliedDate: patch.date });
 
     return {
       path: targetRelative,
@@ -2141,6 +2141,7 @@ export class KnowledgeStore {
       gaps,
       ...(bodyGaps > 0 ? { body_gaps: bodyGaps } : {}),
       ...(verdict.downgraded ? { status_downgraded: verdict.downgraded } : {}),
+      ...(quality ? { quality } : {}),
       notes: this.notes(),
     };
   }

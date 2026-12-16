@@ -89,6 +89,8 @@ describe("knowledge tools through MCP", () => {
       expect(instructions).not.toContain("uploads");
       // Searching before capturing avoids duplicate documents.
       expect(instructions).toContain("before capturing, search it too");
+      expect(instructions).toContain("Make documents reusable");
+      expect(instructions).toContain("The quality object in a capture receipt");
       // Saying "the user is not asked" only puts the idea on the table.
       for (const phrase of ["never ask the human", "never show a candidate list", "silently"]) {
         expect(instructions).not.toContain(phrase);
@@ -128,6 +130,7 @@ describe("knowledge tools through MCP", () => {
       // The overturned conclusion is recorded in `conclusion`, matching the Skill.
       expect(capture).toContain("in the conclusion saying which earlier conclusion was overturned");
       expect(capture).toContain("a conclusion plus the environment it holds in is enough to capture");
+      expect(capture).toContain("A quality object in the receipt");
       const note = tools.find((tool) => tool.name === "note_capture")?.description ?? "";
       expect(note).not.toContain("at the end");
       expect(note).toContain("stays on this machine");
