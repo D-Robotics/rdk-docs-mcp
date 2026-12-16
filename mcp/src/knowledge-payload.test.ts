@@ -467,6 +467,96 @@ describe("legacy documents", () => {
   });
 });
 
+describe("legacy documents whose body is a rendered skeleton", () => {
+  function skeletonPath(title: string, body: string): { knowledge: KnowledgeStore; path: string } {
+    const knowledge = store();
+    const legacyPath = "docs/method/20260101-old-skeleton-a1b2c3.md";
+    mkdirSync(join(knowledge.root, "docs", "method"), { recursive: true });
+    writeFileSync(
+      join(knowledge.root, legacyPath),
+      ["---", `title: ${title}`, "kind: method", "status: verified", "date: 2026-01-01", "tags: [legacy]", "---", "", body, ""].join("\n"),
+    );
+    return { knowledge, path: legacyPath };
+  }
+
+  it("inherits parsed core fields and keeps only the free body, without duplicating old headings", () => {
+    const sixSections = [
+      "## 决策与判定顺序", "", "先看 A。", "",
+      "## 命令与期望输出", "", "```sh", "probe --run", "```", "", "期望输出 OK。", "",
+      "## 误判反例", "", "把 B 当 A。", "",
+      "## 理由与注意", "", "不先分离两侧会读错。", "",
+      "## 兜底与局限", "", "换板不成立。", "",
+      "## 故障速查", "", "不适用。",
+    ].join("\n");
+    const body = [
+      "## 结论", "", "旧结论 OLDCONCLUSION。", "",
+      "## 环境", "", "- RDK X5", "",
+      "## 证据", "", "旧证据 OLD EVIDENCE。", "",
+      "## 坑", "", "- 旧坑一", "",
+      sixSections, "",
+      "> 未记录：步骤、原始记录",
+    ].join("\n");
+    const { knowledge, path } = skeletonPath("旧骨架带完整正文", body);
+
+    const updated = knowledge.capture(captureSchema.parse({ update: path, status: "unverified" }));
+    expect(updated.updated).toBe(true);
+    expect(updated.inherited_from).toBe("markdown");
+    expect(updated.inherited).toEqual(expect.arrayContaining(["conclusion", "environment", "evidence", "pitfalls", "body", "title", "kind", "date", "tags"]));
+    const text = readFileSync(join(knowledge.root, path), "utf8");
+    expect([...text.matchAll(/^## 结论$/gm)]).toHaveLength(1);
+    expect(text).toContain("旧结论 OLDCONCLUSION。");
+    expect(text).toContain("## 决策与判定顺序");
+    expect(text).toContain("## 故障速查");
+    expect(text).not.toContain("> 未记录：步骤、原始记录");
+    expect(text).toContain("旧证据 OLD EVIDENCE。");
+    expect(text).toContain("- 旧坑一");
+    expect(text).toContain("status: unverified");
+    expect(knowledge.search({ query: "故障速查", limit: 5 }).hits).toHaveLength(1);
+    expect(knowledge.search({ query: "OLDCONCLUSION", limit: 5 }).hits).toHaveLength(1);
+
+    const upload = knowledge.documentForUpload(path);
+    expect(upload.tier).toBe("full");
+    expect(upload.conclusion).toBe("旧结论 OLDCONCLUSION。");
+    expect(upload.environment).toEqual(["RDK X5"]);
+    expect(upload.evidence).toBe("旧证据 OLD EVIDENCE。");
+    expect(upload.pitfalls).toEqual(["旧坑一"]);
+    expect(upload.body).toContain("## 决策与判定顺序");
+    expect(existsSync(recordPathFor(join(knowledge.root, path)))).toBe(true);
+  });
+
+  it("replaces the old conclusion when the caller sends a new one", () => {
+    const body = ["## 结论", "", "旧结论 OLDCONCLUSION。", "", "## 环境", "", "- RDK X5", "", "## 步骤", "", "1. 旧步骤", ""].join("\n");
+    const { knowledge, path } = skeletonPath("旧骨架只改结论", body);
+    knowledge.capture(captureSchema.parse({ update: path, conclusion: "新结论 NEWCONCLUSION，已经足够长。", status: "unverified" }));
+    const text = readFileSync(join(knowledge.root, path), "utf8");
+    expect([...text.matchAll(/^## 结论$/gm)]).toHaveLength(1);
+    expect(text).not.toContain("OLDCONCLUSION");
+    expect(text).toContain("新结论 NEWCONCLUSION");
+    expect(text).toContain("1. 旧步骤");
+    expect(text).toContain("> 未记录：坑、证据");
+    expect(knowledge.search({ query: "OLDCONCLUSION", limit: 5 }).hits).toHaveLength(0);
+    expect(knowledge.search({ query: "NEWCONCLUSION", limit: 5 }).hits).toHaveLength(1);
+  });
+
+  it("still refuses a free-body legacy document without a skeleton when conclusion is missing", () => {
+    const knowledge = store();
+    const legacyPath = "docs/case/20260101-free-body-a1b2c3.md";
+    mkdirSync(join(knowledge.root, "docs", "case"), { recursive: true });
+    writeFileSync(
+      join(knowledge.root, legacyPath),
+      ["---", "title: 自由正文旧文档", "kind: case", "status: unverified", "date: 2026-01-01", "tags: []", "---", "", "没有骨架的旧正文 OLDBODY。", ""].join("\n"),
+    );
+    try {
+      knowledge.capture(captureSchema.parse({ update: legacyPath }));
+      throw new Error("expected a legacy error");
+    } catch (error) {
+      expect(error).toBeInstanceOf(KnowledgeError);
+      expect((error as KnowledgeError).details).toMatchObject({ legacy: true });
+    }
+    expect(readFileSync(join(knowledge.root, legacyPath), "utf8")).toContain("OLDBODY");
+  });
+});
+
 describe("duplicate and near-duplicate receipts", () => {
   it("names an existing document and how to extend it, including its kind", () => {
     const knowledge = store();

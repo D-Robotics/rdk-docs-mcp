@@ -15,12 +15,12 @@
  *   - 无 GITHUB_TOKEN / GitHub API 失败 / 仓库在文档目录下没有提交：
  *     报告写明确 note，本地 warn，CI fail；
  *   - 未确认来源仓库的手册（SOURCES 里的 noSource）：备注「未配置来源仓库，仅检查索引」
- *     并至少 warn，不会静默标 ✅；
+ *     并至少 warn，不会静默标 ✅；x5-sdk 已映射到 D-Robotics/sdk_doc 的 html/；
  *   - releasedByTag（按 tag 发布）只把原本 ok 的行降为 warn，绝不会把已 fail 的行
  *     覆盖成 warn；
  *   - 索引绝对年龄超过 INDEX_AGE_DAYS 只记 warn，即使 CI 也不算故障；
- *   - 构建期抓正文的手册（如 rdk-ultra）优先读包内快照；快照超过 manifest 的
- *     maxAgeDays 时记 warn，提醒刷新快照，不升级为 fail。
+ *   - 构建期抓正文的手册（如 rdk-ultra）优先读包内快照，线上索引年龄不参与
+ *     该警告；快照超过 manifest 的 maxAgeDays 时记 warn，不升级为 fail。
  *
  * 启动时会断言所有 searchable 手册都在 SOURCES 中配置了 repo 或 noSource。
  *

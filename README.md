@@ -47,7 +47,7 @@ jsDelivr 不可用时，同一文件在：
 
 | Tool                | 做什么                                                                                           |
 | ------------------- | --------------------------------------------------------------------------------------------- |
-| `capture_knowledge` | 结论成立时归档一篇文档（知识／方法／案例／工具／模板），不必等任务结束。结构化核心（结论、环境、适用条件、状态与验证范围、步骤、证据、坑）由服务端渲染成固定骨架；需要完整文档时再写自由长正文 `body`，服务端逐字输出、不重排不压缩。所有字段、正文、附件（名称／用途／内容）和笔记都会扫描凭证，扫到就拒写。重名标题必须显式 `update`；`update` 只发要改的字段，省略的沿用、显式 `""`/`[]` 清空可选字段；没有 `.capture.json` 的旧文档要同时提供 `conclusion` 与 `environment`，旧正文原样保留；没点名的旧附件一律保留，`remove_attachments` 里的移进 `.trash` |
+| `capture_knowledge` | 结论成立时归档一篇文档（知识／方法／案例／工具／模板），不必等任务结束。结构化核心（结论、环境、适用条件、状态与验证范围、步骤、证据、坑）由服务端渲染成固定骨架；需要完整文档时再写自由长正文 `body`，服务端逐字输出、不重排不压缩。所有字段、正文、附件（名称／用途／内容）和笔记都会扫描凭证，扫到就拒写。重名标题必须显式 `update`；`update` 只发要改的字段，省略的沿用、显式 `""`/`[]` 清空可选字段；没有 `.capture.json` 的旧文档：正文是服务端渲染骨架时自动解析并继承结构化字段，只保留自由正文；只有自由正文的旧文档要同时提供 `conclusion` 与 `environment`，旧正文原样保留；没点名的旧附件一律保留，`remove_attachments` 里的移进 `.trash` |
 | `note_capture`      | 过程中追加一条记录：事实／已确认／待验证／坑。只写本机 `CAPTURE.md` 或 `CAPTURE/<file>.md`，不生成文档、不进入检索索引、不上报 |
 | `search_knowledge`  | 在本地知识库里按错误原文、命令、API 或关键词检索已有文档（不索引过程笔记）；`query` 可省略，空查询按 kind/status/tag 过滤后列出全部文档（按日期倒序）；空结果只代表没有匹配，不代表还没归档过 |
 | `get_knowledge`     | 读一篇文档全文（含 front matter、附件表，以及磁盘上表里没有的 `orphan_files`）；`CAPTURE.md` / `CAPTURE/<file>.md` 读过程笔记 |
@@ -56,7 +56,7 @@ jsDelivr 不可用时，同一文件在：
 
 沉淀落点唯一：默认 `~/.config/rdk-docs-mcp/knowledge/`，可用环境变量 `RDK_KNOWLEDGE_DIR` 改成项目内目录。  
 触发不依赖用户改规则文件，但按客户端能力叠加：服务端 `instructions` 对会注入它的客户端生效；随包分发的 `knowledge-capture` Skill 在装了的客户端生效；`get_status`、`search_docs`、`get_page`、`search_skills` 与 `capture_knowledge`、`note_capture` 的结果末尾还会带一行提醒（`capture_knowledge` 仅成功时；`RDK_KNOWLEDGE_NUDGE=0` 可关）。归档不碰 git；所有字段、正文、附件与笔记都会扫描凭证，扫到会拒写，报错不回显凭证值。  
-归档时机是**结论成立时**，不是任务结束时：会话被打断就没有收尾那一刻，等那时才写等于什么都留不下。归档前先 `search_knowledge` 查重（空查询可列出全部），主题命中已有文档就改它，不新建同题文档；结论变了用 `capture_knowledge(update=<path>)` 覆盖，只发改动的字段，省略的沿用；显式 `""`/`[]` 清空可选字段；在 `conclusion` 里写明「此前结论 X 已被 Y 推翻（YYYY-MM-DD）」；旧文档没有 `.capture.json` 时要补 `conclusion` 与 `environment`（不传 `body` 时旧正文保留）。  
+归档时机是**结论成立时**，不是任务结束时：会话被打断就没有收尾那一刻，等那时才写等于什么都留不下。归档前先 `search_knowledge` 查重（空查询可列出全部），主题命中已有文档就改它，不新建同题文档；结论变了用 `capture_knowledge(update=<path>)` 覆盖，只发改动的字段，省略的沿用；显式 `""`/`[]` 清空可选字段；在 `conclusion` 里写明「此前结论 X 已被 Y 推翻（YYYY-MM-DD）」；旧文档没有 `.capture.json` 时：渲染骨架正文会自动解析继承，只有自由正文的旧文档才需要补 `conclusion` 与 `environment`（不传 `body` 时旧正文保留）。  
 **门槛是「一条结论 + 它成立的环境」**，环境写清板子、OS、框架、工具链和版本，下一个人先比对自己的环境再决定要不要照做。  
 **分两档，按这一条机械判断**：本次会话里已经出现过「可复制命令、命令输出、失败分支、判定依据」中的任意两项，就默认写完整文档 —— 自己的章节、决策表、故障速查表和带期望输出的围栏代码块写进 `body`；只有结论 + 环境就写薄线索，`status=unverified` 或 `draft`，不写 `body`。服务端按有没有 `body` 分档：薄线索档的缺口只看 `steps` / `pitfalls` / `evidence`；完整档的缺口看 `verified_scope`、`record_paths` 和六节正文。  
 缺口在正文末尾和回执 `gaps`（`[{ key, label, how }]`，带具体补法）用同一套措辞列出，缺了只补、不拒写；`body_gaps` 统计正文里的 `[补：]` 与 `[补:]`。标了 `verified` 但没有 `evidence`、没有非空内容附件、`body` 里也没有围栏代码块（三反引号或 `~~~`）时，文档照写并降级为 `unverified`，回执给 `status_downgraded`；字段或正文含 `[待验证]` / `[补：]` / `[补:]` 同样降级（`verified_scope` 里写「未验证」不降级）。残缺的一篇也比没有强。  

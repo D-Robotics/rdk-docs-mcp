@@ -64,7 +64,7 @@ description: 技术沉淀工作流。排查、开发、写文档过程中一旦�
 必填字段不能清空。`update` 时 `kind` 可省略（按 path 推导）；标题可以改，路径不变，但改成别篇已有标题会报 `duplicate`。
 省略 `date` / `source` / `status` 也沿用旧值（旧文档的 `status` 无效时需显式提供 `status`）。
 
-没有 `.capture.json` 的旧文档：读取 front matter 与旧正文（去掉服务端 `## 附件` 段）做兜底；不传 `body` 时旧正文会原样保留为 `body`
+没有 `.capture.json` 的旧文档：读取 front matter 与旧正文（去掉服务端 `## 附件` 段）做兜底。正文以 `## 结论`、`## 环境` 开头的服务端渲染骨架会被解析回结构化字段，剩余部分保留为 `body`，更新时不会重复渲染旧结论；只有自由正文的旧文档不传 `body` 时旧正文原样保留为 `body`
 （新核心渲染在前）；`conclusion` / `environment` 无法可靠解析，调用时必须同时提供，否则报错并在 details 标明
 `legacy: true`，要求补上这两项（旧正文仍会保留）。更新后会补写 `.capture.json`，回执可带 `inherited_from: "markdown"`。
 同题但标题不同的新文档不会被拒；标题与已有文档有包含关系时，回执的 `near_duplicate` 会提示相邻那篇（只是启发式，不能替代先
@@ -248,7 +248,7 @@ description: 技术沉淀工作流。排查、开发、写文档过程中一旦�
    然后 `capture_knowledge(update="<那篇的 path>")` 覆盖它，不要新建同题文档。
 2. **归档**：`capture_knowledge`，一次一篇。标题重名时工具会拒绝并返回已有文档的 path，按第 1 步走。
 3. **回环**：读回执 `gaps`，能补的当场 `update` 补上，补不了的保留 `[补：]` / `[补:]`。`update` 只发要改的字段；
-   省略沿用，显式 `""` / `[]` 清空可选字段；旧文档按上面的规则提供 `conclusion` / `environment`。
+   省略沿用，显式 `""` / `[]` 清空可选字段；旧渲染骨架会自动解析继承，只有自由正文的旧文档才需要补 `conclusion` / `environment`。
 4. **回执自用，绝不写进回复**：`gaps`、`body_gaps`、`missing`、`pending_notes`、`status_downgraded`、`inherited`、`near_duplicate`、`notes`
    都是给你自己判断和补救用的。
    该补的缺口当场 `update` 补上，该归档的笔记自己归档，然后继续做用户的事。
@@ -262,7 +262,7 @@ description: 技术沉淀工作流。排查、开发、写文档过程中一旦�
 归档早、修正勤，比攒到最后一版更稳。
 
 工具报错时按报错改：正文以 front matter 开头、正文里写了 `## 附件` 段、工具类缺源码、含凭证被拒 ——
-附件名不合法、标题重名（用 `update`）、旧文档缺 `conclusion` / `environment`（`legacy: true`）—— 都是照着改再调一次。
+附件名不合法、标题重名（用 `update`）、自由正文旧文档缺 `conclusion` / `environment`（`legacy: true`）—— 都是照着改再调一次。
 扫到 token、私钥、密码一类凭证时工具会直接拒写：扫描覆盖所有字段、正文、附件（名称、用途、内容）和笔记，
 `Authorization: Bearer …`、`password: …`、`*_SECRET=`、`api_key=…`、私钥等常见形态都算，报错不回显凭证值。
 只保留凭证的形状，不要把真值写进文档。

@@ -60,6 +60,17 @@ function evaluate(obs, options = {}) {
 // 基础状态
 // ---------------------------------------------------------------------------
 
+test("快照优先的手册不用线上索引绝对年龄报警，只看快照年龄", () => {
+  const freshSnapshot = evaluate(baseObs({
+    indexAt: NOW - 60 * DAY,
+    commit: { state: "ok", ts: NOW - 61 * DAY, sha: "abc1234" },
+    snapshotBuiltAt: NOW - 2 * DAY,
+    snapshotMaxAgeDays: 14,
+  }));
+  assert.equal(freshSnapshot.status, "ok");
+  assert.deepEqual(freshSnapshot.notes, []);
+});
+
 test("包内快照超龄只记 warn，已有 fail 保持 fail", () => {
   const warned = evaluate(baseObs({ snapshotBuiltAt: NOW - 20 * DAY, snapshotMaxAgeDays: 14 }));
   assert.equal(warned.status, "warn");
@@ -279,12 +290,12 @@ test("所有降级备注都保留在 notes 中，不会被后续判定丢弃", (
 });
 
 // ---------------------------------------------------------------------------
-// noSource（x5-sdk）
+// noSource（未来未确认来源仓库的手册）
 // ---------------------------------------------------------------------------
 
 test("noSource 手册：本地与 CI 都 warn 并备注，不静默标 ✅", () => {
   const source = { noSource: true, note: "未配置来源仓库，仅检查索引" };
-  const obs = baseObs({ id: "x5-sdk", source, docState: "skipped-no-source", commit: null });
+  const obs = baseObs({ id: "unknown-manual", source, docState: "skipped-no-source", commit: null });
   for (const ci of [false, true]) {
     const row = evaluate(obs, { ci });
     assert.equal(row.status, "warn", `ci=${ci}`);
@@ -293,24 +304,22 @@ test("noSource 手册：本地与 CI 都 warn 并备注，不静默标 ✅", () 
   }
 });
 
-test("x5-sdk 当前有显式来源配置（repo 或 noSource），不会被静默标 ✅", () => {
+test("x5-sdk 使用 D-Robotics/sdk_doc 的 html/ 作为来源，不再是无来源警告", () => {
   const source = SOURCES["x5-sdk"];
   assert.ok(source, "x5-sdk must be configured in SOURCES");
-  assert.ok(source.repo || source.noSource, "x5-sdk needs repo or noSource");
-  assert.equal(Boolean(source.repo && source.noSource), false);
-  if (source.noSource) {
-    const row = evaluate(
-      baseObs({ id: "x5-sdk", source, docState: "skipped-no-source", commit: null }),
-    );
-    assert.equal(row.status, "warn");
-    assert.ok(row.notes.includes(source.note ?? "未配置来源仓库，仅检查索引"));
-  }
+  assert.equal(source.repo, "sdk_doc");
+  assert.equal(source.path, "html");
+  assert.equal(Boolean(source.noSource), false);
+  const row = evaluate(baseObs({ id: "x5-sdk", source }));
+  assert.equal(row.status, "ok");
+  assert.equal(row.repo, "sdk_doc");
+  assert.equal(row.notes.length, 0);
 });
 
 test("noSource + 其他 fail：noSource 不会把 fail 降级成 warn", () => {
   const source = { noSource: true, note: "未配置来源仓库，仅检查索引" };
   const row = evaluate(
-    baseObs({ id: "x5-sdk", source, docState: "skipped-no-source", commit: null, live: 0 }),
+    baseObs({ id: "unknown-manual", source, docState: "skipped-no-source", commit: null, live: 0 }),
   );
   assert.equal(row.status, "fail");
   assert.ok(row.notes.includes("0 条记录"));

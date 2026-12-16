@@ -1060,6 +1060,118 @@ function snippetOf(body: string, tokens: string[]): string {
 // The store
 // ---------------------------------------------------------------------------
 
+type LegacySection = { title: string; lineStart: number; content: string };
+
+/** Top-level `##` sections outside fences, with the line they start on. */
+function topLevelSections(body: string): LegacySection[] {
+  const lines = scanBody(body);
+  const headings: Array<{ index: number; title: string }> = [];
+  lines.forEach((line, index) => {
+    if (!line.inFence && line.heading?.level === 2) headings.push({ index, title: line.heading.title });
+  });
+  return headings.map((heading, position) => {
+    const end = position + 1 < headings.length ? headings[position + 1].index : lines.length;
+    return {
+      title: heading.title,
+      lineStart: heading.index,
+      content: lines.slice(heading.index + 1, end).map((line) => line.text).join("\n").trim(),
+    };
+  });
+}
+
+function parseBullets(content: string): string[] | undefined {
+  const items: string[] = [];
+  for (const line of content.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    if (line.startsWith("- ")) {
+      items.push(line.slice(2).trim());
+    } else if (items.length > 0) {
+      items[items.length - 1] += `\n${line.trim()}`;
+    } else {
+      return undefined;
+    }
+  }
+  return items;
+}
+
+function parseNumberedSteps(content: string): string[] | undefined {
+  const steps: string[] = [];
+  for (const line of content.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const match = /^\d+\.\s+(.*)$/.exec(line);
+    if (match) {
+      steps.push(match[1].trim());
+    } else if (steps.length > 0) {
+      steps[steps.length - 1] += `\n${line.trim()}`;
+    } else {
+      return undefined;
+    }
+  }
+  return steps;
+}
+
+/**
+ * Recover the structured fields of an old document whose markdown was rendered
+ * by the server but which has no `.capture.json` (an untagged dev build or a
+ * hand-written skeleton). The core sections come first in a fixed order, then
+ * an optional free body, then `## 原始记录` and the gap line. Anything after
+ * the recognised core sections is kept verbatim as `body`; a document that does
+ * not start with `## 结论` + `## 环境` is not treated as a rendered skeleton.
+ */
+function parseRenderedLegacyBody(rawBody: string): Partial<CaptureContent> | undefined {
+  let body = rawBody.trim();
+  const lines = body.split(/\r?\n/);
+  while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
+  if (lines.length > 0 && /^> 未记录：/.test(lines[lines.length - 1].trim())) lines.pop();
+  body = lines.join("\n").trim();
+  const sections = topLevelSections(body);
+  if (sections.length < 2) return undefined;
+  if (cleanHeading(sections[0].title) !== "结论" || cleanHeading(sections[1].title) !== "环境") return undefined;
+  const conclusion = sections[0].content.trim();
+  const environment = parseBullets(sections[1].content);
+  if (!conclusion || !environment || environment.length === 0) return undefined;
+
+  const coreOrder = ["适用条件", "状态与验证范围", "步骤", "证据", "坑", "原始记录"];
+  let lastOrder = -1;
+  let freeBody = "";
+  const parsed: Partial<CaptureContent> = { conclusion, environment };
+  for (let index = 2; index < sections.length; index += 1) {
+    const section = sections[index];
+    const title = cleanHeading(section.title);
+    const order = coreOrder.indexOf(title);
+    if (title === "原始记录" && order > lastOrder) {
+      const paths = parseBullets(section.content);
+      if (paths === undefined) return undefined;
+      parsed.record_paths = paths;
+      lastOrder = order;
+      continue;
+    }
+    if (order < 0 || order <= lastOrder) {
+      // A six-section body, a custom heading or an out-of-order core heading:
+      // from here on the markdown belongs to the caller's free body.
+      freeBody = lines.slice(section.lineStart).join("\n").trim();
+      break;
+    }
+    if (title === "适用条件") {
+      parsed.conditions = section.content;
+    } else if (title === "状态与验证范围") {
+      parsed.verified_scope = section.content;
+    } else if (title === "步骤") {
+      const steps = parseNumberedSteps(section.content);
+      if (steps === undefined) return undefined;
+      parsed.steps = steps;
+    } else if (title === "证据") {
+      parsed.evidence = section.content;
+    } else if (title === "坑") {
+      const pitfalls = parseBullets(section.content);
+      if (pitfalls === undefined) return undefined;
+      parsed.pitfalls = pitfalls;
+    }
+    lastOrder = order;
+  }
+  return { ...parsed, ...(freeBody ? { body: freeBody } : {}) };
+}
+
 export class KnowledgeStore {
   constructor(readonly root: string = defaultKnowledgeRoot()) {}
 
@@ -1688,10 +1800,11 @@ export class KnowledgeStore {
 
   /**
    * Read a stored document as the previous state of an update. A record is
-   * authoritative; a document written by an older version has none, and then
-   * the markdown alone is the previous state — its front matter and its old
-   * body (minus the server-owned 附件 section) are preserved, while fields that
-   * cannot be recovered reliably (conclusion, environment) must be provided.
+   * authoritative. A document written by an older version has none: when its
+   * body starts with a server-rendered skeleton, the core sections are parsed
+   * back into fields and the remainder is kept as the free body; a free-body
+   * legacy document keeps its whole body and needs conclusion/environment from
+   * the caller.
    */
   private previousForUpdate(
     absolute: string,
@@ -1723,6 +1836,7 @@ export class KnowledgeStore {
       return { previous, legacy: false };
     }
     const main = splitAttachments(rawBody).main;
+    const parsedSkeleton = parseRenderedLegacyBody(main);
     const previous: Partial<CaptureContent> = {
       kind: pathKind,
       title: meta.title ? singleLine(meta.title) : basename(absolute, ".md"),
@@ -1730,11 +1844,11 @@ export class KnowledgeStore {
       ...(isDate(meta.date) ? { date: meta.date } : {}),
       ...(meta.source ? { source: singleLine(meta.source) } : {}),
       tags: cleanTags(parseTags(meta.tags)),
-      ...(main ? { body: main } : {}),
-      environment: [],
-      steps: [],
-      pitfalls: [],
-      record_paths: [],
+      ...(parsedSkeleton ?? { ...(main ? { body: main } : {}) }),
+      environment: parsedSkeleton?.environment ?? [],
+      steps: parsedSkeleton?.steps ?? [],
+      pitfalls: parsedSkeleton?.pitfalls ?? [],
+      record_paths: parsedSkeleton?.record_paths ?? [],
       attachments: [],
       remove_attachments: [],
     };

@@ -4,7 +4,8 @@ name: Index health check
 # 判红条件：索引加载失败 / 记录数为 0 / Docusaurus 记录数跌破基线 /
 #           索引时间早于该仓最后一次文档提交超过 INDEX_LAG_HOURS（按 tag 发布的手册只把原本 ok 的行降为 warn）/
 #           无法完成判定（索引无 Last-Modified / 无 GITHUB_TOKEN / GitHub API 失败 / 来源仓库在文档目录下无提交）。
-# 基线只对 Docusaurus 手册生效。未确认来源仓库的手册（如 x5-sdk）标 warn 并备注「未配置来源仓库，仅检查索引」。
+# 基线只对 Docusaurus 手册生效。x5-sdk 的来源是 D-Robotics/sdk_doc 的 html/；
+# 未来若出现未确认来源仓库的手册，显式配置 noSource 并标 warn 备注「未配置来源仓库，仅检查索引」。
 # 脚本异常时不会产出失败清单，Issue 正文会明确标注「未产出」而不是留空。
 # 有失败时创建一条指派给维护者的 Issue；失败名单变化时评论提醒，不变时只静默刷新正文；
 # 全部恢复后自动关闭。

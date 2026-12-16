@@ -34,11 +34,9 @@ export const SOURCES = {
   "oe-llm-s600": { repo: "oe_llm_s600_doc", path: "j6/docs", builtWithSite: true, releasedByTag: true },
   "oe-x5": { repo: "oe_x5_doc", path: "x5/cn", builtWithSite: true },
   "oe-x3": { repo: "oe_x3_doc", path: "xj3/cn", builtWithSite: true },
-  // 来源仓库未确认（D-Robotics 公开仓库中没有 sdk_doc / x5_sdk_doc 等候选，
-  // 线上 /sdk_doc/versions/latest/ 页面也未指向来源仓库）：显式 noSource，
-  // 报告里给 warn 并备注「未配置来源仓库，仅检查索引」，不静默标 ✅。
-  // 确认来源仓库后补上 repo + path 即可自动启用文档提交比对。
-  "x5-sdk": { noSource: true, note: "未配置来源仓库，仅检查索引" },
+  // 文档源是 Sphinx 构建后的静态 HTML（D-Robotics/sdk_doc 的 html/）；
+  // 索引 last-modified 与最后改动 html/ 的提交做比对。
+  "x5-sdk": { repo: "sdk_doc", path: "html" },
 };
 
 /** 启动断言：每个 searchable 手册都必须有 SOURCES 配置（repo 或 noSource）。 */
@@ -249,7 +247,9 @@ export function evaluateManual(obs, options = {}) {
   }
 
   // 4) 兜底：文档没变也确实很久没动索引，只记警告，不当故障。
-  if (row.indexAt != null && status === "ok") {
+  //    expandBodies 手册检索的是包内快照，线上索引年龄不代表用户看到的旧内容；
+  //    这类手册由下面的快照年龄检查负责。
+  if (row.indexAt != null && status === "ok" && !Number.isFinite(obs.snapshotBuiltAt)) {
     const age = now - row.indexAt;
     if (age > ageDays * 86_400_000) {
       status = "warn";
