@@ -1,8 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { chmodSync, statSync, lstatSync, unlinkSync, copyFileSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, statSync, lstatSync, unlinkSync, copyFileSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
 
@@ -16,6 +16,8 @@ export const MCP_SERVER = {
 export type PlatformOptions = {
   /** Defaults to the host platform (`process.platform`). */
   platform?: NodeJS.Platform;
+  /** Also register the publishing tools and install the community guides. */
+  community?: boolean;
 };
 
 /**
@@ -27,10 +29,11 @@ export type PlatformOptions = {
  * spawn a `.cmd`/`.bat` directly (EINVAL). `cmd /c npx ...` is the only form
  * that starts. Everywhere else plain `npx` is correct and unchanged.
  */
-export function mcpServerFor(platform: NodeJS.Platform = process.platform): { command: string; args: string[] } {
+export function mcpServerFor(platform: NodeJS.Platform = process.platform, community = false): { command: string; args: string[] } {
+  const args = community ? [...MCP_SERVER.args, "--community"] : [...MCP_SERVER.args];
   return platform === "win32"
-    ? { command: "cmd", args: ["/c", "npx", ...MCP_SERVER.args] }
-    : { command: MCP_SERVER.command, args: [...MCP_SERVER.args] };
+    ? { command: "cmd", args: ["/c", "npx", ...args] }
+    : { command: MCP_SERVER.command, args };
 }
 
 /**
@@ -58,6 +61,22 @@ function wrapNpxArgs(args: unknown): string[] {
   return ["/c", "npx", ...original];
 }
 
+/** Upgrade only the exact launch we generate. Preserve pinned versions, wrappers and extra settings. */
+function launchUpdate(entry: JsonObject, platform: NodeJS.Platform, community: boolean, zcode = false) {
+  const wrap = platform === "win32" && isBareNpxCommand(entry.command);
+  const base = mcpServerFor(wrap ? "linux" : platform);
+  // smol-toml builds null-prototype tables. Compare their own fields with JSON's.
+  if (community && isDeepStrictEqual({ ...entry }, zcode ? { type: "stdio", ...base } : base)) {
+    return mcpServerFor(platform, true);
+  }
+  if (wrap) return { command: "cmd", args: wrapNpxArgs(entry.args) };
+}
+
+function communityHint(path: string, args: unknown, community = false): string | undefined {
+  if (!community || (Array.isArray(args) && args.includes("--community"))) return;
+  return `Community tools were not enabled in ${path}. To enable them, use rdk-docs-mcp 0.6.0 or later, append --community to its server arguments and reload the client.`;
+}
+
 /** A TOML basic string (JSON escaping is a subset of TOML's). */
 function tomlString(value: string): string {
   return JSON.stringify(value);
@@ -69,8 +88,8 @@ function yamlSingleQuoted(value: string): string {
 }
 
 /** Home-level DSH patch so every profile picks up the MCP client bridge. */
-export function dshMcpPatch(platform: NodeJS.Platform = process.platform): string {
-  const { command, args } = mcpServerFor(platform);
+export function dshMcpPatch(platform: NodeJS.Platform = process.platform, community = false): string {
+  const { command, args } = mcpServerFor(platform, community);
   return `- insert:
     - id: mcp-rdk-docs
       name: '@deepseek-ai/dsh-mcp-client'
@@ -91,14 +110,12 @@ export type InstallResult = {
   warnings: string[];
 };
 
-export type InstallOptions = {
+export type InstallOptions = PlatformOptions & {
   home?: string;
   /** Legacy single-skill injection (tests): one body string for the default skill. */
   skillSource?: string;
   /** Multi-skill injection: explicit set of {name, body} to install instead of the bundle. */
   skillsSource?: BundledSkill[];
-  /** Platform to write the MCP entries for; defaults to the host platform. */
-  platform?: NodeJS.Platform;
 };
 
 export type BundledSkill = {
@@ -113,11 +130,13 @@ type JsonObject = Record<string, unknown>;
 
 function readJson(path: string): JsonObject {
   if (!existsSync(path)) return {};
+  const source = readFileSync(path, "utf8");
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf8"));
-  } catch (error) {
-    throw new Error(`Invalid JSON configuration at ${path}: ${error instanceof Error ? error.message : String(error)}`);
+    parsed = JSON.parse(source);
+  } catch {
+    // JSON.parse can quote credentials near the syntax error.
+    throw new Error(`Invalid JSON configuration at ${path}: check JSON syntax.`);
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
     throw new Error(`Invalid JSON configuration at ${path}: expected an object`);
@@ -176,7 +195,7 @@ function writeJson(path: string, value: JsonObject): void {
  * Merge the rdk-docs entry into a JSON `servers` map. A usable existing entry
  * (any command or url, e.g. a Windows `cmd /c npx ...` or a `--registry`
  * mirror) is kept as is and the file is not rewritten, so its formatting
- * survives too. Only a missing or unlaunchable entry is (re)written.
+ * survives too. Explicit community opt-in can upgrade our exact launch.
  *
  * On Windows one extra case applies: an entry whose `command` is a bare `npx`
  * cannot be spawned by a stdio client, so it is wrapped into `cmd /c npx ...`
@@ -190,23 +209,27 @@ function ensureJsonServer(
   entry: JsonObject,
   attach: () => void,
   warnings: string[],
-  platform: NodeJS.Platform = process.platform,
+  platform: NodeJS.Platform,
+  community = false,
 ): boolean {
   const existing = objectProperty(servers, "rdk-docs", path, 'servers["rdk-docs"]');
   if (existing) validateJsonServerEntry(existing, path, 'servers["rdk-docs"]');
   if (existing && isUsableServerEntry(existing)) {
-    if (platform === "win32" && isBareNpxCommand(existing.command)) {
-      const repaired: JsonObject = { ...existing, command: "cmd", args: wrapNpxArgs(existing.args) };
+    const update = launchUpdate(existing, platform, community, entry.type === "stdio");
+    const hint = communityHint(path, update?.args ?? existing.args, community);
+    if (hint) warnings.push(hint);
+    if (update) {
+      const repaired: JsonObject = { ...existing, ...update };
       validateJsonServerEntry(repaired, path, 'servers["rdk-docs"]', true);
       servers["rdk-docs"] = repaired;
       attach();
       writeJson(path, config);
-      warnings.push(
+      if (existing.command !== update.command) warnings.push(
         `Rewrote the rdk-docs MCP server in ${path} for Windows: a bare "npx" command cannot be spawned by a stdio client there, so it now runs "cmd" with ["/c", "npx", ...] and keeps its existing arguments. The previous file was backed up next to it.`,
       );
       return true;
     }
-    if (!isDeepStrictEqual(existing, entry)) warnings.push(`Preserved existing custom rdk-docs MCP server configuration in ${path}.`);
+    if (!hint && !isDeepStrictEqual(existing, entry)) warnings.push(`Preserved existing custom rdk-docs MCP server configuration in ${path}.`);
     return false;
   }
   const completed = { ...existing, ...entry };
@@ -217,18 +240,19 @@ function ensureJsonServer(
   return true;
 }
 
-function writeText(path: string, body: string): void {
-  writeTextAtomic(path, body);
-}
-
-
 // ---------------------------------------------------------------------------
 // Bundled skills: the package ships a `skills/` dir with one subdir per skill
 // (skills/<name>/SKILL.md). The legacy root SKILL.md is kept as the fallback.
 // ---------------------------------------------------------------------------
 
 export function bundledSkillsDir(): string {
-  return join(dirname(fileURLToPath(import.meta.url)), "..", "skills");
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  // In a checkout, mcp/skills is a possibly stale prepack output. Neither
+  // source nor build scripts ship in npm, so consumers stay inside the package.
+  if (existsSync(join(root, "src", "install.ts")) && existsSync(join(root, "scripts", "prepack.mjs"))) {
+    return join(root, "..", "skills");
+  }
+  return join(root, "skills");
 }
 
 export function bundledSkillPath(): string {
@@ -312,8 +336,21 @@ export function skillInstallPaths(home: string, skillName: string = DEFAULT_SKIL
   return clientSkillBases(home).map((base) => join(base, skillName, "SKILL.md"));
 }
 
-/** Tolerant "an rdk-docs insert is already here" test — never append a second one. */
-const DSH_ID_PRESENT = /id:\s*['"]?mcp-rdk-docs\b/;
+/** Accept block and flow mappings, but compare the entire ID scalar. */
+const DSH_ID_PRESENT = /(?:^|[{,])\s*(?:-\s+)?id\s*:\s*mcp-rdk-docs\s*(?:$|[,}\]])/;
+
+function hasDshServer(text: string): boolean {
+  return text.split(/\r?\n/).some(line => {
+    // Ignore comments and examples inside strings. Unquote only the key and ID.
+    const code = line.replace(/'(?:''|[^'])*'|"(?:\\.|[^"\\])*"|(?:^|\s)#.*$/g, token => {
+      if (token.trimStart().startsWith("#")) return "";
+      const value = token.slice(1, -1);
+      return value === "id" || value === "mcp-rdk-docs" ? value : "_";
+    });
+    return DSH_ID_PRESENT.test(code);
+  });
+}
+
 /** The strict form the repair is allowed to edit. */
 const DSH_ID_LINE = /^(\s*)(?:-\s+)?id:\s*(?:'mcp-rdk-docs'|"mcp-rdk-docs"|mcp-rdk-docs)\s*$/;
 const DSH_COMMAND_LINE = /^(\s*)command:\s*(.*?)\s*$/;
@@ -443,27 +480,30 @@ function windowsManualHint(): string {
 }
 
 /**
- * Windows only: wrap a `command: npx` DSH insert into `cmd /c npx ...`, keeping
- * its arguments. The file is backed up, written atomically and read back; any
- * doubt at all leaves the original bytes in place with a warning.
+ * Patch only a verified DSH insert. Require the generated block verbatim for
+ * community opt-in since the installer deliberately has no full YAML parser.
  */
-function repairDshBareNpx(path: string, existing: string): DshPatchResult {
+function updateDshLaunch(path: string, existing: string, platform: NodeJS.Platform, community = false): DshPatchResult {
   const lines = splitKeepingEnds(existing);
   const item = inspectDshRdkDocsItem(lines);
+  const manual = [platform === "win32" ? windowsManualHint() : "", communityHint(path, undefined, community)].filter(Boolean).join(" ");
   if (!item) {
     return {
       changed: false,
       warnings: [
-        `Left ${path} untouched: it already contains an "id: mcp-rdk-docs" insert, but the installer could not prove which lines belong to it. ${windowsManualHint()}`,
+        `Left ${path} untouched: it already contains an "id: mcp-rdk-docs" insert, but the installer could not prove which lines belong to it. ${manual}`,
       ],
     };
   }
-  if (!isBareNpxCommand(item.commandValue)) return { changed: false, warnings: [] };
-
-  const wrapped = wrapNpxArgs(item.argsValue);
+  const block = dshMcpPatch(item.commandValue === "cmd" ? "win32" : "linux").trimEnd();
+  const managed = `\n${existing.replace(/\r\n/g, "\n").trimEnd()}`.endsWith(`\n${block}`);
+  const update = launchUpdate({ command: item.commandValue, args: item.argsValue }, platform, community && managed);
+  const hint = communityHint(path, update?.args ?? item.argsValue, community);
+  const warnings = hint ? [hint] : [];
+  if (!update) return { changed: false, warnings };
   const next = lines.map((line) => ({ ...line }));
-  next[item.commandIndex].text = `${/^(\s*)/.exec(lines[item.commandIndex].text)![1]}command: cmd`;
-  const argsLine = `${/^(\s*)/.exec(lines[item.argsIndex ?? item.commandIndex].text)![1]}args: [${wrapped.map(yamlSingleQuoted).join(", ")}]`;
+  next[item.commandIndex].text = `${/^(\s*)/.exec(lines[item.commandIndex].text)![1]}command: ${update.command}`;
+  const argsLine = `${/^(\s*)/.exec(lines[item.argsIndex ?? item.commandIndex].text)![1]}args: [${update.args.map(yamlSingleQuoted).join(", ")}]`;
   if (item.argsIndex !== undefined) next[item.argsIndex].text = argsLine;
   else next.splice(item.commandIndex + 1, 0, { text: argsLine, end: lines[item.commandIndex].end });
   const candidate = joinKeepingEnds(next);
@@ -474,13 +514,13 @@ function repairDshBareNpx(path: string, existing: string): DshPatchResult {
     writeTextAtomic(path, candidate);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return { changed: false, warnings: [`Could not rewrite ${path} for Windows (${message}). ${windowsManualHint()}`] };
+    return { changed: false, warnings: [`Could not rewrite ${path} (${message}). ${manual}`] };
   }
 
   try {
     const reread = readFileSync(path, "utf8");
     const verified = inspectDshRdkDocsItem(splitKeepingEnds(reread));
-    if (reread !== candidate || !verified || verified.commandValue !== "cmd") {
+    if (reread !== candidate || verified?.commandValue !== update.command || !isDeepStrictEqual(verified.argsValue, update.args)) {
       throw new Error("the rewritten insert does not read back as expected");
     }
   } catch (error) {
@@ -492,41 +532,39 @@ function repairDshBareNpx(path: string, existing: string): DshPatchResult {
     }
     return {
       changed: false,
-      warnings: [`Verification of ${path} after writing failed (${message}); restored the original content. ${windowsManualHint()}`],
+      warnings: [`Verification of ${path} after writing failed (${message}); restored the original content. ${manual}`],
     };
   }
 
-  return {
-    changed: true,
-    warnings: [
-      `Rewrote the rdk-docs MCP insert in ${path} for Windows: a bare "npx" command cannot be spawned by a stdio client there, so it now runs "cmd" with ['/c', 'npx', ...] and keeps its existing arguments. The previous file was backed up next to it.`,
-    ],
-  };
+  if (item.commandValue !== update.command) warnings.push(
+    `Rewrote the rdk-docs MCP insert in ${path} for Windows: a bare "npx" command cannot be spawned by a stdio client there, so it now runs "cmd" with ['/c', 'npx', ...] and keeps its existing arguments. The previous file was backed up next to it.`,
+  );
+  return { changed: true, warnings };
 }
 
 export function ensureDshMcpPatch(path: string, options: PlatformOptions = {}): DshPatchResult {
   const platform = options.platform ?? process.platform;
   const existing = existsSync(path) ? readFileSync(path, "utf8") : "";
-  if (!DSH_ID_PRESENT.test(existing)) {
+  if (!hasDshServer(existing)) {
     const prefix = existing.length === 0 ? "" : existing.endsWith("\n") ? existing : `${existing}\n`;
-    const body = `${prefix}${prefix ? "\n" : ""}${dshMcpPatch(platform)}`;
+    const body = `${prefix}${prefix ? "\n" : ""}${dshMcpPatch(platform, options.community)}`;
     backupBeforeWrite(path, body);
-    writeText(path, body);
+    writeTextAtomic(path, body);
     return { changed: true, warnings: [] };
   }
-  if (platform !== "win32") return { changed: false, warnings: [] };
-  return repairDshBareNpx(path, existing);
+  if (platform !== "win32" && !options.community) return { changed: false, warnings: [] };
+  return updateDshLaunch(path, existing, platform, options.community);
 }
 
 /** Launch keys only — used to complete an existing table that lacks them. */
-function codexLaunchKeys(platform: NodeJS.Platform): string {
-  const { command, args } = mcpServerFor(platform);
+function codexLaunchKeys(platform: NodeJS.Platform, community = false): string {
+  const { command, args } = mcpServerFor(platform, community);
   return `command = ${tomlString(command)}\nargs = [${args.map(tomlString).join(", ")}]\n`;
 }
 
 /** The `[mcp_servers.rdk-docs]` block appended to a Codex config. */
-export function codexMcpBlock(platform: NodeJS.Platform = process.platform): string {
-  return `\n[mcp_servers.rdk-docs]\n${codexLaunchKeys(platform)}`;
+export function codexMcpBlock(platform: NodeJS.Platform = process.platform, community = false): string {
+  return `\n[mcp_servers.rdk-docs]\n${codexLaunchKeys(platform, community)}`;
 }
 
 /** Codex keeps MCP servers as TOML tables in ~/.codex/config.toml. */
@@ -584,23 +622,25 @@ function tomlCovers(original: unknown, updated: unknown): boolean {
   return Object.is(original, updated);
 }
 
-/** Parse TOML or throw with the parser's message (caller reports it verbatim). */
-function parseCodexConfig(toml: string): JsonObject {
-  const parsed = parseToml(toml);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("top-level value is not a table");
+/** smol-toml errors quote neighboring lines, which may contain secrets. */
+function parseCodexConfig(toml: string): JsonObject | undefined {
+  try {
+    const parsed = parseToml(toml);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as JsonObject;
+  } catch {
+    return undefined;
   }
-  return parsed as JsonObject;
 }
 
 /** Write `body` to `path` via temp-file + rename so a crash never truncates it. */
-function writeTextAtomic(path: string, body: string): void {
+function writeTextAtomic(path: string, body: string, beforeReplace?: () => void): void {
   mkdirSync(dirname(path), { recursive: true });
   const mode = existsSync(path) ? statSync(path).mode & 0o777 : 0o600;
   const tmp = `${path}.${process.pid}.${randomUUID()}.rdk-tmp`;
   try {
     writeFileSync(tmp, body, { flag: "wx", mode });
     chmodSync(tmp, mode);
+    beforeReplace?.();
     renameSync(tmp, path);
   } catch (error) {
     try {
@@ -658,15 +698,21 @@ function withoutRdkDocsLaunch(parsed: JsonObject): JsonObject {
 }
 
 /**
- * Windows only: rewrite the `command` / `args` lines of a plain
- * `[mcp_servers.rdk-docs]` table so a bare `npx` becomes `cmd /c npx ...`
- * while every argument it already had is kept. Every other byte of the file
+ * Rewrite the `command` / `args` lines of a plain
+ * `[mcp_servers.rdk-docs]` table. Every other byte of the file
  * is preserved, the candidate is re-parsed and compared against the original
  * before anything is written, and the original is restored if the read-back
  * check fails. Any doubt leaves the file untouched.
  */
-function repairCodexBareNpx(path: string, existing: string, parsed: JsonObject, entry: JsonObject): CodexMcpEnsureResult {
-  const manual = `On Windows edit [mcp_servers.rdk-docs] in ${path} by hand: command = "cmd" and args = ["/c", "npx", ...] keeping the existing arguments.`;
+function updateCodexLaunch(
+  path: string, existing: string, parsed: JsonObject, entry: JsonObject,
+  update: ReturnType<typeof mcpServerFor>, community = false,
+): CodexMcpEnsureResult {
+  const wrap = update.command !== entry.command;
+  const manual = [
+    wrap && `On Windows edit [mcp_servers.rdk-docs] in ${path} by hand: command = "cmd" and args = ["/c", "npx", ...] keeping the existing arguments.`,
+    communityHint(path, entry.args, community),
+  ].filter(Boolean).join(" ");
   const refuse = (reason: string): CodexMcpEnsureResult => ({
     registered: false,
     detail: `Left ${path} untouched: ${reason}`,
@@ -718,27 +764,21 @@ function repairCodexBareNpx(path: string, existing: string, parsed: JsonObject, 
     return refuse("the args value could not be located.");
   }
 
-  const wrapped = wrapNpxArgs(entry.args);
   const next = lines.map((line) => ({ ...line }));
-  next[commandIndex].text = `${/^(\s*)/.exec(lines[commandIndex].text)![1]}command = ${tomlString("cmd")}`;
-  const argsLine = `${/^(\s*)/.exec(lines[argsIndex ?? commandIndex].text)![1]}args = [${wrapped.map(tomlString).join(", ")}]`;
+  if (wrap) next[commandIndex].text = `${/^(\s*)/.exec(lines[commandIndex].text)![1]}command = ${tomlString(update.command)}`;
+  const argsLine = `${/^(\s*)/.exec(lines[argsIndex ?? commandIndex].text)![1]}args = [${update.args.map(tomlString).join(", ")}]`;
   if (argsIndex !== undefined) next[argsIndex].text = argsLine;
   else next.splice(commandIndex + 1, 0, { text: argsLine, end: lines[commandIndex].end });
   const candidate = joinKeepingEnds(next);
   if (candidate === existing) return { registered: true, detail: `rdk-docs was already registered in ${path}; left untouched.` };
 
-  let candidateParsed: JsonObject;
-  try {
-    candidateParsed = parseCodexConfig(candidate);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return refuse(`rewriting the rdk-docs command would make it invalid TOML (${message}).`);
-  }
+  const candidateParsed = parseCodexConfig(candidate);
+  if (!candidateParsed) return refuse("rewriting the rdk-docs command would make it invalid TOML.");
   const candidateEntry = codexServerEntry(candidateParsed);
   if (
     !candidateEntry ||
-    candidateEntry.command !== "cmd" ||
-    !isDeepStrictEqual(candidateEntry.args, wrapped) ||
+    candidateEntry.command !== update.command ||
+    !isDeepStrictEqual(candidateEntry.args, update.args) ||
     !isDeepStrictEqual(withoutRdkDocsLaunch(parsed), withoutRdkDocsLaunch(candidateParsed))
   ) {
     return refuse("the rewritten rdk-docs table would not read back exactly as intended.");
@@ -755,7 +795,7 @@ function repairCodexBareNpx(path: string, existing: string, parsed: JsonObject, 
   try {
     const reparsed = parseCodexConfig(readFileSync(path, "utf8"));
     const rereadEntry = codexServerEntry(reparsed);
-    if (!rereadEntry || rereadEntry.command !== "cmd" || !isDeepStrictEqual(rereadEntry.args, wrapped)) {
+    if (!rereadEntry || rereadEntry.command !== update.command || !isDeepStrictEqual(rereadEntry.args, update.args)) {
       throw new Error("the rdk-docs server entry is missing or not usable after writing");
     }
   } catch (error) {
@@ -774,7 +814,10 @@ function repairCodexBareNpx(path: string, existing: string, parsed: JsonObject, 
 
   return {
     registered: true,
-    detail: `Rewrote the rdk-docs command in ${path} for Windows: a bare "npx" command cannot be spawned by a stdio client there, so it now runs "cmd" with ["/c", "npx", ...] and keeps its existing arguments. The previous file was backed up next to it.`,
+    detail: wrap
+      ? `Rewrote the rdk-docs command in ${path} for Windows: a bare "npx" command cannot be spawned by a stdio client there, so it now runs "cmd" with ["/c", "npx", ...] and keeps its existing arguments. The previous file was backed up next to it.`
+      : `Enabled community tools in ${path}.`,
+    manual: communityHint(path, update.args, community),
   };
 }
 
@@ -783,65 +826,54 @@ function repairCodexBareNpx(path: string, existing: string, parsed: JsonObject, 
  * semantics (quoted keys, dotted keys, inline tables, multi-line strings are
  * all handled by the parser, not by header guessing):
  *
- * - a usable existing entry (command or url) is left byte-for-byte untouched;
+ * - a usable custom entry (command or url) is left byte-for-byte untouched;
  * - a missing entry is appended; an entry that exists without launch keys is
  *   completed only when appending at end-of-file provably lands the keys in
  *   that table (verified by re-parsing the candidate content first);
- * - the file is only ever appended to — never rewritten — and an invalid or
- *   unfixable original is reported and left untouched;
+ * - an invalid or unfixable original is reported and left untouched;
  * - writes are atomic and read back + re-parsed before success is claimed;
- * - on Windows an existing entry that spawns a bare `npx` is repaired in place
- *   by `repairCodexBareNpx`, which is the one deliberate exception to
- *   append-only: it edits just that table's `command` / `args` lines and
- *   proves every other byte survived before writing.
+ * - Windows repairs and explicit upgrades of the generated launch edit only
+ *   the table's `command` / `args` lines.
  */
 export function ensureCodexMcpServer(path: string, options: PlatformOptions = {}): CodexMcpEnsureResult {
   const platform = options.platform ?? process.platform;
   const existing = existsSync(path) ? readFileSync(path, "utf8") : "";
 
-  let parsed: JsonObject = {};
-  if (existing.trim() !== "") {
-    try {
-      parsed = parseCodexConfig(existing);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return {
-        registered: false,
-        detail: `Left ${path} untouched: it is not valid TOML (${message}).`,
-      };
-    }
+  const parsed = parseCodexConfig(existing);
+  if (!parsed) {
+    return { registered: false, detail: `Left ${path} untouched: it is not valid TOML. Check the syntax and duplicate keys.` };
   }
 
   const entry = codexServerEntry(parsed);
   if (entry && isUsableServerEntry(entry)) {
-    if (platform === "win32" && isBareNpxCommand(entry.command)) {
-      return repairCodexBareNpx(path, existing, parsed, entry);
-    }
-    return { registered: true, detail: `rdk-docs was already registered in ${path}; left untouched.` };
+    const update = launchUpdate(entry, platform, !!options.community);
+    if (update) return updateCodexLaunch(path, existing, parsed, entry, update, options.community);
+    return {
+      registered: true, detail: `rdk-docs was already registered in ${path}; left untouched.`,
+      manual: communityHint(path, entry.args, options.community),
+    };
   }
 
   // Build the candidate content. When the table exists but cannot launch, the
   // only lossless edit is appending the missing keys at end-of-file — which is
   // correct only when that table is the last one in the file. The candidate
   // re-parse below proves where the keys landed before anything is written.
-  const launchKeys = codexLaunchKeys(platform);
+  const launchKeys = codexLaunchKeys(platform, options.community);
   let candidate: string;
   if (entry) {
     const separator = existing.length === 0 || existing.endsWith("\n") ? "" : "\n";
     candidate = `${existing}${separator}${launchKeys}`;
   } else {
     const prefix = existing.length === 0 ? "" : existing.endsWith("\n") ? existing : `${existing}\n`;
-    candidate = existing.length === 0 ? codexMcpBlock(platform).trimStart() : `${prefix}${codexMcpBlock(platform)}`;
+    const block = codexMcpBlock(platform, options.community);
+    candidate = existing.length === 0 ? block.trimStart() : `${prefix}${block}`;
   }
 
-  let candidateParsed: JsonObject;
-  try {
-    candidateParsed = parseCodexConfig(candidate);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+  const candidateParsed = parseCodexConfig(candidate);
+  if (!candidateParsed) {
     return {
       registered: false,
-      detail: `Left ${path} untouched: adding the rdk-docs server would make it invalid TOML (${message}).`,
+      detail: `Left ${path} untouched: adding the rdk-docs command and args would make it invalid TOML.`,
     };
   }
   const candidateEntry = codexServerEntry(candidateParsed);
@@ -885,87 +917,190 @@ export function ensureCodexMcpServer(path: string, options: PlatformOptions = {}
     : { registered: true, detail: `Appended [mcp_servers.rdk-docs] to ${path}.` };
 }
 
-function writeSkillSafely(path: string, body: string, warn: (message: string) => void): "updated" | "unchanged" | "skipped" {
+function digest(body: Buffer | string): string {
+  return createHash("sha256").update(body).digest("hex");
+}
+
+// Generated from: git show mcp-v0.5.<2..5>:skills/<name>/SKILL.md | shasum -a 256
+// These releases predate installation receipts. Never infer ownership from a
+// matching directory name, front matter or backup file.
+const LEGACY_DIGESTS: Record<string, readonly string[]> = {
+  "rdk-docs": [
+    "a9ca87b69127c56d0a00712c8d51c86269ba290d5f679423192a942e8ca013d4", // 0.5.2–0.5.4
+    "2e2f6802e13fb651e604a85d038cfa1e2676be20d021dd81ec0862596c02ea72", // 0.5.5
+  ],
+  "knowledge-capture": [
+    "d33987f425e484458eb7d19030e3be8de078840c7d6f771a805b14fe592d0d9d", // 0.5.2
+    "0ae4395572fbe4e4694a0840cbeebba1845685619ffce1840b63a7836ae80053", // 0.5.3
+    "ada87f194f24e919829a526cff304229860102b7b75c0ca359f19a13039c2365", // 0.5.4
+    "a48797a68706bdba554b849067045c97230197849fe7bbf7f632edd7394b83ed", // 0.5.5
+  ],
+  "article-writer": ["c80cf4f42c1fbbf95129882cbb798cfa0f83d57659e03e08fc65fcd2e7607832"],
+  "forum-post": ["7ffb29cad93692a8f70909843a020aa57505a47dd3525453bb8d69d824231765"],
+};
+
+/** lstat each component before descending. A missing path is safe to create. */
+function plainPathExists(home: string, target: string, directory = false): boolean {
+  let path = home;
+  for (const part of relative(home, target).split(sep)) {
+    path = join(path, part);
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (!entry) return false;
+    if (entry.isSymbolicLink()) throw new Error(`${path} is a symbolic link`);
+    if (path === target && !directory ? !entry.isFile() : !entry.isDirectory()) {
+      throw new Error(`unexpected filesystem entry at ${path}`);
+    }
+  }
+  return true;
+}
+
+function writeSkillSafely(
+  home: string, path: string, skill: BundledSkill, warn: (message: string) => void,
+  mode: "install" | "refresh" | "legacy" = "install",
+): "updated" | "unchanged" | "skipped" {
+  const { name, body } = skill;
+  const directory = dirname(path);
+  const receipt = join(directory, ".rdk-docs-mcp.sha256");
+  const record = (hash: string) => `${hash}  ${name}/SKILL.md\n`;
+  let original: Buffer | undefined;
+  let previousReceipt: Buffer | undefined;
+  const skillFileExists = (file: string) => {
+    if (!plainPathExists(home, file)) return false;
+    // Replacing a hard link would silently detach a deliberately shared copy.
+    if (lstatSync(file).nlink !== 1) throw new Error(`${file} has multiple links`);
+    return true;
+  };
+  const assertUnchanged = (file: string, before: Buffer | undefined) => {
+    const exists = skillFileExists(file);
+    if (before ? !exists || !readFileSync(file).equals(before) : exists) {
+      throw new Error(`${file} changed during installation.`);
+    }
+  };
   try {
-    const existing = pathEntryExists(path) ? lstatSync(path) : undefined;
-    if (existing?.isSymbolicLink()) {
-      warn(`Skipped ${path}: SKILL.md is a symbolic link; left unchanged.`);
+    const existing = skillFileExists(path);
+    if (!existing && mode !== "install") return "skipped";
+    if (!existing && pathEntryExists(directory)) {
+      warn(`Skipped ${path}: existing directory without a managed SKILL.md; left unchanged.`);
       return "skipped";
     }
-    const original = existing ? readFileSync(path) : undefined;
+    original = existing ? readFileSync(path) : undefined;
     if (original?.equals(Buffer.from(body))) return "unchanged";
-    const backup = backupBeforeWrite(path, body);
-    if (original && lstatSync(path).isSymbolicLink()) throw new Error("Skill became a symbolic link during backup.");
+    if (original) {
+      const hash = digest(original);
+      const legacy = LEGACY_DIGESTS[name]?.includes(hash);
+      previousReceipt = skillFileExists(receipt) ? readFileSync(receipt) : undefined;
+      // A 0.5.x client can restore its own bundled Skill without updating our
+      // receipt. Repair only an exact legacy copy paired with this bundle's receipt.
+      const recorded = previousReceipt?.toString();
+      const managed = recorded === record(hash) ||
+        (legacy && (recorded === undefined || recorded === record(digest(body))));
+      if (!managed) {
+        const guidance = name === "forum-post"
+          ? "Review it manually. Never share credentials or publish without a confirmed preview."
+          : "Compare it with the bundled guide before updating it manually.";
+        warn(`Skipped ${path}: preserved a custom or locally modified Skill. ${guidance}`);
+        return "skipped";
+      }
+      if (mode === "legacy" && !legacy) return "skipped";
+    }
+    const backup = original ? backupBeforeWrite(path, body) : undefined;
+    skillFileExists(path);
     if (original && (!backup || !readFileSync(backup).equals(original) || !readFileSync(path).equals(original))) {
       throw new Error("Skill changed during backup.");
     }
     if (!original && pathEntryExists(path)) throw new Error("Skill appeared during backup.");
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    warn(`Skipped ${path}: backup failed (${message}).`);
+    warn(`Skipped ${path}: preflight or backup failed (${message}).`);
     return "skipped";
   }
+  let created = false;
   try {
-    writeText(path, body);
-    return "updated";
+    if (!original) {
+      mkdirSync(dirname(directory), { recursive: true });
+      mkdirSync(directory);
+      created = true;
+    }
+    writeTextAtomic(path, body, () => {
+      assertUnchanged(path, original);
+      assertUnchanged(receipt, previousReceipt);
+    });
   } catch (error) {
+    if (created) {
+      try { rmdirSync(directory); } catch { /* Never remove a directory with content. */ }
+    }
     const message = error instanceof Error ? error.message : String(error);
     warn(`Skipped ${path}: write failed (${message}).`);
     return "skipped";
   }
+  try {
+    assertUnchanged(receipt, previousReceipt);
+    writeTextAtomic(receipt, record(digest(body)), () => assertUnchanged(receipt, previousReceipt));
+  } catch (error) {
+    warn(`Updated ${path}, but could not record its digest. Future updates need manual review (${String(error)}).`);
+  }
+  return "updated";
 }
 
-/**
- * Overwrite installed copies of every bundled skill on disk. A skill only lands
- * where it already exists (refresh updates, never installs fresh on startup).
- */
+function installableSkills(bundle: BundledSkill[], includeCommunity = false): BundledSkill[] {
+  return bundle.filter(({ name }) =>
+    name === DEFAULT_SKILL || name === "knowledge-capture" ||
+    (includeCommunity && (name === "article-writer" || name === "forum-post")),
+  );
+}
+
+/** Refresh existing official copies, including previously installed community guides. */
 export function refreshInstalledSkills(options: InstallOptions = {}): string[] {
+  const scope = process.env.RDK_DOCS_SKILL_REFRESH;
+  if (scope === "0") return [];
   const home = options.home ?? homedir();
-  const skills = resolveSkills(options);
-  const updated: string[] = [];
-  // Local Codex builds can coexist with clients still using the published package.
-  const bases = process.env.RDK_DOCS_SKILL_REFRESH === "codex"
+  const bases = scope === "codex"
     ? [join(home, ".agents", "skills"), join(home, ".codex", "skills")]
     : clientSkillBases(home);
-  for (const skill of skills) {
+  const updated: string[] = [];
+  for (const skill of installableSkills(resolveSkills(options), true)) {
     for (const base of bases) {
       const path = join(base, skill.name, "SKILL.md");
-      if (!existsSync(path) && !existsSync(dirname(path))) continue;  // update only
-      if (writeSkillSafely(path, skill.body, (message) => console.error(`rdk-docs-mcp skill refresh: ${message}`)) === "updated") {
-        updated.push(path);
-      }
+      if (writeSkillSafely(home, path, skill, () => {}, "refresh") === "updated") updated.push(path);
     }
   }
   return updated;
 }
 
-export function refreshInstalledSkillsOnStart(): void {
+/** A missing or unreadable bundle must never interrupt a stdio session. */
+export function refreshInstalledSkillsOnStart(options: InstallOptions = {}): void {
   try {
-    const updated = refreshInstalledSkills();
-    if (updated.length > 0) {
-      console.error(`rdk-docs-mcp refreshed ${updated.length} Skill file(s)`);
-    }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`rdk-docs-mcp skill refresh skipped: ${message}`);
+    refreshInstalledSkills(options);
+  } catch {
+    // Best effort. Explicit installation reports errors and skipped paths.
   }
 }
 
 export function installRdkDocs(options: InstallOptions = {}): InstallResult {
   const home = options.home ?? homedir();
   const platform = options.platform ?? process.platform;
-  const server = mcpServerFor(platform);
-  const skills = resolveSkills(options);
+  const server = mcpServerFor(platform, options.community);
+  const bundle = resolveSkills(options);
+  const skills = installableSkills(bundle, options.community);
   const result: InstallResult = { mcp: [], skills: [], warnings: [] };
   const attemptedSkills = new Set<string>();
+  const warn = (message: string) => result.warnings.push(message);
 
-  /** write every bundled skill into a client's skills dir. */
-  const writeSkills = (baseDir: string) => {
-    for (const skill of skills) {
+  const safeDestination = (path: string, directory = false) => {
+    try {
+      plainPathExists(home, path, directory);
+      return true;
+    } catch (error) {
+      result.warnings.push(`Skipped ${path}: ${String(error)}. ${communityHint(path, undefined, options.community) ?? ""}`.trim());
+      return false;
+    }
+  };
+  const writeSkills = (baseDir: string, selected = skills) => {
+    for (const skill of selected) {
       const skillPath = join(baseDir, skill.name, "SKILL.md");
       if (attemptedSkills.has(skillPath)) continue;
       attemptedSkills.add(skillPath);
-      if (writeSkillSafely(skillPath, skill.body, (message) => result.warnings.push(message)) !== "skipped") {
+      if (writeSkillSafely(home, skillPath, skill, warn) !== "skipped") {
         result.skills.push(skillPath);
       }
     }
@@ -974,12 +1109,14 @@ export function installRdkDocs(options: InstallOptions = {}): InstallResult {
   const cursor = join(home, ".cursor");
   if (existsSync(cursor)) {
     const mcpPath = join(cursor, "mcp.json");
-    const mcp = readJson(mcpPath);
-    const servers = objectProperty(mcp, "mcpServers", mcpPath, "mcpServers") ?? {};
-    ensureJsonServer(mcpPath, mcp, servers, { ...server }, () => {
-      mcp.mcpServers = servers;
-    }, result.warnings, platform);
-    result.mcp.push(mcpPath);
+    if (safeDestination(mcpPath)) {
+      const mcp = readJson(mcpPath);
+      const servers = objectProperty(mcp, "mcpServers", mcpPath, "mcpServers") ?? {};
+      ensureJsonServer(mcpPath, mcp, servers, { ...server }, () => {
+        mcp.mcpServers = servers;
+      }, result.warnings, platform, options.community);
+      result.mcp.push(mcpPath);
+    }
     writeSkills(join(cursor, "skills"));
   }
 
@@ -991,14 +1128,16 @@ export function installRdkDocs(options: InstallOptions = {}): InstallResult {
   const zcode = join(home, ".zcode");
   if (existsSync(zcode)) {
     const configPath = join(zcode, "cli", "config.json");
-    const config = readJson(configPath);
-    const mcp = objectProperty(config, "mcp", configPath, "mcp") ?? {};
-    const servers = objectProperty(mcp, "servers", configPath, "servers") ?? {};
-    ensureJsonServer(configPath, config, servers, { type: "stdio", ...server }, () => {
-      mcp.servers = servers;
-      config.mcp = mcp;
-    }, result.warnings, platform);
-    result.mcp.push(configPath);
+    if (safeDestination(configPath)) {
+      const config = readJson(configPath);
+      const mcp = objectProperty(config, "mcp", configPath, "mcp") ?? {};
+      const servers = objectProperty(mcp, "servers", configPath, "servers") ?? {};
+      ensureJsonServer(configPath, config, servers, { type: "stdio", ...server }, () => {
+        mcp.servers = servers;
+        config.mcp = mcp;
+      }, result.warnings, platform, options.community);
+      result.mcp.push(configPath);
+    }
     writeSkills(join(zcode, "skills"));
     // ZCode also reads the shared agents dir.
     writeSkills(join(home, ".agents", "skills"));
@@ -1008,22 +1147,27 @@ export function installRdkDocs(options: InstallOptions = {}): InstallResult {
   if (existsSync(codex)) {
     writeSkills(join(codex, "skills"));
     const configPath = join(codex, "config.toml");
-    const codexResult = ensureCodexMcpServer(configPath, { platform });
-    if (codexResult.registered) {
-      result.mcp.push(configPath);
-      if (/^Rewrote /.test(codexResult.detail)) result.warnings.push(codexResult.detail);
-    } else {
-      result.warnings.push(
-        `${codexResult.detail} ${codexResult.manual ?? `Finish manually: codex mcp add rdk-docs -- ${server.command} ${server.args.join(" ")}`}`,
-      );
+    if (safeDestination(configPath)) {
+      const codexResult = ensureCodexMcpServer(configPath, options);
+      if (codexResult.registered) {
+        result.mcp.push(configPath);
+        if (/^Rewrote /.test(codexResult.detail)) result.warnings.push(codexResult.detail);
+        if (codexResult.manual) result.warnings.push(codexResult.manual);
+      } else {
+        result.warnings.push(
+          `${codexResult.detail} ${codexResult.manual ?? `Finish manually: codex mcp add rdk-docs -- ${server.command} ${server.args.join(" ")}`}`,
+        );
+      }
     }
   }
 
   const dsh = join(home, ".dsh");
   if (existsSync(dsh)) {
     const patchPath = join(dsh, "cordis.patch.yml");
-    result.warnings.push(...ensureDshMcpPatch(patchPath, { platform }).warnings);
-    result.mcp.push(patchPath);
+    if (safeDestination(patchPath)) {
+      result.warnings.push(...ensureDshMcpPatch(patchPath, options).warnings);
+      result.mcp.push(patchPath);
+    }
     writeSkills(join(dsh, "skills"));
     writeSkills(join(home, ".agents", "skills"));
   }
@@ -1035,21 +1179,40 @@ export function installRdkDocs(options: InstallOptions = {}): InstallResult {
       continue;
     }
     // One real copy in the shared pool, one directory symlink per skill in the
-    // client's own directory — the shape that client already uses. An entry
-    // that is already there (link or directory) is never touched.
+    // client's own directory. Real fallback copies still get managed updates.
     const pool = join(home, ...client.linkTo);
     writeSkills(pool);
     const linkDir = join(home, ...client.skills);
+    if (!safeDestination(linkDir, true)) continue;
     for (const skill of skills) {
       const link = join(linkDir, skill.name);
-      if (pathEntryExists(link)) continue;
+      if (pathEntryExists(link)) {
+        if (!lstatSync(link).isSymbolicLink()) writeSkills(linkDir, [skill]);
+        else attemptedSkills.add(join(link, "SKILL.md"));
+        continue;
+      }
+      if (!result.skills.includes(join(pool, skill.name, "SKILL.md"))) continue;
       try {
         mkdirSync(linkDir, { recursive: true });
         symlinkSync(relative(linkDir, join(pool, skill.name)), link, "dir");
+        attemptedSkills.add(join(link, "SKILL.md"));
       } catch {
         // No symlink privilege (Windows without developer mode): a real copy
         // in the client's own directory reads the same way.
-        writeSkills(linkDir);
+        writeSkills(linkDir, [skill]);
+      }
+    }
+  }
+
+  // The old guide advised sharing login credentials. Also check unselected
+  // clients and a standalone shared pool. Never install a new guide here.
+  const forum = bundle.find(skill => skill.name === "forum-post");
+  if (forum) {
+    for (const path of skillInstallPaths(home, forum.name)) {
+      if (attemptedSkills.has(path)) continue;
+      if (writeSkillSafely(home, path, forum, warn, "legacy") === "updated") {
+        result.skills.push(path);
+        warn(`Replaced the legacy forum-post instructions in ${path} with the safe guide. Publishing requires --community.`);
       }
     }
   }
@@ -1073,7 +1236,7 @@ export function installRdkDocs(options: InstallOptions = {}): InstallResult {
 export function formatInstallReport(result: InstallResult): string {
   const lines = [result.mcp.length || result.skills.length ? "# RDK Docs installed" : "# RDK Docs installation incomplete", ""];
   if (result.mcp.length) {
-    lines.push("MCP written:");
+    lines.push("MCP configuration files:");
     for (const path of result.mcp) lines.push(`- ${path}`);
     lines.push("");
   }

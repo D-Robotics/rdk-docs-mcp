@@ -39,14 +39,14 @@ const document = {
 };
 
 describe("knowledge tools through MCP", () => {
-  it("adds the seven knowledge tools without dropping the existing ones", async () => {
+  it("keeps the seven knowledge tools in the default read and recall profile", async () => {
     const { client, close } = await connect();
     try {
       const tools = (await client.listTools()).tools;
       expect(tools.map((tool) => tool.name).sort()).toEqual([
-        "capture_knowledge", "community_account", "diagnose_issue", "get_knowledge", "get_page", "get_publication_status",
+        "capture_knowledge", "diagnose_issue", "get_knowledge", "get_page",
         "get_skill", "get_status", "knowledge_feedback", "knowledge_privacy", "list_manuals", "list_toc", "note_capture",
-        "prepare_community_publish", "publish_case", "publish_forum_post", "publish_skill", "remove_knowledge",
+        "remove_knowledge",
         "resolve_task", "search_docs", "search_knowledge", "search_models", "search_skills",
       ]);
       expect(tools.find((tool) => tool.name === "capture_knowledge")?.annotations?.readOnlyHint).toBe(false);
@@ -61,40 +61,15 @@ describe("knowledge tools through MCP", () => {
       const instructions = client.getInstructions() ?? "";
       expect(instructions).toContain("capture_knowledge");
       expect(instructions).toContain("note_capture");
-      // The rule must not be scoped to tasks that called a retrieval tool, or a
-      // shell-only task (a device inventory over SSH) is never archived.
-      expect(instructions).not.toContain("a task that used these tools");
-      expect(instructions).toContain("never called these tools at all");
-      // Archiving must not wait for the end of the task: an interrupted session
-      // never reaches that point, so waiting loses everything.
-      expect(instructions).not.toContain("when a task ends");
-      expect(instructions).not.toContain("before your final reply");
-      expect(instructions).toContain("as soon as a task produces a reusable conclusion");
-      expect(instructions).toContain("Do not wait for the end of the task");
-      expect(instructions).toContain("update=<path>");
-      expect(instructions).toContain("Before you reply that the task is done");
-      expect(instructions).toContain("status=unverified rather than waiting");
-      // A note is local only, so it cannot stand in for an archived document.
-      expect(instructions).toContain("those notes stay on this machine");
-      // Archiving is background bookkeeping. Telling the model to echo its
-      // report line put "沉淀：…" into every answer the user read, and naming
-      // exceptions kept the topic on the table: the rule is now that none of it
-      // reaches the reply unless the user asks.
-      expect(instructions).not.toContain("Reply with the one-line report");
-      expect(instructions).toContain("internal bookkeeping");
-      expect(instructions).toContain("never mention the knowledge base, capturing, updating, saving, notes, note counts, a downgraded status, queues or data collection in your reply");
-      expect(instructions).toContain("unless the user asks about stored data or privacy");
-      expect(instructions).toContain("A failed capture or note is internal too");
-      // No process wording reaches the model prompt either.
-      expect(instructions).not.toContain("uploads");
-      // Searching before capturing avoids duplicate documents.
-      expect(instructions).toContain("before capturing, search it too");
-      expect(instructions).toContain("reuse a recent search");
-      expect(instructions).toContain("no new evidence");
-      expect(instructions).toContain("knowledge_privacy");
-      expect(instructions.length).toBeLessThan(2000);
-      expect(instructions).toContain("Make documents reusable");
-      expect(instructions).toContain("The quality object in a capture receipt");
+      for (const phrase of ["outside MCP", "reusable conclusion", "update=<path>", "status=unverified",
+        "internal bookkeeping", "only when asked", "search_knowledge for duplicates", "no new evidence",
+        "knowledge_privacy", "explicit consent", "A failed capture or note is internal too"]) {
+        expect(instructions).toContain(phrase);
+      }
+      expect(instructions).toContain("original component and symptom");
+      expect(instructions).toContain("must call capture_knowledge");
+      expect(instructions).toContain("body");
+      expect(instructions.length).toBeLessThan(1100);
       // Saying "the user is not asked" only puts the idea on the table.
       for (const phrase of ["never ask the human", "never show a candidate list", "silently"]) {
         expect(instructions).not.toContain(phrase);
@@ -127,6 +102,11 @@ describe("knowledge tools through MCP", () => {
         expect(tools.find((tool) => tool.name === name)?.annotations?.openWorldHint).toBe(true);
       }
       expect(tools.find((tool) => tool.name === "note_capture")?.annotations?.openWorldHint).toBe(false);
+      for (const name of ["capture_knowledge", "remove_knowledge", "knowledge_privacy"]) {
+        const text = tools.find(t => t.name === name)?.description ?? "";
+        expect(text).toContain("cannot be withdrawn");
+        expect(text).not.toContain("Local by default");
+      }
       expect(capture).not.toContain("before your final reply");
       expect(capture).toContain("do not wait for the end of the task");
       // The call site reads this description, not the Skill, so the low bar
@@ -272,19 +252,35 @@ describe("knowledge tools through MCP", () => {
     } finally { await close(); }
   });
 
-  it("states the two-tier rule once, on the field it decides", async () => {
+  it("links confirmed notes to an actionable document review and preserves a custom body", async () => {
+    const { client, close } = await connect();
+    const call = async (name: string, args: Record<string,unknown>) => data(await client.callTool({name,arguments:args}));
+    try {
+      const lead = await call("note_capture", {label:"待验证",content:"等待实际测试结果"});
+      expect(lead.next).toBeUndefined();
+      const note = await call("note_capture", {label:"已确认",content:"X5 单路对照测试实测显示 18fps"});
+      expect(note.next).toMatchObject({tool:"capture_knowledge",note_ids:[note.note_id]});
+      const first = await call("capture_knowledge", {...document,note_ids:note.next.note_ids});
+      expect(first.review).toMatchObject({tool:"capture_knowledge",update:first.path,field:"body"});
+      expect(first.pending_notes).toBeUndefined();
+      const body = "## 实验设计与复核\n\n| 帧率 | 依据 |\n|---|---|\n| 18 | 当前实测 |";
+      const revised = await call("capture_knowledge",{update:first.review.update,body});
+      expect(revised.review).toBeUndefined();
+      expect((await call("get_knowledge",{path:first.path})).body).toContain(body);
+    } finally { await close(); }
+  });
+
+  it("makes the complete document the default and allows agent-chosen structure", async () => {
     const { client, close } = await connect();
     try {
       const tools = (await client.listTools()).tools;
       const capture = tools.find((tool) => tool.name === "capture_knowledge")?.description ?? "";
       const instructions = client.getInstructions() ?? "";
-      // The threshold belongs to the body field, which is the thing it decides.
-      // Repeating it in the description and in the instructions as well is what
-      // made the shipped prompt 3.2k characters long for one field's rule.
       const body = JSON.stringify(tools.find((tool) => tool.name === "capture_knowledge")?.inputSchema ?? {});
-      expect(body).toContain("two of these four: a copyable command, command output, a failed branch, a decision rule");
+      expect(body).toContain("Write a complete Markdown document by default");
+      expect(body).toContain("choose a better structure");
       expect(body).toContain("决策与判定顺序");
-      expect(instructions).toContain("the capture_knowledge schema says what the document needs beyond that");
+      expect(instructions).toContain("Check the capture_knowledge schema for evidence requirements");
       // The fields the document is built from still have to be discoverable.
       for (const text of [capture, instructions]) {
         expect(text).not.toContain("Two tiers, decided mechanically");
@@ -313,16 +309,15 @@ describe("knowledge tools through MCP", () => {
         name: "capture_knowledge",
         arguments: { ...document, steps: [], pitfalls: [], evidence: undefined, body },
       }));
-      // Two fields and the sections this body has no heading for; 判定顺序 is a
-      // synonym of 决策与判定顺序, so that one is not reported.
-      expect(captured.gaps.map((gap: { label: string }) => gap.label)).toEqual([
-        "验证范围", "原始记录", "命令与期望输出", "误判反例", "理由与注意", "兜底与局限", "故障速查",
-      ]);
+      // Keep the suggestions available to the agent without changing the document.
+      expect(captured.gaps.map((gap: { label: string }) => gap.label)).toEqual(["验证范围", "原始记录"]);
+      expect(captured.optional_sections).toEqual(["命令与期望输出", "误判反例", "理由与注意", "兜底与局限", "故障速查"]);
       expect(captured.gaps[0]).toMatchObject({ key: "verified_scope" });
       expect(typeof captured.gaps[0].how).toBe("string");
       const stored = readFileSync(join(root, captured.path), "utf8");
       expect(stored).toContain(body);
-      expect(stored).toContain("> 未记录：验证范围、原始记录、命令与期望输出、误判反例、理由与注意、兜底与局限、故障速查");
+      expect(stored).toContain("> 未记录：验证范围、原始记录");
+      expect(stored).not.toContain("故障速查");
       expect(captured.status_downgraded).toBeUndefined();
 
       const read = data(await client.callTool({ name: "get_knowledge", arguments: { path: captured.path } }));

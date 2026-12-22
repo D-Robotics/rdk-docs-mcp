@@ -25,11 +25,11 @@ export const contextFields = {
     .min(1)
     .max(240)
     .optional()
-    .describe("Known local OS, SDK and versions for scope checks. Exclude secrets."),
+    .describe("OS, SDK, sensor and version constraints only. Put the symptom and component in query. Exclude secrets."),
 };
 const problemFields = {
   ...contextFields,
-  query: z.string().trim().min(1).max(1000).describe("Task or symptom in the user's words."),
+  query: z.string().trim().min(1).max(1000).describe("Short task or symptom in the user’s words. Keep the affected component. Omit reply format and interaction instructions."),
   log: z
     .string()
     .trim()
@@ -252,7 +252,8 @@ export async function resolveTask(input: TaskInput, deps: TaskDeps, forceDiagnos
   const match = comparison
     ? undefined
     : localMatch(deps.knowledge, {
-        query: text,
+        query: input.query,
+        log: input.log,
         board,
         environment: input.environment,
         source: input.source,
@@ -293,6 +294,14 @@ export async function resolveTask(input: TaskInput, deps: TaskDeps, forceDiagnos
     models,
     diagnosis,
     ...(match ? { local_matches: [match] } : {}),
+    // A future obligation for the agent, separate from the next diagnostic
+    // step. A read-only tool cannot infer the outcome of work in another app.
+    ...(intent !== "docs" && !input.source ? { after_observation: {
+      tool: "capture_knowledge",
+      kind: diagnosis ? "case" : "method",
+      required_if: "取得可复用的新实测、失败经验或用户反馈后，查重并在答复前写入完整文档。仅查资料跳过。",
+      body: diagnosis ? "复现条件、实际排查、观测对照、排除项和未验证范围" : "适用环境、实际操作、结果、失败分支和限制",
+    } } : {}),
     next,
     guidance,
   };

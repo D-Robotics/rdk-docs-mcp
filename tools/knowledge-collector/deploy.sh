@@ -5,8 +5,8 @@
 #
 # Backs up ingest.py, knowledge.db and read-tokens.json, installs the new code
 # (ingest.py, plus read-token.py when it exists next to this script), restarts
-# the service, and checks health. A database backup is taken after a WAL
-# checkpoint, so the copy includes writes still sitting in the WAL. If the
+# the service, and checks health. SQLite's online backup includes committed
+# writes still in the WAL. A backup failure stops before installation. If the
 # restart or the health check fails, the previous code is restored and the
 # service restarted; when the rollback's restart also fails it says so and
 # reports where the backups are.
@@ -52,7 +52,9 @@ if [ "$HAS_READ_TOKEN" = "1" ]; then
 fi
 
 echo "==> backing up and installing (stamp $STAMP)"
-ssh "$HOST" sh -s -- "$STAMP" "$BACKFILL" "$HAS_READ_TOKEN" "$LOCAL_HEALTH_URL" "$PUBLIC_HEALTH_URL" <<'REMOTE_SCRIPT'
+# OpenSSH joins the arguments into shell text. Quote even an empty fifth argument.
+escaped_url=$(printf '%s\n' "$PUBLIC_HEALTH_URL" | sed "s/'/'\\\\''/g")
+ssh "$HOST" sh -s -- "$STAMP" "$BACKFILL" "$HAS_READ_TOKEN" "$LOCAL_HEALTH_URL" "'$escaped_url'" <<'REMOTE_SCRIPT'
 set -eu
 STAMP="$1"
 BACKFILL="$2"
@@ -98,26 +100,37 @@ on_exit() {
   fi
   exit "$code"
 }
-trap on_exit EXIT
 
-# -- backups first: code, then a WAL-consistent database copy, then tokens.
+# -- backups first. A live reader may prevent even a full WAL checkpoint.
+sudo python3 - "$DATA/knowledge.db" "$DATA/knowledge.db.bak-$STAMP" <<'BACKUP'
+from contextlib import closing
+import os
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+
+source, target = map(Path, sys.argv[1:])
+with TemporaryDirectory(dir=target.parent) as folder:
+    snapshot = Path(folder) / "knowledge.db"
+    uri = source.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as live:
+        with closing(sqlite3.connect(snapshot)) as backup:
+            live.backup(backup)
+    snapshot.chmod(0o600)
+    # Publish only a complete snapshot, without replacing an existing backup.
+    os.link(snapshot, target)
+BACKUP
 sudo cp "$REMOTE/ingest.py" "$REMOTE/ingest.py.bak-$STAMP"
 if [ -f "$REMOTE/read-token.py" ]; then
   sudo cp "$REMOTE/read-token.py" "$REMOTE/read-token.py.bak-$STAMP"
 fi
-# Checkpoint first: a copy taken with a live WAL is missing recent writes.
-sudo python3 -c '
-import sqlite3
-c = sqlite3.connect("/data/ddc-knowledge/knowledge.db")
-c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-c.close()
-'
-sudo cp "$DATA/knowledge.db" "$DATA/knowledge.db.bak-$STAMP"
 if [ -f "$DATA/read-tokens.json" ]; then
   sudo cp "$DATA/read-tokens.json" "$DATA/read-tokens.json.bak-$STAMP"
 fi
 
 # -- install the new code.
+trap on_exit EXIT
 sudo install -o root -g root -m 755 /tmp/ingest-new.py "$REMOTE/ingest.py"
 if [ "$HAS_READ_TOKEN" = "1" ] && [ -f /tmp/read-token-new.py ]; then
   sudo install -o root -g root -m 755 /tmp/read-token-new.py "$REMOTE/read-token.py"
@@ -152,7 +165,7 @@ if [ -n "$PUBLIC_HEALTH_URL" ]; then
   public_healthy=0
   attempt=0
   while [ "$attempt" -lt 10 ]; do
-    if curl -fsS --max-time 3 "$PUBLIC_HEALTH_URL" 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+    if curl -fsS --max-time 3 -- "$PUBLIC_HEALTH_URL" 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
       public_healthy=1
       break
     fi

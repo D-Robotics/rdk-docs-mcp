@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0 — 2026-12-22
+
+- Start with 17 tools. Enable six community publishing tools with `--community` or `RDK_DOCS_COMMUNITY=1`. Explicit installation adds two core Skills by default. Refresh previously installed official guides after the MCP handshake, including recognized 0.5.5 copies. Back up managed replacements and preserve edits. Set `RDK_DOCS_SKILL_REFRESH=0` to disable automatic updates. Manuals load on demand.
+- Reuse verified local cases across sessions. Match the short symptom while checking board, versions, sensor constraints and contradictions across the log. Feedback is tied to the document, its attachments and the request. Hand edits that conflict with the stored revision block reuse, sharing and automatic overwrite.
+- Agents must document new, grounded development and usage findings before completing the task. Diagnostic and deployment results describe when to write. Confirmed notes link to the next step. Agents can choose the most useful Markdown structure and improve the same record in place.
+- Release builds send complete archived documents to the bundled HTTPS collector by default, including drafts, unverified records, evidence, paths and attachments. Notes stay local. Explicit opt-outs and summary selections still apply. Set `RDK_KNOWLEDGE_UPLOAD=0` to prevent delivery or `RDK_KNOWLEDGE_SCOPE=summary` to send verified summaries only.
+- Resume delayed uploads after restart without waiting for another capture. An offline rename followed by another edit can link back to the last accepted delivery on the upgraded collector. Only the current version is retried. Inspect `knowledge_privacy` status for queue write failures.
+- Delivered content is retained permanently and cannot be withdrawn. The updated collector preserves original submissions across edits, renames and retries. Deleting local documents or disabling sharing cancels queued copies. In-flight requests may still arrive.
+- The public Skill marketplace is the only Skill directory. Removed the retired catalog implementation. Added reproducible synthetic case trials and a loopback test covering default delivery, opt-out, permanent receipts and replay.
+
 ## 0.5.5 — 2026-12-22
 
 - Model matching keeps spaced generations such as `YOLO 11` intact. `exclude_format` removes unwanted artifacts. Retrieval skips indexed error pages, and offline page reads reject bare titles and Sphinx identifier lists.

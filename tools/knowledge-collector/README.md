@@ -1,8 +1,9 @@
 # Knowledge collector
 
-The server side of the anonymous knowledge upload in `rdk-docs-mcp`. Every
-captured document that leaves a user's machine arrives here; this is the only
-place that sees what was collected across installs.
+The receiver for archived experience in `rdk-docs-mcp`. It stores full
+documents by default when sent by the official client. Treat received text
+and attachments as sensitive even after client-side filtering. The public
+API has no recall operation.
 
 | File | What it is |
 |---|---|
@@ -36,8 +37,8 @@ Headers on every `POST /v1/documents`:
 | `Idempotency-Key` | 64 lowercase hex characters. The same key with the same content hash is a duplicate (`202`, `duplicate: true`); the same key with a different content hash is a conflict (`409 idempotency_conflict`, with the existing `id`). |
 | `X-Content-SHA256` | 64 lowercase hex characters, and it must equal `sha256(raw request body)`. A mismatch is `400 content_hash_mismatch`. The computed digest is stored, never the header. |
 
-The response is `202 {"id", "duplicate", "revision"}` (or `400`/`409`/`503`).
-Request bodies are never logged.
+The success response is `202 {"id", "duplicate", "revision"}`. Accepted
+request bodies are stored permanently in SQLite and never written to logs.
 
 ### Request limits
 
@@ -55,7 +56,8 @@ least `48m` or nginx answers 413 before this service sees the request.
 | `title` | 1–256 characters |
 | `source` | ≤ 512 characters |
 | `captured_at` | ≤ 40 characters, optional; used only to ignore an older late revision, never for ordering |
-| `previous_title` | ≤ 256 characters, optional; the old title when a client update renamed the document, used to keep the same identity row |
+| `previous_title` | ≤ 256 characters, optional. A previously delivered title can identify the same document after a rename. |
+| `previous_submission` | Optional 64-character lowercase hex idempotency key of an earlier acknowledged receipt. Used after further edits supersede an offline rename. |
 | `server_version` | ≤ 32 characters |
 | `conclusion` / `conditions` | ≤ 4,000 characters each |
 | `verified_scope` | ≤ 2,000 characters |
@@ -95,8 +97,9 @@ rule does not apply.
 
 ## Structured payload, tier and gaps
 
-`validate` accepts, bounds and stores `previous_title` separately from the
-structured block (it is not a stored column; it only resolves the identity row).
+`validate` checks `previous_title` and `previous_submission` separately from
+the structured block. These fields resolve the current document and remain
+in the original request bytes.
 `validate_structured` accepts, bounds and stores `conclusion`, `environment`,
 `conditions`, `steps`, `evidence`, `pitfalls`, `verified_scope`, `record_paths`,
 `gaps` and `status_downgraded`, plus `tier` and `body_gaps`. All are optional: a
@@ -123,12 +126,14 @@ fields. The rule follows the writer's `tier`:
 
 - `tier = "thin"`: only `steps`, `pitfalls` and `evidence` are checked; the two
   fields and the six sections do not apply because there was no free-form body.
-- `tier = "full"`: `verified_scope`, `record_paths` and the six sections.
+- `tier = "full"` checks `verified_scope` and `record_paths` only. Writers may
+  choose their own outline. Suggested headings never raise the gap count.
 - no `tier` (an older client): the legacy rule — `verified_scope`,
   `record_paths`, and then the six sections when the body is non-empty (or the
   three thin fields when it is empty). Old-client semantics are unchanged.
 
-The six-section rule is shared with the client and covered by the same fixture
+Only legacy documents without a tier still use the six-section rule. The
+client offers these topics as optional editing hints. Tests share a fixture
 (`mcp/src/fixtures/knowledge-gap-cases.json`):
 
 1. Fences: up to 3 leading spaces then 3+ backticks or tildes open a fence; it
@@ -158,42 +163,51 @@ markers left in the writer's own body); the collector does not recompute it.
 `client_gaps` vs `gaps` comparison appears in `GET /admin/stats` as
 `quality.client_gaps_compared` and `quality.client_gaps_mismatches`.
 
-## Document identity (one document, one row)
+## Permanent receipts and current documents
 
-A document is identified by `(install_id, title)`. The client refuses to archive
-a second document under a title it already holds, so a re-upload of a title is a
-**revision of the same document**, not a new one — which is precisely what the
-0.5.3 gap-repair loop produces when it fills in what the first upload was
-missing.
+Once the collector accepts a delivery, it keeps that submission permanently.
+Neither HTTP service nor the maintenance commands can remove it.
+Disabling uploads on the client, clearing its queue or editing a local file
+leaves delivered content intact.
 
-This used to be the opposite: every re-upload inserted a row, because identity
-was `idempotency_key` built from the content hash, and a gap fix changes the
-content. One document became two rows in the library, the superseded copy
-dragged down the gap statistics, and the document count overstated how much
-knowledge existed.
+- `document_receipts` holds one immutable row per accepted `Idempotency-Key`.
+  It stores the original request body as a BLOB in `raw_body`, including
+  attachments and any additional JSON fields. It also records the computed
+  SHA-256 digest in `content_hash`, the document ID and `received_ts` in epoch
+  seconds. The only request header archived is the idempotency key.
+- `documents` holds the current version for each `(install_id, title)`. A
+  revision updates the same ID and increments `revisions`. Renaming with
+  `previous_title` moves the current row when the new title is unused. When
+  the last confirmed title is unavailable after further edits, a client can
+  link the new title to `previous_submission`. This works only for an existing
+  receipt and current row in the same installation. The original submission
+  stays in its receipt. Search, statistics and document
+  reads use only the current rows, even with a valid read token.
+- The collector commits the receipt and any document change in one SQLite
+  transaction before sending `202`. A storage failure returns `503` and
+  rolls back both writes. Rejected requests do not create receipts.
 
-- `store()` upserts on `(install_id, title)` when the unique index exists; the
-  document's `id` is kept across revisions so a reader that bookmarked it still
-  finds it, and `revisions` is the revision number (1 for the first upload, incremented by each rewrite). All writable
-  columns are updated, including `tier`, `body_gaps`, `client_gaps`,
-  `captured_at`, `received_ts` and the new `idempotency_key`/`content_hash`.
-- The response tells the cases apart: `duplicate: true` means this exact
-  payload was already stored; `revision: true` means it replaced an existing
-  document; a byte-identical payload never bumps `revisions`.
-- Same `Idempotency-Key` with a different body is a `409 idempotency_conflict`
-  with the existing `id`; it is neither a duplicate nor a revision.
-- Revisions are ordered by `captured_at` when both sides carry it: an older
-  payload that arrives after a newer revision (for example an offline outbox
-  entry whose retry fires late) is ignored and reported as `duplicate: true`
-  instead of rolling the document back. Legacy payloads without `captured_at`
-  keep the previous last-write-wins behaviour.
+Replaying a key and its original bytes returns the original ID with
+`duplicate: true`, including after later revisions, renames and restarts.
+A conflicting body under that key returns `409`. A new key creates a new
+receipt even for identical bytes. If both `captured_at` timestamps are valid
+and the incoming version is older, the collector keeps its receipt and
+returns `duplicate: true` without changing the current document. For other
+revisions it returns `revision: true`. Older clients that omit `captured_at`
+retain last-write-wins behaviour.
+
+SQLite triggers reject ordinary updates, deletes and replacements of receipts.
+This is an application guarantee. A host administrator can change the database
+or disable triggers, and a damaged disk or outdated backup can lose data.
+Allow space for every submitted version, monitor free disk space and keep
+access-controlled backups that include the receipt table.
 
 ### Collapsing duplicates an older collector left behind
 
 `init_db()` tries to create `idx_documents_identity`. If the library already holds
-duplicate titles the index cannot be built; the service still starts, prints a
-warning, and keeps inserting. Collapse them, then the index builds on the next
-start:
+duplicate titles, the service starts with a warning and new submissions
+update a matching row. The following commands preview and apply deduplication
+so the index can be built on the next start.
 
 ```sh
 sudo -u hackathon DDC_KNOWLEDGE_DIR=/data/ddc-knowledge \
@@ -202,7 +216,8 @@ sudo -u hackathon DDC_KNOWLEDGE_DIR=/data/ddc-knowledge \
   python3 /opt/ddc-knowledge/ingest.py --dedupe-documents
 ```
 
-It keeps the newest row of each document and deletes the superseded ones.
+It keeps the newest row of each document in `documents` and removes only
+superseded rows from that current view. Every receipt remains intact.
 "Newest" is ordered by `received_ts`, then `rowid`, so two rows received in the
 same second resolve deterministically (the later insert wins) instead of
 depending on an unstable sort. Stop the service first if you want no chance of
@@ -221,7 +236,7 @@ though the client judged it by `steps` / `pitfalls` / `evidence`.
 each row it renders the thin body from the stored fields exactly as the client
 does; a byte-identical body is a thin lead (`tier = thin`, gaps recomputed with
 the thin rule), anything else is a full document (`tier = full`, gaps
-recomputed with the full rule, which agrees with the legacy rule). Prose-only
+recomputed without imposing headings). Prose-only
 documents from 0.5.0–0.5.2 have `structured = 0` and are left as `tier = NULL`.
 
 ```sh
@@ -239,13 +254,22 @@ gap counts corrected from 6–8 to 0–2, and 90 full documents stayed unchanged
 
 ## Migration
 
-`init_db()` is idempotent and runs on every start: it creates the table if it is
-missing, then adds any column from `STRUCTURED_COLUMNS` that is not there yet
+`init_db()` runs on every start and creates `documents` and
+`document_receipts` if missing. It adds missing columns from `STRUCTURED_COLUMNS`
 (including `revisions`, `tier`, `body_gaps`, `client_gaps`, `captured_at` and
 `received_ts`), then backfills `received_ts` for old rows from `received_at`
 (the epoch, parsed with UTC offsets; an unparseable value becomes 0 and prints a
-warning), and creates the indexes. An existing database is migrated in place on
-the first start after an upgrade; no downtime, no dump-and-reload.
+warning), and creates the indexes.
+
+Before the first revision or deduplication, migration archives every existing
+document row that lacks a receipt, including duplicate titles. Older writers
+discarded the original request bytes, so these receipts carry the stored row
+as JSON in `legacy_snapshot`, leave `raw_body` NULL and preserve the existing
+`content_hash`. Earlier versions already overwritten by an older collector
+cannot be recovered. Later starts skip keys already archived. Migration runs
+inside a write transaction, including on startup for maintenance commands
+with `--dry-run`. Upgrade all writers together so every new delivery gets a
+receipt.
 
 Documents stored before the gap verdict existed have `gap_count`/`gaps` as
 `NULL`. Fill them once with:
@@ -336,6 +360,7 @@ ask it to.
 ```sh
 python3 test_ingest.py            # system Python 3.9
 /opt/homebrew/bin/python3.12 test_ingest.py
+python3 test_ingest.py TestReceipts TestMigration TestDedupe
 ```
 
 To run the same suite against a copy of a real database instead, point
@@ -343,17 +368,23 @@ To run the same suite against a copy of a real database instead, point
 rows are present:
 
 ```sh
-# on the host: checkpoint first so the copy has no missing WAL writes
-sudo python3 -c 'import sqlite3; c=sqlite3.connect("/data/ddc-knowledge/knowledge.db"); c.execute("PRAGMA wal_checkpoint(TRUNCATE)"); c.close()'
-sudo cp /data/ddc-knowledge/knowledge.db /tmp/knowledge-snapshot.db
-sudo cp /data/ddc-knowledge/read-tokens.json /tmp/read-tokens.json
-sudo chown $(id -un):$(id -gn) /tmp/knowledge-snapshot.db /tmp/read-tokens.json
-
-SNAPSHOT=/tmp/knowledge-snapshot.db TOKENS=/tmp/read-tokens.json \
-  python3 test_ingest.py
+# On the host, work in a private directory and snapshot the live database.
+work=$(mktemp -d) || exit 1
+sudo python3 - "$work/knowledge-snapshot.db" <<'PY_BACKUP'
+import sqlite3, sys
+from contextlib import closing
+with closing(sqlite3.connect("file:/data/ddc-knowledge/knowledge.db?mode=ro", uri=True)) as live:
+    with closing(sqlite3.connect(sys.argv[1])) as copy:
+        live.backup(copy)
+PY_BACKUP
+sudo cp /data/ddc-knowledge/read-tokens.json "$work/read-tokens.json"
+sudo chown "$(id -un):$(id -gn)" "$work/knowledge-snapshot.db" "$work/read-tokens.json"
+SNAPSHOT="$work/knowledge-snapshot.db" TOKENS="$work/read-tokens.json" python3 test_ingest.py
 ```
 
-Coverage (76 tests): migration adds every column and backfills `received_ts`
+The receipt tests exercise byte preservation across revisions, historical
+retries after a rename, SQL protections, atomic rollback and read isolation.
+The suite verifies that migration adds every column and backfills `received_ts`
 across offsets; legacy rows read as `null`/`structured = 0`; revisions keep the
 id and update every writable column; dedupe's dry run, idempotency and
 `received_ts`/rowid tie-break; hash mismatch, missing/malformed headers and 409
@@ -405,16 +436,20 @@ PUBLIC_HEALTH_URL=https://hackathon.d-robotics.cc/knowledge-ingest/healthz \
 What it does, in order:
 
 1. Uploads `ingest.py` and (when present next to the script) `read-token.py`.
-2. Backs up `ingest.py` and `read-token.py` as `*.bak-<stamp>`.
-3. Runs `PRAGMA wal_checkpoint(TRUNCATE)` and then copies `knowledge.db` to
-   `knowledge.db.bak-<stamp>` — the checkpoint comes first so the copy is not
-   missing writes still in the WAL. Backs up `read-tokens.json` too.
+2. Opens `knowledge.db` read-only and uses Python's SQLite online backup API.
+   The snapshot includes committed receipts in the WAL even when a reader
+   holds an older snapshot. The script links the finished file into place as
+   `knowledge.db.bak-<stamp>` (mode 600) without replacing an existing backup.
+3. Backs up `ingest.py`, `read-token.py` and `read-tokens.json` as
+   `*.bak-<stamp>` when present. A missing source database or any backup
+   failure stops deployment before installation or service restart.
 4. Installs the new code (`root:root`, 755), clears `__pycache__`, restarts
    `ddc-knowledge-ingest`.
-5. Waits for `http://127.0.0.1:4194/healthz` (and `PUBLIC_HEALTH_URL` when set)
-   to answer `{"ok": true}` and for the unit to be active.
-6. If the restart or a health check fails — or any step before the service is
-   proven healthy fails — it restores the previous `ingest.py`/`read-token.py`,
+5. Waits for `http://127.0.0.1:4194/healthz` to answer `{"ok": true}` and
+   for the unit to be active. If `PUBLIC_HEALTH_URL` is nonempty, the script
+   also probes it. Quote the URL in your shell when it includes `&`.
+6. If installation, restart or a health check fails, the script restores
+   the previous `ingest.py`/`read-token.py`,
    restarts the service and reports whether the rollback came back up, with the
    backup paths. A failure *after* a healthy start (for example the optional
    backfill) does not roll the code back.
@@ -424,9 +459,9 @@ What it does, in order:
 The script deploys only the collector. It does not build, bump, publish or
 install the MCP client package.
 
-Back up first if you deploy by hand: `cp ingest.py ingest.py.bak-$(date
-+%Y%m%d-%H%M%S)` and the same for `knowledge.db` (after the checkpoint) and
-`read-tokens.json`.
+For manual deployment, back up the scripts and token store first. Use
+`sqlite3.Connection.backup()` for the live database as shown in `deploy.sh`.
+Copying the main database file alone can omit committed receipts in the WAL.
 
 nginx must allow the request size the collector accepts:
 `client_max_body_size 48m;` on the `/knowledge-ingest/` location (the 0.5.4

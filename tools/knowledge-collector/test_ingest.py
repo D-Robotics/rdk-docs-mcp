@@ -309,6 +309,26 @@ class CollectorCase(unittest.TestCase):
 
 
 class TestMigration(CollectorCase):
+    def test_all_existing_rows_survive_dedupe_as_distinct_snapshots(self):
+        if self.external_fixture:
+            self.skipTest("requires the built-in pre-receipt schema")
+        self.ingest.init_db()
+        with self.ingest.connect() as conn:
+            receipts = conn.execute("SELECT * FROM document_receipts ORDER BY idempotency_key").fetchall()
+        self.assertEqual(len(receipts), len(LEGACY_ROWS))
+        for receipt, original in zip(receipts, LEGACY_ROWS):
+            snapshot = json.loads(receipt["legacy_snapshot"])
+            self.assertEqual(tuple(snapshot[column] for column in LEGACY_COLUMNS), original)
+            self.assertIsNone(receipt["raw_body"])
+            for column in ("idempotency_key", "received_ts", "content_hash"):
+                self.assertEqual(receipt[column], snapshot[column])
+            self.assertEqual(receipt["document_id"], snapshot["id"])
+        # Even the superseded row's key stays reserved after deduplication.
+        self.assertIsNone(self.row("a" * 32))
+        status, conflict = self.post(self.document(), idempotency_key="1" * 64)
+        self.assertEqual(status, 409)
+        self.assertEqual(conflict["id"], "a" * 32)
+
     def test_columns_are_added_to_an_existing_database(self):
         expected = {name for name, _decl in self.ingest.STRUCTURED_COLUMNS}
         if not self.external_fixture:
@@ -454,10 +474,15 @@ class TestWrite(CollectorCase):
 
     def test_content_hash_must_match_the_body(self):
         payload = self.document(title="哈希不匹配的一篇")
-        status, result = self.post(payload, content_hash="b" * 64)
+        key = "b" * 64
+        status, result = self.post(payload, idempotency_key=key, content_hash="b" * 64)
         self.assertEqual(status, 400, result)
         self.assertEqual(result["error"], "content_hash_mismatch")
         self.assertEqual(self.rows_for_title("哈希不匹配的一篇"), [])
+        with self.ingest.connect() as conn:
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM document_receipts WHERE idempotency_key = ?", (key,)
+            ).fetchone())
 
     def test_missing_or_malformed_headers_are_rejected(self):
         payload = self.document(title="缺少请求头的一篇")
@@ -892,28 +917,26 @@ class TestServerSideGaps(CollectorCase):
         self.assertEqual(full["gaps"], [])
         self.assertEqual(full["gap_count"], 0)
 
-    def test_full_tier_requires_both_fields_and_six_sections(self):
+    def test_full_tier_allows_custom_structure_and_reports_missing_fields(self):
         full = self.gaps_of(body="## 现象\n\n掉帧。\n\n## 处理\n\n换线。", tier="full",
                             verified_scope="已实测。", record_paths=["CAPTURE.md"])
-        self.assertEqual([gap["key"] for gap in full["gaps"]], [
-            "decision_order", "command_output", "misjudgement", "reasons", "fallback", "troubleshooting",
-        ])
-        self.assertEqual(full["gap_count"], 6)
+        self.assertEqual(full["gaps"], [])
+        self.assertEqual(full["gap_count"], 0)
         full = self.gaps_of(title="完整六节但缺字段", body=SIX_SECTIONS, tier="full")
         self.assertEqual([gap["key"] for gap in full["gaps"]], ["verified_scope", "record_paths"])
         self.assertEqual(full["gap_count"], 2)
 
-    def test_full_tier_counts_empty_sections_as_gaps(self):
+    def test_legacy_counts_empty_sections_as_gaps(self):
         body = "## 决策与判定顺序\n\nA\n\n## 命令与期望输出\n\nB\n\n## 误判反例\n\nC\n\n## 理由与注意\n\nD\n\n## 兜底与局限\n\nE\n\n## 故障速查\n"
-        full = self.gaps_of(title="空标题的一节", body=body, tier="full", verified_scope="已实测。", record_paths=["CAPTURE.md"])
+        full = self.gaps_of(title="空标题的一节", body=body, verified_scope="已实测。", record_paths=["CAPTURE.md"])
         self.assertEqual([gap["key"] for gap in full["gaps"]], ["troubleshooting"])
         body = "## 决策与判定顺序\n\nA\n\n## 命令与期望输出\n\nB\n\n## 误判反例\n\nC\n\n## 理由与注意\n\nD\n\n## 兜底与局限\n\nE\n\n## 故障速查\n\n不适用"
-        full = self.gaps_of(title="不适用的一节", body=body, tier="full", verified_scope="已实测。", record_paths=["CAPTURE.md"])
+        full = self.gaps_of(title="不适用的一节", body=body, verified_scope="已实测。", record_paths=["CAPTURE.md"])
         self.assertEqual(full["gaps"], [])
 
-    def test_full_tier_fence_rules_match_the_client(self):
+    def test_legacy_fence_rules_match_the_client(self):
         body = "## 决策与判定顺序\n\nA\n\n## 命令与期望输出\n\n```sh\n## 故障速查\necho hi\n```\n\n## 误判反例\n\nC\n\n## 理由与注意\n\nD\n\n## 兜底与局限\n\nE"
-        full = self.gaps_of(title="围栏内的伪标题", body=body, tier="full", verified_scope="已实测。", record_paths=["CAPTURE.md"])
+        full = self.gaps_of(title="围栏内的伪标题", body=body, verified_scope="已实测。", record_paths=["CAPTURE.md"])
         self.assertEqual([gap["key"] for gap in full["gaps"]], ["troubleshooting"])
 
     def test_thin_tier_only_checks_steps_pitfalls_evidence(self):
@@ -1028,19 +1051,44 @@ class TestDocumentIdentity(CollectorCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["revisions"], 1)
 
+    def test_out_of_order_revisions_in_one_second_keep_both_originals_and_the_newest_view(self):
+        title = "同秒内乱序送达"
+        latest = "2026-12-21T12:00:00.950Z"
+        first = self.post(self.document(title=title, captured_at=latest))
+        self.assertEqual(first[0], 202)
+        older = self.post(self.document(title=title, captured_at="2026-12-21T20:00:00.120+08:00"))
+        self.assertEqual(older[0], 202)
+        self.assertTrue(older[1]["duplicate"])
+        self.assertFalse(older[1]["revision"])
+        current, = self.rows_for(title)
+        self.assertEqual((current["captured_at"], current["revisions"]), (latest, 1))
+        with self.ingest.connect() as conn:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM document_receipts WHERE document_id = ?", (first[1]["id"],)
+            ).fetchone()[0], 2)
+
     def test_an_older_revision_retried_late_does_not_roll_the_document_back(self):
         newer = self.post(self.document(
             title="离线重试回退的一篇", body=SIX_SECTIONS, tier="full", captured_at="2026-12-13T03:00:00.000Z",
             verified_scope="已实测。", record_paths=["CAPTURE.md"], status="verified",
         ))
         self.assertEqual(newer[0], 202)
-        older = self.post(self.document(
+        late_payload = self.document(
             title="离线重试回退的一篇", body=SIX_SECTIONS, tier="full", captured_at="2026-12-13T01:00:00.000Z",
             status="unverified",
-        ))
+        )
+        key = "e" * 64
+        older = self.post(late_payload, idempotency_key=key)
         self.assertEqual(older[0], 202)
-        self.assertTrue(older[1]["duplicate"], "a stale retry is accepted and discarded, not retried")
+        self.assertTrue(older[1]["duplicate"], "a late arrival must not change the current document")
         self.assertFalse(older[1]["revision"])
+        self.assertEqual(self.post(late_payload, idempotency_key=key), older)
+        with self.ingest.connect() as conn:
+            receipt = conn.execute(
+                "SELECT document_id, raw_body FROM document_receipts WHERE idempotency_key = ?", (key,)
+            ).fetchone()
+        self.assertEqual(receipt["document_id"], newer[1]["id"])
+        self.assertEqual(json.loads(receipt["raw_body"]), late_payload)
         rows = self.rows_for("离线重试回退的一篇")
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["revisions"], 1)
@@ -1075,6 +1123,22 @@ class TestDocumentIdentity(CollectorCase):
         self.assertEqual(rows[0]["revisions"], 2)
         self.assertEqual(rows[0]["title"], "改标题后的一张")
 
+    def test_delayed_rename_can_match_a_prior_receipt_only_in_the_same_install(self):
+        key = "0917" * 16
+        first = self.post(self.document(title="first delivered title"), idempotency_key=key)
+        self.assertEqual(first[0], 202)
+        # Another installation presenting this key may only create its own document.
+        unrelated = self.post(self.document(title="same symptom elsewhere", install_id=INSTALL_C, previous_submission=key))
+        self.assertEqual(unrelated[0], 202)
+        self.assertNotEqual(unrelated[1]["id"], first[1]["id"])
+        self.assertEqual(self.post(self.document(title="bad link", previous_submission="bad"))[0], 400)
+        revised = self.post(self.document(title="final title", previous_submission=key))
+        self.assertEqual(revised[0], 202)
+        self.assertEqual(revised[1]["id"], first[1]["id"])
+        self.assertTrue(revised[1]["revision"])
+        self.assertEqual(len(self.rows_for("first delivered title")), 0)
+        self.assertEqual(len(self.rows_for("final title")), 1)
+
     def test_the_identity_index_exists_once_the_library_is_clean(self):
         conn = sqlite3.connect(self.db)
         try:
@@ -1084,6 +1148,115 @@ class TestDocumentIdentity(CollectorCase):
             conn.close()
         self.assertIn(self.ingest.IDENTITY_INDEX, indexes)
         self.assertIn(self.ingest.IDENTITY_INDEX, unique)
+
+
+class TestReceipts(CollectorCase):
+    def test_failed_receipt_or_document_write_rolls_back_both(self):
+        original = self.document(body="original")
+        document_id = self.post(original)[1]["id"]
+        for operation in ("INSERT ON document_receipts", "INSERT ON documents", "UPDATE ON documents"):
+            for failure in ("ABORT, 'write failed'", "IGNORE"):
+                with self.subTest(operation=operation, failure=failure), self.ingest.connect() as conn:
+                    key = hashlib.sha256((operation + failure).encode()).hexdigest()
+                    title = key if operation == "INSERT ON documents" else original["title"]
+                    conn.execute(f"""CREATE TRIGGER fail_write BEFORE {operation}
+                                     BEGIN SELECT RAISE({failure}); END""")
+                    try:
+                        response = self.post(self.document(title=title), idempotency_key=key)
+                        self.assertEqual(response, (503, {"error": "storage_unavailable"}))
+                    finally:
+                        conn.execute("DROP TRIGGER fail_write")
+                    for table in ("documents", "document_receipts"):
+                        self.assertIsNone(conn.execute(
+                            f"SELECT 1 FROM {table} WHERE idempotency_key = ?", (key,)
+                        ).fetchone())
+                    self.assertEqual(self.fetch(document_id)["body"], "original")
+
+    def test_sql_cannot_change_or_remove_a_receipt(self):
+        key = "d" * 64
+        self.assertEqual(self.post(self.document(), idempotency_key=key)[0], 202)
+        with sqlite3.connect(self.db) as conn:
+            # REPLACE can bypass a DELETE trigger on default SQLite connections.
+            conn.execute("PRAGMA recursive_triggers=OFF")
+            select = "SELECT * FROM document_receipts WHERE idempotency_key = ?"
+            original = conn.execute(select, (key,)).fetchone()
+            for sql in (
+                "UPDATE document_receipts SET raw_body = X'00' WHERE idempotency_key = ?",
+                "DELETE FROM document_receipts WHERE idempotency_key = ?",
+                "INSERT OR REPLACE INTO document_receipts "
+                "(idempotency_key, document_id, content_hash, received_ts, raw_body) "
+                "SELECT idempotency_key, document_id, content_hash, received_ts, X'00' "
+                "FROM document_receipts WHERE idempotency_key = ?",
+            ):
+                with self.subTest(sql=sql), self.assertRaises(sqlite3.IntegrityError):
+                    conn.execute(sql, (key,))
+                self.assertEqual(conn.execute(select, (key,)).fetchone(), original)
+
+    def test_retry_after_rename_and_reopen_uses_the_original_receipt(self):
+        payload = self.document(body="old")
+        key = "c" * 64
+        status, first = self.post(payload, idempotency_key=key)
+        self.assertEqual(status, 202)
+        renamed = {**payload, "title": "new title", "previous_title": payload["title"], "body": "new"}
+        self.assertEqual(self.post(renamed)[1]["id"], first["id"])
+        self.ingest.init_db()
+        self.assertEqual(self.post(payload, idempotency_key=key), (202, {**first, "duplicate": True}))
+        status, conflict = self.post({**payload, "body": "conflict"}, idempotency_key=key)
+        self.assertEqual(status, 409)
+        self.assertEqual(conflict["id"], first["id"])
+        with self.ingest.connect() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM document_receipts WHERE document_id = ?", (first["id"],)
+            ).fetchone()[0]
+        self.assertEqual(count, 2)
+        self.assertEqual(self.get("/admin/documents", params={"q": payload["title"]})[1]["count"], 0)
+        latest = self.fetch(first["id"])
+        self.assertEqual((latest["title"], latest["body"], latest["revisions"]), ("new title", "new", 2))
+
+    def test_revisions_keep_exact_bytes_but_readers_only_see_the_latest_document(self):
+        payload = self.document(
+            body="superseded-text",
+            attachments=[{"name": "old.txt", "content": "已送达"}],
+        )
+        original = json.dumps(payload, ensure_ascii=False, indent=2).encode() + b"\n"
+        updated = json.dumps({**payload, "body": "corrected", "attachments": []}).encode()
+        first = self.post(None, idempotency_key="a" * 64, body_bytes=original)
+        self.assertEqual(first[0], 202)
+        document_id = first[1]["id"]
+        second = self.post(None, idempotency_key="b" * 64, body_bytes=updated)
+        self.assertEqual(second, (202, {"id": document_id, "duplicate": False, "revision": True}))
+
+        with self.ingest.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM document_receipts WHERE document_id = ? ORDER BY idempotency_key",
+                (document_id,),
+            ).fetchall()
+        self.assertEqual([r["raw_body"] for r in rows], [original, updated])
+        for row, raw in zip(rows, (original, updated)):
+            self.assertEqual(row["content_hash"], hashlib.sha256(raw).hexdigest())
+            self.assertIsInstance(row["received_ts"], int)
+            self.assertIsNone(row["legacy_snapshot"])
+        latest = self.fetch(document_id)
+        self.assertEqual(latest["body"], "corrected")
+        self.assertEqual(latest["attachments"], [])
+        self.assertEqual(latest["received_ts"], rows[1]["received_ts"])
+        self.assertNotIn("raw_body", latest)
+        self.assertNotIn("legacy_snapshot", latest)
+        self.assertEqual(self.get("/admin/documents", params={"q": "superseded-text"})[1]["count"], 0)
+        self.assertEqual(self.get("/admin/receipts")[0], 404)
+        self.assertEqual(self.get(f"/admin/documents/{document_id}/history")[0], 404)
+
+    def test_no_network_deletion_even_with_a_read_token(self):
+        document_id = self.post(self.document())[1]["id"]
+        for port, route in [(self.ingest_port, "v1"), (self.admin_port, "admin")]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("DELETE", f"/{route}/documents/{document_id}",
+                             headers={"Authorization": f"Bearer {TEST_TOKEN}"})
+                self.assertEqual(conn.getresponse().status, 501)
+            finally:
+                conn.close()
+        self.assertIsNotNone(self.row(document_id))
 
 
 class TestDedupe(CollectorCase):
@@ -1118,8 +1291,13 @@ class TestDedupe(CollectorCase):
             self.assertEqual(newer["received_ts"], 1000)
             dry = self.ingest.dedupe_documents(dry_run=True)
             self.assertEqual(dry["documents_superseded"], 1, "a dry run must find it without writing")
+            archived = "SELECT legacy_snapshot FROM document_receipts WHERE document_id = ?"
+            self.assertIsNone(conn.execute(archived, ("2" * 32,)).fetchone())
             real = self.ingest.dedupe_documents()
             self.assertEqual(real["documents_superseded"], 1)
+            snapshot = conn.execute(archived, ("2" * 32,)).fetchone()
+            self.assertIsNotNone(snapshot)
+            self.assertEqual(json.loads(snapshot[0])["body"], "older ts, higher rowid")
             kept = list(conn.execute("SELECT id, body FROM documents WHERE title = ?", (title,)))
         finally:
             conn.close()
@@ -1786,7 +1964,8 @@ class TestReadToken(CollectorCase):
         revoked = self.run_token("revoke", "alice", tokens_path=path)
         self.assertEqual(revoked.returncode, 0, revoked.stderr)
         self.assertIn("revoked 1", revoked.stdout)
-        self.assertEqual(json.loads(open(path, encoding="utf-8").read())["tokens"], {})
+        with open(path, encoding="utf-8") as token_file:
+            self.assertEqual(json.load(token_file)["tokens"], {})
 
         again = self.run_token("revoke", "alice", tokens_path=path)
         self.assertNotEqual(again.returncode, 0)
@@ -1801,6 +1980,102 @@ class TestReadToken(CollectorCase):
         self.assertEqual(revoked.returncode, 0, revoked.stderr)
         self.assertEqual(self.get("/admin/stats", token=token)[0], 401)
         self.assertEqual(self.get("/admin/stats", token=TEST_TOKEN)[0], 200)
+
+
+@unittest.skipUnless(os.name == "posix", "deploy.sh requires a POSIX shell")
+class TestDeploy(unittest.TestCase):
+    """Run the deploy script with a private PATH and a temporary host."""
+
+    def setUp(self):
+        from pathlib import Path
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.host = Path(temp.name)
+        self.db = self.host / "knowledge.db"
+        self.backup = self.host / "knowledge.db.bak-test"
+        self.db.touch()
+        (self.host / "ingest.py").write_text("previous")
+        script = Path(HERE, "deploy.sh").read_text()
+        for path in ("/opt/ddc-knowledge", "/data/ddc-knowledge", "/tmp"):
+            script = script.replace(path, ".")
+        (self.host / "deploy.sh").write_text(script)
+
+        for cmd in ("sh", "dirname", "cp", "grep", "sed"):
+            (self.host / cmd).symlink_to(shutil.which(cmd))
+        (self.host / "python3").symlink_to(sys.executable)
+        commands = {
+            "date": "echo test",
+            "scp": ":",
+            "sleep": ":",
+            # OpenSSH joins the command arguments and the remote shell parses them again.
+            "ssh": 'shift; unset PUBLIC_HEALTH_URL; exec sh -c "$*"',
+            "sudo": """case "$1" in
+                cp|python3) exec "$@" ;;
+                install|systemctl) echo "$@" >> changes ;;
+                rm) : ;;
+                *) exit 1 ;;
+            esac""",
+            "curl": """for url do :; done
+                echo "$url" >> probes
+                echo '{"ok":true}'""",
+        }
+        for cmd, body in commands.items():
+            stub = self.host / cmd
+            stub.write_text("#!/bin/sh\n" + body + "\n")
+            stub.chmod(0o700)
+
+    def deploy(self, url=None):
+        env = {"PATH": str(self.host)}
+        if url is not None:
+            env["PUBLIC_HEALTH_URL"] = url
+        return subprocess.run(
+            ["/bin/sh", "deploy.sh", "test-host"], cwd=self.host, env=env,
+            capture_output=True, text=True, timeout=15,
+        )
+
+    def test_public_probe_is_optional(self):
+        run = self.deploy()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((self.host / "probes").read_text().splitlines(), ["http://127.0.0.1:4194/healthz"])
+
+    def test_public_probe_preserves_literal_query(self):
+        url = "https://example.invalid/healthz?name=O'Brien&tag=$(printf changed)"
+        run = self.deploy(url)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((self.host / "probes").read_text().splitlines(), ["http://127.0.0.1:4194/healthz", url])
+
+    def test_backup_includes_committed_receipts_while_reader_pins_wal(self):
+        writer = sqlite3.connect(self.db, isolation_level=None)
+        self.addCleanup(writer.close)
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE document_receipts(raw_body BLOB)")
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        reader = sqlite3.connect(self.db)
+        self.addCleanup(reader.close)
+        reader.execute("BEGIN")
+        self.assertEqual(reader.execute("SELECT * FROM document_receipts").fetchall(), [])
+        writer.execute("INSERT INTO document_receipts VALUES (?)", (b"committed",))
+
+        run = self.deploy()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        snapshot = sqlite3.connect(self.backup.as_uri() + "?mode=ro&immutable=1", uri=True)
+        self.addCleanup(snapshot.close)
+        self.assertEqual(snapshot.execute("SELECT * FROM document_receipts").fetchall(), [(b"committed",)])
+
+    def test_missing_database_stops_before_install_or_restart(self):
+        self.db.unlink()
+        run = self.deploy()
+        self.assertNotEqual(run.returncode, 0)
+        self.assertFalse(self.db.exists())
+        self.assertFalse((self.host / "changes").exists())
+
+    def test_existing_backup_is_never_replaced(self):
+        self.backup.write_bytes(b"previous backup")
+        run = self.deploy()
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(self.backup.read_bytes(), b"previous backup")
+        self.assertFalse((self.host / "changes").exists())
 
 
 if __name__ == "__main__":

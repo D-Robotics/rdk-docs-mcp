@@ -326,9 +326,10 @@ describe("document rendering, front matter and index", () => {
     ]);
     expect(document.indexOf("## 坑")).toBeLessThan(document.indexOf("## 判定顺序"));
     expect(document.indexOf("## 判定顺序")).toBeLessThan(document.indexOf("## 原始记录"));
-    expect(result.gaps.map((gap: { label: string }) => gap.label)).toEqual(SECTION_LABELS.slice(1));
+    expect(result.gaps).toEqual([]);
+    expect(result.optional_sections).toEqual(SECTION_LABELS.slice(1));
     expect(result.missing).toBeUndefined();
-    expect(document).toContain(`> 未记录：${SECTION_LABELS.slice(1).join("、")}`);
+    expect(document).not.toContain("> 未记录：");
   });
 
   it("keeps a document without a body byte-identical to the field-only shape", () => {
@@ -446,6 +447,22 @@ describe("document rendering, front matter and index", () => {
 });
 
 describe("validation, downgrade and tool rules", () => {
+  it.each([["LOG.txt", "log.txt"],["résumé.txt","re\u0301sume\u0301.txt"]])(
+    "rejects portable attachment collisions before writing either file (%s / %s)", (first, alias) => {
+      const knowledge = store();
+      const original = { name:first, content:"original", purpose:"control" };
+      const changed = { ...original, name:alias, content:"changed" };
+      expect(codeOf(() => knowledge.capture(content({attachments:[original,changed]})))).toBe("invalid_input");
+      expect(knowledge.list()).toHaveLength(0);
+      const path = String(knowledge.capture(content({attachments:[original]})).path);
+      for (const patch of [{ attachments:[changed] }, { remove_attachments:[alias] },
+        { attachments:[changed], remove_attachments:[first] }]) {
+        expect(codeOf(() => knowledge.capture({ update:path, ...patch }))).toBe("invalid_input");
+        expect(knowledge.documentForUpload(path).attachments).toEqual([original]);
+      }
+    },
+  );
+
   it("rejects control and line-separator characters in attachment names", () => {
     const knowledge = store();
     for (const bad of ["a\u0085b.txt", "a\u2028b.txt", "a\u2029b.txt"]) {
@@ -586,6 +603,32 @@ describe("credential scanning", () => {
     const started = performance.now();
     expect(hits("token".repeat(40_000))).toEqual([]);
     expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
+  it("blocks embedded camera credentials, auth cookies and literal password flags before writing", () => {
+    const knowledge = store();
+    for (const text of ["rtsp://camera:pw@192.168.2.3/stream", "https://viewer:a%40b@cam.example.org/",
+      "curl -H 'Cookie: session_id=testabc' /", "Set-Cookie: sid=xyz; HttpOnly",
+      "tool --password 'pass with space'", "tool --password=abc123", "tool --token short"]) {
+      expect(codeOf(() => knowledge.capture(createInput({ attachments:[{name:"trace.txt",purpose:"测试",content:text}] }))),text)
+        .toBe("secret_detected");
+    }
+    for (const safe of ["rtsp://camera.example.org/live","rtsp://<user>:<password>@camera/live",
+      "tool --password <password>", "tool --password-stdin", "tool --token $TOKEN", "设置 Cookie 属性"]) {
+      expect(scanSecrets(safe),safe).toEqual([]);
+    }
+  });
+
+  it("enforces the receiver limit on retained and new attachments together before mutating files", () => {
+    const knowledge = store();
+    const files = Array.from({length:21}, (_, i) => ({name:i+".txt",content:"a",purpose:"观测"}));
+    const { path } = knowledge.capture(createInput({ attachments:files.slice(0,20) }));
+    const update = {update:String(path),attachments:[files[20]]};
+    const before = knowledge.documentForUpload(String(path));
+    expect(codeOf(() => knowledge.capture(update))).toBe("invalid_input");
+    expect(knowledge.documentForUpload(String(path))).toEqual(before);
+    knowledge.capture({...update,remove_attachments:["0.txt"]});
+    expect(knowledge.documentForUpload(String(path)).attachments).toHaveLength(20);
   });
 
   it("refuses a credential in every local string field, attachment part, and note field", () => {
@@ -1224,7 +1267,7 @@ describe("attachments", () => {
     expect(knowledge.list().map((doc) => doc.title)).toEqual(["附件名称规则"]);
   });
 
-  it("reports missing table files by omission and keeps the table as the only truth", () => {
+  it.each(["missing", "modified"])("prevents reuse, upload or overwrite of a %s attachment", (change) => {
     const knowledge = store();
     const doc = knowledge.capture(
       content({
@@ -1236,9 +1279,35 @@ describe("attachments", () => {
       }),
     );
     const directory = join(knowledge.root, (doc.path as string).replace(/\.md$/, ""));
-    rmSync(join(directory, "b.txt"));
-    expect(knowledge.read(doc.path as string).attachments.map((entry: { name: string }) => entry.name)).toEqual(["a.txt", "b.txt"]);
-    expect(knowledge.documentForUpload(doc.path as string).attachments.map((entry) => entry.name)).toEqual(["a.txt"]);
+    const path = String(doc.path);
+    const attachment = join(directory, "b.txt");
+    if (change === "missing") rmSync(attachment);
+    else writeFileSync(attachment, "C\n");
+    expect(knowledge.read(path).attachments).toMatchObject([{ name: "a.txt" }, { name: "b.txt" }]);
+    expect(knowledge.read(path, "reuse")).toEqual({ path, available: false });
+    expect(codeOf(() => knowledge.documentForUpload(path))).toBe("invalid_document");
+    expect(codeOf(() => knowledge.capture({ update: path, remove_attachments: ["a.txt"] }))).toBe("invalid_document");
+    expect(readFileSync(join(directory, "a.txt"), "utf8")).toBe("A\n");
+    if (change === "missing") expect(existsSync(attachment)).toBe(false);
+    else expect(readFileSync(attachment, "utf8")).toBe("C\n");
+    writeFileSync(attachment, "B\n");
+    expect(knowledge.documentForUpload(path).attachments.map((entry) => entry.content)).toEqual(["A\n", "B\n"]);
+  });
+
+  it("never promotes orphan files to evidence, attachments or uploads on update", () => {
+    const knowledge = store();
+    const path = String(knowledge.capture(content({ status: "draft", evidence: undefined })).path);
+    const file = join(knowledge.root, path.slice(0, -3), "private.txt");
+    writeFileSync(file, "private data");
+    const updated = knowledge.capture({ update: path, status: "verified" });
+    expect(updated).toMatchObject({ status: "unverified", status_downgraded: { reason: "no_evidence" } });
+    expect(updated.attachments_kept).toBeUndefined();
+    expect(knowledge.read(path)).toMatchObject({ attachments: [], orphan_files: ["private.txt"] });
+    expect(knowledge.documentForUpload(path).attachments).toEqual([]);
+    expect(codeOf(() => knowledge.capture({
+      update: path, attachments: [{ name: "private.txt", purpose: "同名新文件", content: "overwritten" }],
+    }))).toBe("invalid_document");
+    expect(readFileSync(file, "utf8")).toBe("private data");
   });
 });
 
@@ -1727,6 +1796,26 @@ describe("search and listing", () => {
     knowledge.remove(first.path as string);
     expect(knowledge.list().map((document) => document.title)).toEqual(["留下的一篇"]);
     expect(knowledge.search({ query: "删掉", limit: 5 }).hits).toHaveLength(0);
+  });
+
+  it("runs cancellation under the lock with a validated canonical path before deleting anything", () => {
+    const knowledge = store();
+    const path = String(knowledge.capture(content()).path);
+    const absolute = join(knowledge.root, path);
+    const calls: string[] = [];
+    const beforeRemove = (canonical: string) => {
+      calls.push(canonical);
+      expect(existsSync(join(knowledge.root, ".lock"))).toBe(true);
+      expect(existsSync(absolute)).toBe(true);
+      expect(existsSync(recordPathFor(absolute))).toBe(true);
+      throw new Error("queue unavailable");
+    };
+    expect(codeOf(() => knowledge.remove("docs/method/absent.md", beforeRemove))).toBe("not_found");
+    expect(() => knowledge.remove(`./${path}`, beforeRemove)).toThrow("queue unavailable");
+    expect(calls).toEqual([path]);
+    expect(existsSync(recordPathFor(absolute))).toBe(true);
+    expect(existsSync(absolute)).toBe(true);
+    expect(existsSync(join(knowledge.root, ".lock"))).toBe(false);
   });
 
   it("removes a document with its attachments and rebuilds the index", () => {

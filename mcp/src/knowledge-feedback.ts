@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { KnowledgeDocument, KnowledgeStore } from "./knowledge-store.js";
+import type { KnowledgeStore } from "./knowledge-store.js";
 
 export const feedbackInput = z
   .object({
@@ -15,7 +15,6 @@ type Feedback = z.infer<typeof feedbackInput>;
 const MAX_OUTCOMES = 512;
 const history = z.array(feedbackInput).max(MAX_OUTCOMES);
 const issued = new WeakMap<KnowledgeStore, Map<string, { path: string; version: string }>>();
-const versions = new WeakMap<KnowledgeDocument, string>();
 
 export function knowledgeRecallEnabled(): boolean {
   return process.env.RDK_KNOWLEDGE_RECALL?.trim() !== "0";
@@ -25,19 +24,8 @@ function digest(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 32);
 }
 
-// Keep only a content fingerprint in memory. Store.list() replaces parsed
-// document objects on change, including updates by another MCP process.
-function version(doc: KnowledgeDocument): string {
-  let value = versions.get(doc);
-  if (!value) {
-    value = digest(JSON.stringify([doc.path, doc.date, doc.title, doc.tags, doc.body]));
-    versions.set(doc, value);
-  }
-  return value;
-}
-
-export function feedbackId(doc: KnowledgeDocument, intent: string): string {
-  return digest(version(doc) + intent);
+export function feedbackId(version: string, intent: string): string {
+  return digest(version + intent);
 }
 
 export function outcomes(store: KnowledgeStore): Map<string, Feedback["outcome"]> {
@@ -50,10 +38,10 @@ export function outcomes(store: KnowledgeStore): Map<string, Feedback["outcome"]
   }
 }
 
-export function allowFeedback(store: KnowledgeStore, doc: KnowledgeDocument, id: string): void {
+export function allowFeedback(store: KnowledgeStore, path: string, version: string, id: string): void {
   const ids = issued.get(store) ?? new Map<string, { path: string; version: string }>();
   ids.delete(id);
-  ids.set(id, { path: doc.path, version: version(doc) });
+  ids.set(id, { path, version });
   if (ids.size > MAX_OUTCOMES) ids.delete(ids.keys().next().value!);
   issued.set(store, ids);
 }
@@ -69,7 +57,7 @@ export function recordFeedback(store: KnowledgeStore, input: Feedback): { record
   try {
     store.updateFeedback((raw) => {
       const doc = store.list().find((item) => item.path === target.path);
-      if (!doc || version(doc) !== target.version || !store.read(doc.path, "reuse").available) {
+      if (!doc || store.reuseVersion(doc) !== target.version) {
         throw new Error("Stale local match");
       }
       const rows = history.parse(JSON.parse(raw)).filter((item) => item.feedback_id !== row.feedback_id);

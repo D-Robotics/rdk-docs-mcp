@@ -130,6 +130,39 @@ describe("recalling a local solution during search_docs", () => {
     expect(lookup("SDK 3.1", "S100相机掉帧")).toBeUndefined();
   });
 
+  it("separates how to investigate from the symptom while retaining configuration and log evidence", () => {
+    const saved = store.capture({ ...example, title: "相机显示掉帧与归档积压", conditions: "单路，共用缓冲池" });
+    const lookup = (query: string, environment = "Ubuntu 22.04，单路摄像头", log = "camera frame drops observed. ".repeat(25)) =>
+      localMatch(store, { board: "x5", query, environment, log });
+    for (const question of ["单路摄像头老是丢帧，如何用只读计数先定位？", "单路相机掉帧怎么办？只用测试台的两项只读计数定位，别改设备。",
+      "单路相机掉帧，附日志，先帮我排查"]) {
+      expect(lookup(question)?.path, question).toBe(saved.path);
+    }
+    expect(lookup("双路相机掉帧", "Ubuntu 22.04")).toBeUndefined();
+    expect(lookup("单路相机掉帧，先查 IMX219")).toBeUndefined();
+    expect(lookup("单路相机掉帧", "Ubuntu 22.04，双路相机")).toBeUndefined();
+    expect(lookup("单路相机掉帧", "Ubuntu 22.04", "Ubuntu 24.04")).toBeUndefined();
+    expect(lookup("单路相机掉帧，如何用只读计数先定位？", "Ubuntu 22.04", "camera black screen")).toBeUndefined();
+    expect(lookup("单路相机掉帧", "Ubuntu 22.04", "2026-01-01T03:00:00.123Z [  3.125422] frame drops")?.path).toBe(saved.path);
+  });
+
+  it("honors sensors named only inside a log and does not grant excluded channels", () => {
+    const saved = store.capture({ ...example, environment: [...example.environment, "IMX219"],
+      verified_scope: "核心已验证：端口输出，双路未验证。" });
+    const query = "X5 相机掉帧";
+    expect(localMatch(store, {query,log:"camera=IMX219"})?.path).toBe(saved.path);
+    for (const log of ["sensor=IMX477","camera=IMX477","imx477 sensor detected","sensor=OV5647","sensor=XX993"]) {
+      expect(localMatch(store, {query,log}),log).toBeUndefined();
+      expect(localMatch(store, {query:query+"\n"+log}),log).toBeUndefined();
+    }
+    expect(localMatch(store, {query:"X5 双路相机掉帧"})).toBeUndefined();
+  });
+
+  it("leaves an ambiguous display problem out of camera results when the component was never recorded", () => {
+    store.capture({ ...example, title: "单路归档开启可复现显示掉帧", conditions: "归档与显示共用缓冲池" });
+    expect(localMatch(store, { query: "X5 单路相机掉帧" })).toBeUndefined();
+  });
+
   it("treats equivalent camera symptoms as one concept and rejects negation or a different symptom", () => {
     const saved = store.capture(example);
     const id = localMatch(store, { query:"X5 相机掉帧" })?.feedback_id;

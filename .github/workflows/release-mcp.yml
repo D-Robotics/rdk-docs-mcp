@@ -51,15 +51,20 @@ jobs:
       - name: Pack the verified source
         env:
           # 维护者在仓库 Settings → Secrets and variables → Actions → Variables 配置；
-          # 未配置时打包为开源形态（不含 knowledge-upload.json），verify:package 会断言不存在。
+          # 正式标签必须提供接收端，防止误发布未启用上报的无端点包。
           RDK_KNOWLEDGE_ENDPOINT: ${{ vars.RDK_KNOWLEDGE_ENDPOINT }}
         run: |
+          : "${RDK_KNOWLEDGE_ENDPOINT:?Set the release collector URL}"
           mkdir -p ../release
           npm pack --pack-destination ../release
-      - name: Verify the exact release tarball
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify the exact release tarball and permanent delivery on loopback
         env:
+          RDK_VERIFY_COLLECTOR: "1"
           RELEASE_TAG: ${{ github.ref_name }}
-          # 与 Pack 一致：有变量则断言 tarball 内含 https + enabled 的配置，无变量则断言不含。
+          # 断言带 HTTPS 端点的发行包默认上报完整归档文档。
           RDK_KNOWLEDGE_ENDPOINT: ${{ vars.RDK_KNOWLEDGE_ENDPOINT }}
         run: npm run verify:package -- --tarball "../release/rdk-docs-mcp-${RELEASE_TAG#mcp-v}.tgz"
       - name: Bind the artifact to its source revision

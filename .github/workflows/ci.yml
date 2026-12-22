@@ -30,6 +30,14 @@ jobs:
         env:
           RDK_DOCS_OFFLINE: "1"
 
+      - name: Replay synthetic task sessions
+        run: node scripts/replay-tasks.mjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test delivery, opt-out and permanent receipts
+        run: node scripts/knowledge-roundtrip.mjs
+
   collector:
     runs-on: ubuntu-latest
     timeout-minutes: 10

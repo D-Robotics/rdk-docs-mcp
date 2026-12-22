@@ -8,7 +8,7 @@ import { FORUM_ID, getForumTopic, isForumRef, listForumTopics, searchForum } fro
 import { fetchText, type HttpGet } from "./http.js";
 import { pageUrl } from "./link-check.js";
 import { findRspressPage, isRspressShell, loadRspressDocs, normalizeDocPath } from "./rspress.js";
-import { contextBoards, manualMatchesBoards, markPackagedIndex, primeIndex } from "./bm25.js";
+import { contextBoards, manualMatchesBoards, markPackagedIndex } from "./bm25.js";
 import { applyOfficialPath, matchOfficialPath, searchGuidance } from "./routes.js";
 import { focusQuery } from "./query-focus.js";
 import { fusePageHits, groupHits, matchQuality, normalizeAltQueries, searchManuals } from "./search.js";
@@ -234,7 +234,7 @@ const inFlight = new WeakMap<HttpGet, Map<string, Promise<IndexedDoc[]>>>();
 async function loadIndex(manual: Manual, http: HttpGet): Promise<IndexedDoc[]> {
   const cached = recallIndex(http, manual.id);
   if (cached) return cached;
-  // Share each pending load with warm-up, without waiting for other manuals.
+  // Coalesce concurrent requests for the same manual.
   const pending = inFlight.get(http) ?? new Map<string, Promise<IndexedDoc[]>>();
   inFlight.set(http, pending);
   const current = pending.get(manual.id);
@@ -328,29 +328,6 @@ export async function loadIndexFromOrigin(
     return compactSphinxIndex(body, manual.id, manual.basePath);
   }
   return [];
-}
-
-let indexWarm: Promise<void> | undefined;
-
-/** Load packaged manuals and their posting tables before the first query. */
-export function warmSearchIndex(http: HttpGet = fetchText): Promise<void> {
-  if (!indexWarm) indexWarm = warmSearchIndexNow(http);
-  return indexWarm;
-}
-
-async function warmSearchIndexNow(http: HttpGet): Promise<void> {
-  const manuals = listManuals().filter((manual) => manual.searchable);
-  await Promise.all(
-    manuals.map(async (manual) => {
-      try {
-        const docs = await loadIndex(manual, http);
-        primeIndex(docs);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.error(`Warm index for ${manual.id} failed: ${message}`);
-      }
-    }),
-  );
 }
 
 export async function searchDocs(

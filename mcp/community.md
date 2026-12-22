@@ -1,20 +1,26 @@
-# 社区发布
+# 可选的社区发布
 
-本版本增加案例、Skill 和论坛帖子发布。原有七个检索工具（含 `get_status`）保持可用。
+本文对应 **0.6.0**。默认连接有 17 个工具，可读手册、公开论坛、模型和社区技能中心。需要本人提交案例、Skill 或论坛帖子时，再开启社区扩展。该设置与本机知识分享开关独立。
+
+## 连接社区扩展
+
+先用 `npm view rdk-docs-mcp dist-tags.latest` 核对版本。若仍为旧版本，请参阅对应版本的说明。确认版本符合预期后，使用 `npx -y rdk-docs-mcp@latest --install --community` 安装或升级。该模式安装 `rdk-docs`、`knowledge-capture`、`forum-post` 和 `article-writer` 四个 Skill。若使用自定义启动配置，给 MCP 进程追加 `--community` 或设置 `RDK_DOCS_COMMUNITY=1`，重载后检查 `get_status` 的 `capabilities.community_publishing` 为 `true`。详细配置见[安装说明](install.md)。
+
+扩展连接共 23 个工具。用 `tools/list` 检查额外的六项，包括 `community_account`、`prepare_community_publish`、`publish_case`、`publish_skill`、`publish_forum_post` 和 `get_publication_status`。若工具缺失，先保留本地草稿并修复连接。旧版用户请重装审核过的发帖指南，跳过的自定义副本需手动核对。不要使用旧指引索取、导出或转发会话凭据。
 
 ## 登录自己的账号
 
-1. 调用 `community_account({action:"login"})`，由使用者在独立浏览器中自行登录。
-2. 登录后调用 `community_account({action:"complete_login"})`。它进入论坛完成 SSO，将本人的会话保存在本机私有文件中。
-3. `community_account({action:"status"})` 返回社区和论坛实际用户名。两处用户名可以不同，发布预览会显示本次使用的身份。
+1. 调用 `community_account({action:"status"})`，核对实际社区和论坛用户名。两处用户名可以不同。若论坛身份为 `null`，先查 `forum_status` 并恢复本人登录。
+2. 需要登录时调用 `community_account({action:"login"})`，由使用者在独立浏览器中自行登录。
+3. 登录后调用 `community_account({action:"complete_login"})`，由工具完成论坛 SSO 并将本人的会话保存在本机私有文件中。重新核对身份，账号不符时停止提交。
 
-交互登录需要可执行的 `agent-browser` 及其浏览器运行时。默认凭据文件为 `~/.config/rdk-docs-mcp/community-auth.json`，权限为 600；浏览器使用独立 profile。`RDK_COMMUNITY_AUTH_FILE` 可指定私有会话文件。已有个人凭据也可由客户端环境变量 `RDK_COMMUNITY_TOKEN`、`RDK_FORUM_COOKIE` 提供。不要把密码、Token 或 Cookie 发到聊天或工具参数中。
+交互登录需要可执行的 `agent-browser` 及其浏览器运行时。默认凭据文件为 `~/.config/rdk-docs-mcp/community-auth.json`，使用独立浏览器配置。`RDK_COMMUNITY_AUTH_FILE` 可指定私有会话文件。不要把密码、Token 或 Cookie 发到聊天或工具参数中。
 
 `community_account({action:"logout"})` 清除本机凭据文件；环境变量和浏览器登录态仍由使用者自行管理。登录过期后重新执行登录流程，不切换到官方账号或机器人账号。
 
 ## 准备与确认
 
-调用 `prepare_community_publish({content:{kind:..., ...}})`。预览只检查文件与账号，不上传附件或发布内容；案例会通过社区的只读源预览接口获取仓库 README 和提交版本。向用户展示作者、发布去向、正文／仓库 README、素材和协议声明，得到用户确认后再调用对应的发布工具。
+按下面的示例构造 `prepare_community_publish` 入参，换成实际内容与文件路径。预览会核对文件和账号，案例还会通过社区只读接口获取公开仓库的 README 和提交版本。此时不会上传附件或发布内容。向用户展示作者、发布去向、正文或仓库 README、全部素材和协议声明，得到用户对这份预览的明确确认后再调用对应的发布工具。
 
 ### 案例
 
@@ -57,7 +63,7 @@ ZIP 包须包含且仅包含一份 UTF-8 `SKILL.md`，压缩包不超过 50 MiB�
 
 稳定三段式版本号与社区规则一致。可指定 `icon_path`（JPG/PNG/WebP，2 MiB）或 `icon_asset_key`；省略时使用第一个社区预置图标，其 key 会在预览中显示。分类支持 CODING、TESTING、DOCUMENTATION、DESIGN、DATA_ANALYSIS、PRODUCTIVITY、DEVOPS、SECURITY、OTHER。
 
-用户接受开源分发声明后调用 `publish_skill({confirmation_id:"UUID",confirmed:true,accepted_open_source_license:true})`。这是向社区技能中心提交审核，不是向 GitHub 官方 Skill 目录提 PR，也不代表立即公开可安装。
+用户接受预览中的开源分发和原创或授权声明后，调用 `publish_skill({confirmation_id:"UUID",confirmed:true,accepted_open_source_license:true})`。提交目标为社区技能中心，后续按回执查看审核与上架状态。GitHub Skill 目录已退役。
 
 ### 论坛帖子
 
@@ -82,7 +88,9 @@ ZIP 包须包含且仅包含一份 UTF-8 `SKILL.md`，压缩包不超过 50 MiB�
 
 论坛帖子进入审核队列时可能尚无话题 ID，结果会返回 `id: null` 和本人活动页；此时不能用状态工具查询，需通过活动页查看。取得正式话题 ID 后，才可用它查询话题状态；未列出、已删除或可见性未知时分别报告 `unlisted`、`deleted` 或 `unknown`。
 
-确认编号仅在当前 MCP 进程内有效。文件、内容或登录账号变化时重新预览。成功的同一编号重复调用返回原结果，不重复创建；网络中断或部分提交失败后，先检查本人工作台及返回的草稿 id，再决定下一步，工具不会自动重发。
+确认编号仅在当前 MCP 进程内有效。文件、内容、目标、登录账号或连接变化时重新预览并确认。成功的同一编号重复调用返回原结果。网络中断或部分提交失败后，先检查本人工作台及返回的草稿 ID，不自动重发。编辑已有帖子时提供修改稿，由用户本人在论坛核对并保存。
+
+只需保留检索能力时，移除启动参数 `--community` 和进程环境中的 `RDK_DOCS_COMMUNITY=1`，重载后确认 `community_publishing=false`。这不会撤回已提交内容，也不会清除已有登录状态。
 
 ## 本地开发验证
 

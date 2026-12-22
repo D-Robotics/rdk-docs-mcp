@@ -20,6 +20,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { z } from "zod";
 import { prepareLexical } from "./lexical.js";
 import { captureQuality, declaresUnverifiedCore, scopeConflicts } from "./knowledge-quality.js";
 import {
@@ -27,8 +28,11 @@ import {
   KIND_LABELS,
   KNOWLEDGE_KINDS,
   KNOWLEDGE_STATUSES,
+  MAX_ATTACHMENTS,
   KnowledgeError,
   isValidAttachmentName,
+  kindSchema,
+  statusSchema,
   type CaptureContent,
   type CaptureInput,
   type CaptureLabel,
@@ -59,7 +63,6 @@ export const RECORD_FILE = ".capture.json";
 const MAX_ATTACHMENT_BYTES = 1_000_000;
 const SNIPPET_CHARS = 200;
 const TRASH_DIR = ".trash";
-const KEPT_PURPOSE = "（此前保存，本次未更新）";
 const LOCK_FILE = ".lock";
 const FEEDBACK_FILE = ".knowledge-feedback.json";
 const LOCK_TIMEOUT_MS = 5_000;
@@ -90,7 +93,12 @@ export type KnowledgeDocument = {
 export type SecretFinding = { type: string; line: number };
 
 /** Why a `verified` document was written as `unverified` instead of being refused. */
-export type StatusDowngrade = { from: KnowledgeStatus; to: KnowledgeStatus; reason: "no_evidence" | "marker" | "scope_conflict" };
+const downgradeSchema = z.strictObject({
+  from: statusSchema,
+  to: statusSchema,
+  reason: z.enum(["no_evidence", "marker", "scope_conflict"]),
+});
+export type StatusDowngrade = z.infer<typeof downgradeSchema>;
 
 /**
  * The structured record stored beside a document. The rendered markdown is for
@@ -99,40 +107,47 @@ export type StatusDowngrade = { from: KnowledgeStatus; to: KnowledgeStatus; reas
  * document: if it is missing (a document written by an older version, or one a
  * human copied in by hand) the markdown is read as the previous content instead.
  */
-export type DocumentRecord = {
-  schema: 1;
-  kind: KnowledgeKind;
-  title: string;
+const recordSchema = z.strictObject({
+  schema: z.literal(1),
+  kind: kindSchema,
+  title: z.string().min(1),
   /** The previous title when an update renamed the document; lets the collector keep one identity. */
-  previous_title?: string;
-  status: KnowledgeStatus;
-  date: string;
-  tags: string[];
-  source?: string;
-  conclusion: string;
-  environment: string[];
-  steps: string[];
-  pitfalls: string[];
-  record_paths: string[];
-  conditions?: string;
-  evidence?: string;
-  verified_scope?: string;
-  body: string;
-  gaps: Array<{ key: string; label: string }>;
-  status_downgraded?: StatusDowngrade;
+  previous_title: z.string().optional(),
+  status: statusSchema,
+  date: z.string().refine(isDate),
+  tags: z.array(z.string()),
+  source: z.string().optional(),
+  conclusion: z.string().min(1),
+  environment: z.array(z.string().min(1)).min(1),
+  steps: z.array(z.string()),
+  pitfalls: z.array(z.string()),
+  record_paths: z.array(z.string()),
+  conditions: z.string().optional(),
+  evidence: z.string().optional(),
+  verified_scope: z.string().optional(),
+  body: z.string(),
+  gaps: z.array(z.strictObject({ key: z.string(), label: z.string() })),
+  status_downgraded: downgradeSchema.optional(),
   /** How many confirmed notes existed when this document was written (0.5.3 compatibility). */
-  confirmed_notes_at_capture?: number;
+  confirmed_notes_at_capture: z.int().nonnegative().optional(),
   /** `full` when the document has a free-form body, `thin` otherwise. */
-  tier?: "thin" | "full";
+  tier: z.enum(["thin", "full"]).optional(),
   /** One ISO timestamp per capture/update; the upload payload reuses it so preview and send agree. */
-  captured_at?: string;
+  captured_at: z.iso.datetime().optional(),
   /** How many `[补：]` / `[补:]` markers the free-form body still carries. */
-  body_gaps?: number;
+  body_gaps: z.int().nonnegative().optional(),
   /** How many notes (all labels) existed when this document was written. */
-  notes_at_capture?: number;
+  notes_at_capture: z.int().nonnegative().optional(),
   /** Local note IDs. Older records have unscoped hashes (0.5.4) or a prefix count (0.5.3). */
-  consumed_note_hashes?: string[];
-};
+  consumed_note_hashes: z.array(z.string().regex(/^[a-f0-9]{64}$/)).optional(),
+  /** Added in 0.6.0. Older records carry the attachment list only in Markdown. */
+  attachment_manifest: z.array(z.strictObject({
+    name: z.string().refine(isValidAttachmentName),
+    purpose: z.string(),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  })).optional(),
+});
+export type DocumentRecord = z.infer<typeof recordSchema>;
 
 /** A path that points at the working notes rather than at an archived document. */
 function isNotePath(parts: string[]): boolean {
@@ -170,6 +185,10 @@ const KEY_PREFIX = "(?:[A-Za-z0-9]{1,24}[_-]){0,3}";
 const ASSIGNED_VALUE = `(?:"([^"\\r\\n]{1,512})"|'([^'\\r\\n]{1,512})'|([^\\s,;]{1,512}))`;
 
 const SECRET_PATTERNS: Array<{ type: string; pattern: RegExp; capture?: boolean }> = [
+  // Camera and deployment transcripts frequently embed even short passwords.
+  { type: "url_credentials", pattern: /\b[a-z][a-z0-9+.-]{0,31}:\/\/[^:/?#@\s]*:([^/?#@\s]+)@/gi, capture: true },
+  { type: "cookie_header", pattern: /\b(?:set-)?cookie["']?\s*[:=]\s*["']?[^;=\s"']+=/i },
+  { type: "credential_flag", pattern: new RegExp(`(?:^|\\s)--(?:password|passwd|token|api[-_]key|secret)(?:[ \\t]+|=)${ASSIGNED_VALUE}`, "gi"), capture: true },
   { type: "private_key", pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/ },
   { type: "aws_access_key", pattern: /\bAKIA[0-9A-Z]{16}\b/ },
   { type: "github_token", pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
@@ -210,12 +229,13 @@ export function scanSecrets(text: string): SecretFinding[] {
       pattern.lastIndex = 0;
       if (capture) {
         for (const match of line.matchAll(pattern)) {
-          // bearer_token and basic_auth capture the token in group 1;
-          // credential_assignment captures the key in group 1 and the value in
-          // groups 2-4 (double-quoted, single-quoted, unquoted).
-          const value =
-            type === "credential_assignment" ? (match[2] ?? match[3] ?? match[4] ?? "") : (match[1] ?? "");
-          if (looksLikeCredentialValue(value)) findings.push({ type, line: index + 1 });
+          const raw = type === "credential_assignment" ? match.slice(2) : match.slice(1);
+          const value = raw.find(item => item !== undefined)?.trim() ?? "";
+          const explicit = type === "url_credentials" || type === "credential_flag";
+          const placeholder = /^(?:<[^>]+>|\$\{[^}]+\}|\$[a-z_]\w*|\*{3,}|\[redacted\])$/i;
+          if (explicit ? value && !placeholder.test(value) : looksLikeCredentialValue(value)) {
+            findings.push({ type, line: index + 1 });
+          }
         }
         continue;
       }
@@ -384,7 +404,7 @@ const FIELD_GAPS: Record<string, GapSpec> = {
 };
 
 /**
- * The six sections a full document carries, with the canonical heading and the
+ * Six optional topics for the author's review, with a suggested heading and the
  * wordings that count as the same section. Detection is deterministic: the
  * cleaned heading equals a name, or starts with a long name (>= 4 chars), or
  * starts with a short name followed by a boundary (space, colon, bracket, dash).
@@ -550,7 +570,7 @@ export function missingFields(content: CaptureContent): string[] {
 /**
  * The gaps named in the document, in the receipt and in the uploaded body.
  * A thin document is checked on steps/pitfalls/evidence only, a full document
- * on verified_scope, record_paths and the six sections with content.
+ * on verified_scope and record_paths. Heading choices are editorial advice.
  */
 export function gapFields(content: CaptureContent): GapSpec[] {
   if (tierOf(content) === "thin") {
@@ -559,7 +579,14 @@ export function gapFields(content: CaptureContent): GapSpec[] {
   const gaps: GapSpec[] = [];
   if (!content.verified_scope) gaps.push(FIELD_GAPS.verified_scope);
   if ((content.record_paths ?? []).length === 0) gaps.push(FIELD_GAPS.record_paths);
-  const sections = bodySections(content.body ?? "");
+  return gaps;
+}
+
+/** Optional review topics only. Agents may cover them in another structure. */
+export function sectionSuggestions(content: Pick<CaptureContent, "body">): GapSpec[] {
+  if (!content.body?.trim()) return [];
+  const gaps: GapSpec[] = [];
+  const sections = bodySections(content.body);
   for (const section of BODY_SECTIONS) {
     const satisfied = sections.some(
       (candidate) => candidate.content.length > 0 && headingMatches(cleanHeading(candidate.title), section.names),
@@ -657,7 +684,7 @@ function parseAttachmentTable(body: string): AttachmentEntry[] {
  * in it is left out. A free-form body follows verbatim, and the gaps the
  * server can see are named at the end.
  */
-function renderBody(content: CaptureContent): string {
+function renderBody(content: CaptureContent, gaps: Pick<GapSpec, "label">[]): string {
   const blocks = [
     `## 结论\n\n${content.conclusion.trim()}`,
     `## 环境\n\n${content.environment.map((item) => `- ${item.trim()}`).join("\n")}`,
@@ -675,12 +702,11 @@ function renderBody(content: CaptureContent): string {
   if (content.record_paths?.length) {
     blocks.push(`## 原始记录\n\n${content.record_paths.map((path) => `- ${path.trim()}`).join("\n")}`);
   }
-  const gaps = gapFields(content);
   if (gaps.length > 0) blocks.push(`> 未记录：${gaps.map((gap) => gap.label).join("、")}`);
   return blocks.join("\n\n");
 }
 
-export function renderDocument(content: CaptureContent, attachments: AttachmentEntry[]): string {
+export function renderDocument(content: CaptureContent, attachments: AttachmentEntry[], gaps: Pick<GapSpec, "label">[] = gapFields(content)): string {
   const front = [
     "---",
     `title: ${singleLine(content.title)}`,
@@ -695,7 +721,7 @@ export function renderDocument(content: CaptureContent, attachments: AttachmentE
   const section = attachments.length
     ? attachments.map((attachment, index) => `${index + 1}. \`${attachment.name}\` — ${attachment.purpose}`).join("\n")
     : "无";
-  return `${front}${renderBody(content)}\n\n## 附件\n\n${section}\n`;
+  return `${front}${renderBody(content, gaps)}\n\n## 附件\n\n${section}\n`;
 }
 
 function renderIndex(records: KnowledgeDocument[]): string {
@@ -759,14 +785,17 @@ export function recordPathFor(absolute: string): string {
   return join(dirname(absolute), basename(absolute, ".md"), RECORD_FILE);
 }
 
-/** The record beside a document, or nothing when an older version wrote it. */
+/** Only a missing sidecar identifies Markdown-only history. Never treat damage as absence. */
 export function readRecord(absolute: string): DocumentRecord | undefined {
+  const file = recordPathFor(absolute);
   try {
-    const parsed: unknown = JSON.parse(readFileSync(recordPathFor(absolute), "utf8"));
-    return parsed && typeof parsed === "object" && (parsed as DocumentRecord).schema === 1 ? (parsed as DocumentRecord) : undefined;
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    if (!info) return undefined;
+    if (info.isFile()) return recordSchema.parse(JSON.parse(readFileSync(file, "utf8")));
   } catch {
-    return undefined;
+    // Do not include the raw record or parser diagnostics in the tool response.
   }
+  throw versionConflict("invalid_record");
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,20 +1281,19 @@ function parseRenderedLegacyBody(rawBody: string): Partial<CaptureContent> | und
   return { ...parsed, ...(freeBody ? { body: freeBody } : {}) };
 }
 
-/** Raw prose can run into the last structured field without a heading.
- * Use the record only if it still renders to the current markdown. */
-function reuseView(path: string, meta: Record<string, string>, body: string, fields?: DocumentRecord): Record<string, unknown> {
+function versionConflict(reason: "version_conflict" | "invalid_record" = "version_conflict"): KnowledgeError {
+  const problem = reason === "invalid_record" ? ".capture.json 损坏或无法读取" : "文档或附件与 .capture.json 中的记录不一致";
+  return new KnowledgeError("invalid_document",
+    `${problem}。请用 get_knowledge 查看当前内容，保留原件，用新标题另存经核对的文档，或从备份恢复同一版本的文档、附件和记录。`,
+    { reason });
+}
+
+function reuseView(path: string, body: string, fields?: DocumentRecord): Record<string, unknown> {
   const unavailable = { path, available: false };
-  if (meta.status !== "verified" || fields?.status !== "verified" || fields.title !== meta.title) return unavailable;
+  if (fields?.status !== "verified") return unavailable;
   if (VERIFICATION_MARKER.test(body) || scopeConflicts(fields.verified_scope)) return unavailable;
-  try {
-    const expected = renderBody({ ...fields, attachments: [], remove_attachments: [] });
-    if (expected !== splitAttachments(body).main) return unavailable;
-  } catch {
-    return unavailable;
-  }
   const result: Record<string, unknown> = {
-    path, available: true, status: "verified", date: meta.date, environment: fields.environment, conditions: fields.conditions,
+    path, available: true, status: "verified", date: fields.date, environment: fields.environment, conditions: fields.conditions,
     conclusion: fields.conclusion, verified_scope: fields.verified_scope,
   };
   const omitted: string[] = [];
@@ -1506,7 +1534,7 @@ export class KnowledgeStore {
    * Every stored document, newest first. The directories are walked on every
    * call (readdir + stat), so a document added, removed or edited by another
    * process is seen immediately; only unchanged files skip re-parsing, keyed
-   * by size and mtime. Escaping symlinks and malformed files are skipped.
+   * by file identity, size and timestamps. Escaping symlinks and malformed files are skipped.
    */
   list(_options: { fresh?: boolean } = {}): KnowledgeDocument[] {
     const documents: KnowledgeDocument[] = [];
@@ -1521,7 +1549,7 @@ export class KnowledgeStore {
       try {
         const stat = statSync(absolute);
         if (!stat.isFile()) return;
-        signature = `${stat.size}:${stat.mtimeMs}`;
+        signature = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
       } catch {
         return;
       }
@@ -1710,18 +1738,12 @@ export class KnowledgeStore {
     }
   }
 
-  /**
-   * Converge the attachment directory on what this call asks for. What is on
-   * disk and not named here is kept: an update that sends no attachments must
-   * never delete the files an earlier call archived. A name in
-   * `remove_attachments` is moved to .trash (backup, not delete); an existing
-   * backup with the same name is never overwritten — the new one gets a suffix.
-   */
+  /** Only inherit files the previous document referenced. Leave unrelated files alone. */
   private writeAttachments(
     directory: string,
     content: CaptureContent,
-    previous: { onDisk: string[]; table: AttachmentEntry[] },
-  ): { table: AttachmentEntry[]; written: string[]; kept: string[]; trashed: string[]; trashedFrom: string[] } {
+    previous: CaptureContent["attachments"],
+  ) {
     const names: string[] = [];
     for (const attachment of content.attachments) {
       const name = attachment.name;
@@ -1732,27 +1754,36 @@ export class KnowledgeStore {
       names.push(name);
     }
     const removals = content.remove_attachments ?? [];
+    // Reject aliases before touching any files, even on a case-sensitive host.
+    // An exact existing name may be updated, but not replaced via a spelling variant.
+    const aliases = new Map<string, string>();
+    for (const name of [...previous.map(item => item.name), ...names, ...removals]) {
+      const key = name.normalize("NFC").toUpperCase().replace(/[. ]+$/, "");
+      if (aliases.has(key) && aliases.get(key) !== name) {
+        throw new KnowledgeError("invalid_input", "Attachment names must remain distinct after filename normalization.");
+      }
+      aliases.set(key, name);
+    }
     for (const name of removals) {
       if (names.includes(name)) {
         throw new KnowledgeError("invalid_input", `remove_attachments names an attachment this call also writes: ${name}`);
       }
     }
-    const written: AttachmentEntry[] = content.attachments.map((attachment) => ({ name: attachment.name, purpose: attachment.purpose }));
-    const purposes = new Map(previous.table.map((entry) => [entry.name, entry.purpose]));
-    const kept: AttachmentEntry[] = [];
-    const trashedFrom: string[] = [];
-    for (const name of previous.onDisk) {
-      if (names.includes(name)) continue;
-      if (removals.includes(name)) {
-        trashedFrom.push(name);
-        continue;
-      }
-      kept.push({ name, purpose: purposes.get(name) ?? KEPT_PURPOSE });
+    const kept = previous.filter(({ name }) => !names.includes(name) && !removals.includes(name));
+    if (kept.length + names.length > MAX_ATTACHMENTS) {
+      throw new KnowledgeError("invalid_input", `A document can have at most ${MAX_ATTACHMENTS} attachments. Remove unused files in the same update.`);
     }
+    const trashedFrom = previous.filter(({ name }) => removals.includes(name)).map(({ name }) => name);
     // Validate every path before writing anything, so a symlink escape in the
     // second attachment cannot leave the first one written behind.
     this.assertRealInside(directory);
-    for (const name of names) this.assertRealInside(join(directory, name));
+    for (const name of names) {
+      const file = join(directory, name);
+      this.assertRealInside(file);
+      if (this.pathExists(file) && !previous.some((entry) => entry.name === name)) {
+        throw new KnowledgeError("invalid_document", "附件目录已有同名的独立文件，请改用其他附件名。");
+      }
+    }
     if (trashedFrom.length > 0) this.assertRealInside(join(directory, TRASH_DIR));
     mkdirSync(directory, { recursive: true });
     for (const [index, name] of names.entries()) {
@@ -1778,21 +1809,7 @@ export class KnowledgeStore {
         trashed.push(actual);
       }
     }
-    return { table: [...written, ...kept], written: names, kept: kept.map((entry) => entry.name), trashed, trashedFrom };
-  }
-
-  /** What an existing document already has on disk and in its 附件 table. */
-  private attachmentState(absolute: string): { onDisk: string[]; table: AttachmentEntry[] } {
-    const directory = join(dirname(absolute), basename(absolute, ".md"));
-    this.assertRealInside(directory);
-    const onDisk = this.listAttachmentFiles(directory);
-    let table: AttachmentEntry[] = [];
-    try {
-      table = parseAttachmentTable(parseFrontMatter(readFileSync(absolute, "utf8")).body);
-    } catch {
-      /* an unreadable document has no table to inherit */
-    }
-    return { onDisk, table };
+    return { table: [...content.attachments, ...kept], written: names, kept: kept.map((entry) => entry.name), trashed };
   }
 
   // ----- notes -------------------------------------------------------------
@@ -1848,6 +1865,41 @@ export class KnowledgeStore {
     } catch {
       return undefined;
     }
+  }
+
+  /** A structured operation must never mix the current Markdown with stale fields. */
+  private checkedVersion(absolute: string, kind: KnowledgeKind) {
+    const text = readFileSync(absolute, "utf8");
+    const { meta, body } = parseFrontMatter(text);
+    const directory = dirname(recordPathFor(absolute));
+    this.assertRealInside(directory);
+    const record = readRecord(absolute);
+    const table = record?.attachment_manifest ?? parseAttachmentTable(body);
+    if (record) {
+      // Gap rules changed in 0.5.4. Compare the labels the original writer recorded.
+      const rendered = renderDocument({ ...record, attachments: [], remove_attachments: [] }, table, record.gaps);
+      if (record.kind !== kind || rendered.replaceAll("\r\n", "\n") !== text.replaceAll("\r\n", "\n")) {
+        throw versionConflict();
+      }
+    }
+    // Check and use the same bytes. Never discover upload candidates by walking the directory.
+    const attachments = table.map(({ name, purpose }, i) => {
+      if (!isValidAttachmentName(name)) throw versionConflict();
+      const file = join(directory, name);
+      this.assertRealInside(file);
+      let bytes: Buffer;
+      try {
+        const info = lstatSync(file);
+        if (!info.isFile() || info.size > MAX_ATTACHMENT_BYTES) throw versionConflict();
+        bytes = readFileSync(file);
+      } catch {
+        throw versionConflict();
+      }
+      const digest = record?.attachment_manifest?.[i].sha256;
+      if (digest && createHash("sha256").update(bytes).digest("hex") !== digest) throw versionConflict();
+      return { name, purpose, content: bytes.toString("utf8") };
+    });
+    return { meta, body, record, attachments };
   }
 
   /**
@@ -1927,28 +1979,7 @@ export class KnowledgeStore {
     meta: Record<string, string>,
     rawBody: string,
   ): { previous: Partial<CaptureContent>; legacy: boolean } {
-    if (record) {
-      const previous: Partial<CaptureContent> = {
-        kind: pathKind,
-        title: record.title ? singleLine(String(record.title)) : meta.title ? singleLine(meta.title) : basename(absolute, ".md"),
-        ...(isStatus(record.status) ? { status: record.status } : isStatus(meta.status) ? { status: meta.status } : {}),
-        ...(isDate(record.date) ? { date: record.date } : isDate(meta.date) ? { date: meta.date } : {}),
-        ...(record.source ? { source: singleLine(String(record.source)) } : meta.source ? { source: singleLine(meta.source) } : {}),
-        ...(typeof record.conclusion === "string" && record.conclusion ? { conclusion: record.conclusion } : {}),
-        environment: Array.isArray(record.environment) ? cleanLineList(record.environment) : [],
-        ...(record.conditions ? { conditions: record.conditions } : {}),
-        steps: Array.isArray(record.steps) ? cleanBlockList(record.steps) : [],
-        ...(record.evidence ? { evidence: record.evidence } : {}),
-        pitfalls: Array.isArray(record.pitfalls) ? cleanBlockList(record.pitfalls) : [],
-        ...(record.body ? { body: String(record.body).trim() } : {}),
-        ...(record.verified_scope ? { verified_scope: record.verified_scope } : {}),
-        record_paths: Array.isArray(record.record_paths) ? cleanLineList(record.record_paths) : [],
-        tags: Array.isArray(record.tags) ? cleanTags(record.tags) : [],
-        attachments: [],
-        remove_attachments: [],
-      };
-      return { previous, legacy: false };
-    }
+    if (record) return { previous: record, legacy: false };
     const main = splitAttachments(rawBody).main;
     const parsedSkeleton = parseRenderedLegacyBody(main);
     const previous: Partial<CaptureContent> = {
@@ -1991,6 +2022,7 @@ export class KnowledgeStore {
     let inherited: string[] = [];
     let legacyUpdate = false;
     let updateRecord: DocumentRecord | undefined;
+    let previousAttachments: CaptureContent["attachments"] = [];
     let previousTitle: string | undefined;
 
     if (updatePath) {
@@ -2014,9 +2046,9 @@ export class KnowledgeStore {
       }
       target = absolute;
       targetRelative = relativePath;
-      const oldText = readFileSync(absolute, "utf8");
-      const { meta, body: oldBody } = parseFrontMatter(oldText);
-      updateRecord = this.safeReadRecord(absolute);
+      const { meta, body: oldBody, record, attachments } = this.checkedVersion(absolute, pathKind);
+      updateRecord = record;
+      previousAttachments = attachments;
       previousTitle = updateRecord?.title || (meta.title ? singleLine(meta.title) : undefined);
       const resolved = this.previousForUpdate(absolute, pathKind, updateRecord, meta, oldBody);
       legacyUpdate = resolved.legacy;
@@ -2155,25 +2187,8 @@ export class KnowledgeStore {
     // update keeps still counts as evidence (and as runnable source for a tool).
     const stem = basename(target, ".md");
     const directory = join(dirname(target), stem);
-    const previousAttachments = updatePath ? this.attachmentState(target) : { onDisk: [], table: [] as AttachmentEntry[] };
-    let preservedAttachmentEvidence = false;
-    if (updatePath) {
-      const newNames = new Set((patch.attachments ?? []).map((attachment) => attachment.name));
-      const removals = new Set(patch.remove_attachments ?? []);
-      for (const name of previousAttachments.onDisk) {
-        if (newNames.has(name) || removals.has(name)) continue;
-        try {
-          const file = join(directory, name);
-          this.assertRealInside(file);
-          if (readFileSync(file, "utf8").trim().length > 0) {
-            preservedAttachmentEvidence = true;
-            break;
-          }
-        } catch {
-          /* an unreadable kept file is not evidence; the write step reports escaping links */
-        }
-      }
-    }
+    const preservedAttachmentEvidence = previousAttachments.some(({ name, content: text }) =>
+      !content.attachments.some((entry) => entry.name === name) && !content.remove_attachments.includes(name) && text.trim().length > 0);
     const verdict = this.validate(content, preservedAttachmentEvidence);
     this.validateAttachmentInputs(content);
     this.assertContentClean(content);
@@ -2183,13 +2198,14 @@ export class KnowledgeStore {
     const isUpdate = Boolean(finalContent.update);
     const linked = this.linkNotes(confirmed, rawInput.note_ids ?? [], updateRecord, isUpdate);
     const attachments = this.writeAttachments(directory, finalContent, previousAttachments);
-    writeAtomic(target, renderDocument(finalContent, attachments.table));
+    const gaps = gapFields(finalContent);
+    const topics = sectionSuggestions(finalContent).map(item => item.label);
+    writeAtomic(target, renderDocument(finalContent, attachments.table, gaps));
     // Our own write must never be answered from the parsed cache, even if the
     // filesystem timestamp resolution happens to collide with the old file.
     this.cache.delete(target);
 
     const missing = missingFields(finalContent);
-    const gaps = gapFields(finalContent);
     const bodyGaps = bodyGapCount(finalContent.body);
     const tier = tierOf(finalContent);
     const record: DocumentRecord = {
@@ -2210,6 +2226,9 @@ export class KnowledgeStore {
       ...(finalContent.evidence ? { evidence: finalContent.evidence } : {}),
       ...(finalContent.verified_scope ? { verified_scope: finalContent.verified_scope } : {}),
       body: finalContent.body ?? "",
+      attachment_manifest: attachments.table.map(({ name, purpose, content }) => ({
+        name, purpose, sha256: createHash("sha256").update(content).digest("hex"),
+      })),
       gaps: gaps.map((gap) => ({ key: gap.key, label: gap.label })),
       tier,
       captured_at: capturedAt,
@@ -2259,6 +2278,7 @@ export class KnowledgeStore {
       ...(pendingCount > 0 ? { pending_notes: { count: pendingCount } } : {}),
       ...(missing.length > 0 ? { missing } : {}),
       gaps,
+      ...(topics.length ? { optional_sections: topics } : {}),
       ...(bodyGaps > 0 ? { body_gaps: bodyGaps } : {}),
       ...(verdict.downgraded ? { status_downgraded: verdict.downgraded } : {}),
       ...(quality ? { quality } : {}),
@@ -2411,15 +2431,36 @@ export class KnowledgeStore {
 
   // ----- read / remove / upload document -----------------------------------
 
+  /** The feedback key covers the same validated bytes as the reusable result.
+   * A changed attachment need not change its Markdown table at all. */
+  reuseVersion(doc: KnowledgeDocument): string | undefined {
+    try {
+      const absolute = this.inside(doc.path);
+      this.assertDocumentFile(absolute, doc.path);
+      const { body, record, attachments } = this.checkedVersion(absolute, doc.kind);
+      if (!record || body.trim() !== doc.body || record.title !== doc.title || record.date !== doc.date ||
+          !reuseView(doc.path, body, record).available) return;
+      const fields: unknown[] = [doc.path, doc.date, doc.title, doc.tags, doc.body];
+      // Preserve pre-0.6 feedback IDs on unchanged documents without attachments.
+      if (attachments.length) fields.push(attachments);
+      return createHash("sha256").update(JSON.stringify(fields)).digest("hex").slice(0, 32);
+    } catch { return; }
+  }
+
   read(relativePath: string, view: "full" | "reuse" = "full"): Record<string, unknown> {
     const absolute = this.inside(relativePath);
     const relative = this.relative(absolute);
     if (view === "reuse") {
-      this.documentKindOf(relative.split("/"));
+      const kind = this.documentKindOf(relative.split("/"));
       if (!existsSync(absolute)) return { path: relative, available: false };
       this.assertDocumentFile(absolute, relativePath);
-      const { meta, body } = parseFrontMatter(readFileSync(absolute, "utf8"));
-      return reuseView(relative, meta, body, this.safeReadRecord(absolute));
+      try {
+        const { body, record } = this.checkedVersion(absolute, kind);
+        return reuseView(relative, body, record);
+      } catch (error) {
+        if (error instanceof KnowledgeError) return { path: relative, available: false };
+        throw error;
+      }
     }
     if (relative === CAPTURE_DIR) {
       const pending = this.pendingNotes(this.noteSnapshot().confirmed);
@@ -2489,32 +2530,9 @@ export class KnowledgeStore {
     const kind = this.documentKindOf(parts);
     if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No document at ${relativePath}.`);
     this.assertDocumentFile(absolute, relativePath);
-    const text = readFileSync(absolute, "utf8");
-    const { meta, body } = parseFrontMatter(text);
+    const { meta, body, record, attachments } = this.checkedVersion(absolute, kind);
     const stem = basename(absolute, ".md");
-    const attachmentDirectory = join(dirname(absolute), stem);
-    this.assertRealInside(attachmentDirectory);
     const main = splitAttachments(body).main;
-    const attachments: Array<{ name: string; purpose: string; content: string }> = [];
-    for (const entry of parseAttachmentTable(body)) {
-      if (!isValidAttachmentName(entry.name)) {
-        throw new KnowledgeError("invalid_input", "The attachment table names a file that is not a plain file name.");
-      }
-      const file = join(attachmentDirectory, entry.name);
-      this.assertRealInside(file);
-      if (!existsSync(file)) continue;
-      try {
-        if (!statSync(file).isFile()) continue;
-      } catch {
-        continue;
-      }
-      attachments.push({ name: entry.name, purpose: entry.purpose, content: readFileSync(file, "utf8") });
-    }
-    // The record beside the document carries the fields the reader would
-    // otherwise have to re-parse out of headings, and it is authoritative for
-    // the front matter fields. A document written by an older version has none,
-    // and then only the markdown is sent.
-    const record = this.safeReadRecord(absolute);
     // A record written before 0.5.4 has no captured_at. Falling back to the
     // document's mtime keeps preview hashes stable and equal to the payload
     // the next upload sends; an update writes a fresh captured_at.
@@ -2539,43 +2557,28 @@ export class KnowledgeStore {
         attachments,
       };
     }
-    const tier: "thin" | "full" =
-      record.tier === "full" || record.tier === "thin"
-        ? record.tier
-        : record.body && record.body.trim().length > 0
-          ? "full"
-          : "thin";
-    const bodyGaps =
-      typeof record.body_gaps === "number" && Number.isFinite(record.body_gaps) && record.body_gaps >= 0
-        ? record.body_gaps
-        : bodyGapCount(record.body ?? "");
-    const title = record.title || meta.title || stem;
-    const status = isStatus(record.status) ? record.status : meta.status ?? "draft";
-    const date = record.date || meta.date;
-    const tags = Array.isArray(record.tags) ? record.tags : parseTags(meta.tags);
-    const source = record.source ?? meta.source;
     return {
       path: relative,
       kind,
-      title,
+      title: record.title,
       ...(record.previous_title ? { previous_title: record.previous_title } : {}),
-      status,
-      ...(date ? { date } : {}),
-      tags,
-      ...(source ? { source } : {}),
+      status: record.status,
+      date: record.date,
+      tags: record.tags,
+      ...(record.source ? { source: record.source } : {}),
       body: main,
       conclusion: record.conclusion,
-      environment: record.environment ?? [],
+      environment: record.environment,
       ...(record.conditions ? { conditions: record.conditions } : {}),
-      steps: record.steps ?? [],
+      steps: record.steps,
       ...(record.evidence ? { evidence: record.evidence } : {}),
-      pitfalls: record.pitfalls ?? [],
+      pitfalls: record.pitfalls,
       ...(record.verified_scope ? { verified_scope: record.verified_scope } : {}),
-      record_paths: record.record_paths ?? [],
-      gaps: record.gaps ?? [],
+      record_paths: record.record_paths,
+      gaps: record.gaps,
       ...(record.status_downgraded ? { status_downgraded: record.status_downgraded } : {}),
-      tier,
-      body_gaps: bodyGaps,
+      tier: record.tier ?? tierOf(record),
+      body_gaps: record.body_gaps ?? bodyGapCount(record.body),
       ...(capturedAt ? { captured_at: capturedAt } : {}),
       attachments,
     };
@@ -2601,7 +2604,7 @@ export class KnowledgeStore {
     return best ? { path: best.path, title: best.title, kind: best.kind } : undefined;
   }
 
-  remove(relativePath: string): Record<string, unknown> {
+  remove(relativePath: string, beforeRemove?: (canonicalPath: string) => void): Record<string, unknown> {
     return this.withLock(() => {
       const absolute = this.inside(relativePath);
       const relative = this.relative(absolute);
@@ -2615,6 +2618,7 @@ export class KnowledgeStore {
       const attachmentDirectory = join(dirname(absolute), basename(absolute, ".md"));
       this.assertRealInside(attachmentDirectory);
       const removed = [relative];
+      beforeRemove?.(relative);
       rmSync(absolute, { force: true });
       this.cache.delete(absolute);
       if (this.pathExists(attachmentDirectory)) {

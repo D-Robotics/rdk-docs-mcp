@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { SkillError } from "./skill-catalog.js";
+import { SkillError } from "./skill-error.js";
 import {
   getMarketplaceSkillDetail,
   loadMarketplaceSkills,

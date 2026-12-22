@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { SkillError } from "./skill-catalog.js";
+import { SkillError } from "./skill-error.js";
 import { knowledgeRecallEnabled } from "./knowledge-recall.js";
 import { loadMarketplaceSkills, type MarketplaceHttp } from "./skill-marketplace.js";
 import { BUILD_ID, SOURCE_REVISION, CAPABILITY_SCHEMA_VERSION, DISPLAY_NAME, PACKAGE_NAME, PACKAGE_VERSION, SERVER_ID } from "./version.js";
@@ -26,6 +26,7 @@ type CatalogStatus =
 export async function getStatus(
   input: { check_catalog?: boolean } = {},
   deps: { marketplaceHttp?: MarketplaceHttp; now?: () => number } = {},
+  community = process.env.RDK_DOCS_COMMUNITY === "1",
 ) {
   let catalog: CatalogStatus = { status: "not_checked" };
   if (input.check_catalog) {
@@ -46,6 +47,7 @@ export async function getStatus(
     version: PACKAGE_VERSION, capability_schema_version: CAPABILITY_SCHEMA_VERSION,
     build_id: BUILD_ID, source_revision: SOURCE_REVISION, index: indexStatus(),
     capabilities: {
+      community_publishing: community,
       task_routing: true, issue_diagnosis: true, exact_board: true, model_deployment: true,
       knowledge_feedback: knowledgeRecallEnabled(),
       structured_skill_search: false, skill_metadata_health: false, skill_content: true,

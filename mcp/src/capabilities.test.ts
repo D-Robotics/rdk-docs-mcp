@@ -4,8 +4,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "./server.js";
 
-async function connect() {
-  const server = createServer();
+async function connect(community?: boolean) {
+  const server = createServer({community});
   const [a,b] = InMemoryTransport.createLinkedPair();
   const client = new Client({name:"capability-test",version:"1"});
   await Promise.all([client.connect(a),server.connect(b)]);
@@ -27,6 +27,18 @@ describe("compatible capability contract", () => {
       expect(status.isError).not.toBe(true);
       expect(JSON.parse((status.content as any)[0].text).catalog.status).toBe("not_checked");
     } finally { await client.close(); }
+  });
+
+  it.each([false,true])("exposes publishing only in community mode (%s)",async community=>{
+    const client=await connect(community);
+    try{
+      const names=(await client.listTools()).tools.map(t=>t.name);
+      expect(names).toHaveLength(community ? 23 : 17);
+      expect(names.includes("publish_forum_post")).toBe(community);
+      const result=await client.callTool({name:"get_status",arguments:{}});
+      expect(JSON.parse((result.content as any)[0].text).capabilities.community_publishing).toBe(community);
+      if(!community)expect((await client.callTool({name:"community_account",arguments:{action:"status"}})).isError).toBe(true);
+    }finally{await client.close()}
   });
 
   it("rejects misspelled constraints instead of silently discarding them", async () => {

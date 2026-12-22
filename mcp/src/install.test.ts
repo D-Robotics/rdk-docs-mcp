@@ -1,17 +1,20 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { backupBeforeWrite, ensureCodexMcpServer, formatInstallReport, installRdkDocs, mcpServerFor, refreshInstalledSkills } from "./install.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { backupBeforeWrite, ensureCodexMcpServer, formatInstallReport, installRdkDocs, mcpServerFor, refreshInstalledSkills, refreshInstalledSkillsOnStart } from "./install.js";
 
 const atomicFailure = vi.hoisted(() => ({
+  corruptAfterRename: undefined as string | undefined,
+  symlinkTarget: undefined as string | undefined,
   renameTarget: undefined as string | undefined,
   tempWriteTarget: undefined as string | undefined,
   copyTarget: undefined as string | undefined,
   collisionTarget: undefined as string | undefined,
   mutateAfterCopySource: undefined as string | undefined,
+  mutateBeforeReplace: undefined as string | undefined,
   linkAfterCopy: undefined as { source: string; target: string } | undefined,
   inspectTarget: undefined as string | undefined,
   sourceMode: undefined as number | undefined,
@@ -23,10 +26,18 @@ vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return {
     ...actual,
+    symlinkSync(...args: Parameters<typeof actual.symlinkSync>) {
+      if (args[1] === atomicFailure.symlinkTarget) throw new Error("symlink privilege denied");
+      return actual.symlinkSync(...args);
+    },
     writeFileSync(...args: Parameters<typeof actual.writeFileSync>) {
       const path = args[0];
       if (typeof path === "string" && atomicFailure.tempWriteTarget && path.startsWith(`${atomicFailure.tempWriteTarget}.`) && path.endsWith(".rdk-tmp")) {
         throw new Error("simulated temporary write failure");
+      }
+      if (typeof path === "string" && atomicFailure.mutateBeforeReplace && path.startsWith(`${atomicFailure.mutateBeforeReplace}.`) && path.endsWith(".rdk-tmp")) {
+        actual.writeFileSync(atomicFailure.mutateBeforeReplace, "# last minute edit\n");
+        atomicFailure.mutateBeforeReplace = undefined;
       }
       return actual.writeFileSync(...args);
     },
@@ -52,17 +63,24 @@ vi.mock("node:fs", async (importOriginal) => {
         atomicFailure.sourceMode = actual.statSync(source).mode & 0o777;
       }
       if (destination === atomicFailure.renameTarget) throw new Error("simulated replacement failure");
-      return actual.renameSync(source, destination);
+      actual.renameSync(source, destination);
+      if (destination === atomicFailure.corruptAfterRename) {
+        atomicFailure.corruptAfterRename = undefined;
+        actual.writeFileSync(destination, 'api_key="MOCK-PRIVATE"\ninvalid toml\n');
+      }
     },
   };
 });
 
 afterEach(() => {
+  atomicFailure.corruptAfterRename = undefined;
+  atomicFailure.symlinkTarget = undefined;
   atomicFailure.renameTarget = undefined;
   atomicFailure.tempWriteTarget = undefined;
   atomicFailure.copyTarget = undefined;
   atomicFailure.collisionTarget = undefined;
   atomicFailure.mutateAfterCopySource = undefined;
+  atomicFailure.mutateBeforeReplace = undefined;
   atomicFailure.linkAfterCopy = undefined;
   atomicFailure.inspectTarget = undefined;
   atomicFailure.sourceMode = undefined;
@@ -79,7 +97,33 @@ function home(): string {
   return mkdtempSync(join(tmpdir(), "rdk-docs-install-"));
 }
 
+function installFixture(root: string, client: string, body: string): string {
+  mkdirSync(join(root, client), { recursive: true });
+  const path = join(root, client, "skills", "rdk-docs", "SKILL.md");
+  expect(installRdkDocs({ home: root, skillSource: body }).skills).toContain(path);
+  return path;
+}
+
 describe("installRdkDocs", () => {
+  it("leaves user-written files, empty directories and edited copies untouched across upgrades", () => {
+    const root = home();
+    const edited = installFixture(root, ".claude", "# v1\n");
+    const empty = join(root, ".cursor", "skills", "rdk-docs");
+    const custom = join(root, ".codex", "skills", "rdk-docs", "SKILL.md");
+    mkdirSync(empty, { recursive: true });
+    mkdirSync(dirname(custom), { recursive: true });
+    for (const path of [custom, edited]) writeFileSync(path, "# mine\n");
+    const result = installRdkDocs({ home: root, skillSource: "# v2\n" });
+    expect(result.skills).toEqual([]);
+    for (const path of [custom, edited]) {
+      expect(readFileSync(path, "utf8")).toBe("# mine\n");
+      expect(existsSync(path + ".bak")).toBe(false);
+      expect(result.warnings.join("\n")).toContain(path);
+    }
+    expect(readdirSync(empty)).toEqual([]);
+    expect(result.warnings.join("\n")).toContain(empty);
+  });
+
   it("writes Cursor MCP + Skill when ~/.cursor exists", () => {
     const root = home();
     mkdirSync(join(root, ".cursor"));
@@ -91,11 +135,9 @@ describe("installRdkDocs", () => {
     expect(result.skills).toContain(join(root, ".cursor", "skills", "rdk-docs", "SKILL.md"));
   });
 
-  it("backs up a changed Skill during explicit installation without overwriting an existing backup", () => {
+  it("backs up a managed Skill during explicit installation without overwriting an existing backup", () => {
     const root = home();
-    const skillPath = join(root, ".claude", "skills", "rdk-docs", "SKILL.md");
-    mkdirSync(dirname(skillPath), { recursive: true });
-    writeFileSync(skillPath, "# custom\n");
+    const skillPath = installFixture(root, ".claude", "# v1\n");
     writeFileSync(`${skillPath}.bak`, "# older backup\n");
 
     const result = installRdkDocs({ home: root, skillSource: "# current\n" });
@@ -105,19 +147,15 @@ describe("installRdkDocs", () => {
     expect(readFileSync(`${skillPath}.bak`, "utf8")).toBe("# older backup\n");
     const backup = readdirSync(dirname(skillPath)).find((name) => name.startsWith("SKILL.md.bak."));
     expect(backup).toBeDefined();
-    expect(readFileSync(join(dirname(skillPath), backup!), "utf8")).toBe("# custom\n");
+    expect(readFileSync(join(dirname(skillPath), backup!), "utf8")).toBe("# v1\n");
     installRdkDocs({ home: root, skillSource: "# current\n" });
     expect(readdirSync(dirname(skillPath)).filter((name) => name.startsWith("SKILL.md.bak"))).toHaveLength(2);
   });
 
   it("skips a failed Skill backup during installation while installing other clients", () => {
     const root = home();
-    const failed = join(root, ".claude", "skills", "rdk-docs", "SKILL.md");
-    const healthy = join(root, ".qoderwork", "skills", "rdk-docs", "SKILL.md");
-    mkdirSync(dirname(failed), { recursive: true });
-    mkdirSync(dirname(healthy), { recursive: true });
-    writeFileSync(failed, "# keep\n");
-    writeFileSync(healthy, "# old\n");
+    const healthy = installFixture(root, ".qoderwork", "# old\n");
+    const failed = installFixture(root, ".claude", "# old\n");
     atomicFailure.copyTarget = `${failed}.bak`;
 
     const result = installRdkDocs({ home: root, skillSource: "# new\n" });
@@ -125,7 +163,7 @@ describe("installRdkDocs", () => {
     expect(result.skills).not.toContain(failed);
     expect(result.skills).toContain(healthy);
     expect(result.warnings.join("\n")).toContain("simulated backup failure");
-    expect(readFileSync(failed, "utf8")).toBe("# keep\n");
+    expect(readFileSync(failed, "utf8")).toBe("# old\n");
     expect(readFileSync(healthy, "utf8")).toBe("# new\n");
     expect(readFileSync(`${healthy}.bak`, "utf8")).toBe("# old\n");
   });
@@ -162,8 +200,7 @@ describe("installRdkDocs", () => {
     mkdirSync(join(root, ".zcode", "cli"), { recursive: true });
     mkdirSync(join(root, ".dsh"));
     const shared = join(root, ".agents", "skills", "rdk-docs", "SKILL.md");
-    mkdirSync(dirname(shared), { recursive: true });
-    writeFileSync(shared, "# keep\n");
+    installRdkDocs({ home: root, skillSource: "# keep\n" });
     atomicFailure.copyTarget = `${shared}.bak`;
 
     const result = installRdkDocs({ home: root, skillSource: "# new\n" });
@@ -172,6 +209,36 @@ describe("installRdkDocs", () => {
     expect(result.skills).not.toContain(shared);
     expect(result.warnings.filter((message) => message.includes("simulated backup failure"))).toHaveLength(1);
     expect(readFileSync(join(root, ".dsh", "skills", "rdk-docs", "SKILL.md"), "utf8")).toBe("# new\n");
+  });
+
+  it.each([
+    "# id: mcp-rdk-docs\n",
+    "- insert: [] # {id: mcp-rdk-docs}\n",
+    '- insert: [{name: "example # {id: mcp-rdk-docs}"}]\n',
+    "- insert:\n    - id: mcp-rdk-docs-test\n",
+    "- insert:\n    - id: 'mcp-rdk-docs.other'\n",
+  ])("appends the DSH server despite comments or similar IDs in %j", (initial) => {
+    const root = home();
+    const path = join(root, ".dsh", "cordis.patch.yml");
+    mkdirSync(dirname(path));
+    writeFileSync(path, initial);
+    for (let pass = 0; pass < 2; pass++) installRdkDocs({ home: root, skillSource: skillBody });
+    expect(readFileSync(path, "utf8").match(/serverName: rdk-docs/g)).toHaveLength(1);
+    expect(readFileSync(path + ".bak", "utf8")).toBe(initial);
+  });
+
+  it.each([
+    "- insert:\n    - id: 'mcp-rdk-docs' # custom\r\n",
+    '- insert: [{id: "mcp-rdk-docs", name: keep}]\n',
+    '- insert: [{name: "keep # value", id: mcp-rdk-docs}]\n',
+  ])("preserves a DSH server with an exact ID in %j", (initial) => {
+    const root = home();
+    const path = join(root, ".dsh", "cordis.patch.yml");
+    mkdirSync(dirname(path));
+    writeFileSync(path, initial);
+    installRdkDocs({ home: root, skillSource: skillBody });
+    expect(readFileSync(path, "utf8")).toBe(initial);
+    expect(existsSync(path + ".bak")).toBe(false);
   });
 
   it("does not duplicate the DeepSeek Harness MCP insert", () => {
@@ -306,94 +373,291 @@ it.each([
   });
 });
 
+// Source archives and shallow CI clones may not carry release tags. Use
+// the original bytes when available without shipping an unsafe old guide.
+const tag = "mcp-v0.5.5";
+const hasTag = (release: string) =>
+  spawnSync("git", ["rev-parse", "--verify", `refs/tags/${release}`], { stdio: "ignore" }).status === 0;
+const tagged = hasTag(tag);
+const legacy = (name: string, release = tag) => execFileSync("git", ["show", `${release}:skills/${name}/SKILL.md`]);
+
 describe("refreshInstalledSkills", () => {
-  it("limits a Codex-only local rollout to installed Codex and shared copies", () => {
+  beforeEach(() => {
+    vi.stubEnv("RDK_DOCS_SKILL_REFRESH", undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it.runIf(tagged)("repairs a 0.5.5 rollback only when the stale receipt matches this bundle", () => {
     const root = home();
-    const installed = [".agents", ".codex", ".cursor", ".claude"].map(client =>
-      join(root, client, "skills", "rdk-docs", "SKILL.md"));
-    for (const file of installed) {
+    const clients = [".codex", ".cursor", ".claude", ".openclaw"];
+    for (const client of clients) mkdirSync(join(root, client));
+    installRdkDocs({ home: root });
+    const files = clients.map(client => join(root, client, "skills", "rdk-docs", "SKILL.md"));
+    const [clean, edited, corrupt, stale] = files;
+    const receipt = (file: string) => join(dirname(file), ".rdk-docs-mcp.sha256");
+    const current = readFileSync(clean);
+    const currentReceipt = readFileSync(receipt(clean));
+    const former = legacy("rdk-docs");
+    // Older clients overwrite SKILL.md at startup without touching the receipt.
+    for (const file of files) writeFileSync(file, former);
+    writeFileSync(edited, Buffer.concat([former, Buffer.from("edited")]));
+    writeFileSync(receipt(corrupt), "corrupt");
+    writeFileSync(receipt(stale), `${"0".repeat(64)}  rdk-docs/SKILL.md\n`);
+    const before = files.slice(1).map(file => [readFileSync(file), readFileSync(receipt(file))]);
+
+    expect(refreshInstalledSkills({ home: root })).toEqual([clean]);
+    expect(readFileSync(clean)).toEqual(current);
+    expect(readFileSync(receipt(clean))).toEqual(currentReceipt);
+    expect(readFileSync(clean + ".bak")).toEqual(former);
+    for (const [index, file] of files.slice(1).entries()) {
+      expect([readFileSync(file), readFileSync(receipt(file))]).toEqual(before[index]);
+      expect(existsSync(file + ".bak")).toBe(false);
+    }
+  });
+
+  for (const release of ["mcp-v0.5.2", "mcp-v0.5.3", "mcp-v0.5.4"]) {
+    it.runIf(hasTag(release))(`recognizes original and restored core Skills from ${release}`, () => {
+      const root = home();
+      mkdirSync(join(root, ".codex"));
+      const { skills } = installRdkDocs({ home: root });
+      const copies = ["rdk-docs", "knowledge-capture"].map(name => {
+        const file = join(root, ".codex", "skills", name, "SKILL.md");
+        return { file, current: readFileSync(file), old: legacy(name, release) };
+      });
+      for (const { file } of copies) unlinkSync(join(dirname(file), ".rdk-docs-mcp.sha256"));
+      // First upgrade a receipt-free install, then simulate another old client launch.
+      for (let pass = 0; pass < 2; pass++) {
+        for (const { file, old } of copies) writeFileSync(file, old);
+        expect(refreshInstalledSkills({ home: root }).sort()).toEqual(skills.sort());
+        for (const { file, current, old } of copies) {
+          expect(readFileSync(file)).toEqual(current);
+          expect(readFileSync(file + ".bak")).toEqual(old);
+        }
+      }
+    });
+  }
+
+  it.runIf(tagged)("upgrades exact 0.5.5 copies, including community guides, without enabling publishing", () => {
+    const root = home();
+    const skillsSource = ["rdk-docs", "knowledge-capture", "forum-post", "article-writer"].map(name => ({
+      name, body: `# updated ${name}\n`,
+    }));
+    const files = skillsSource.map(({ name }) => {
+      const file = join(root, ".codex", "skills", name, "SKILL.md");
       mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, "original");
+      writeFileSync(file, legacy(name));
+      return file;
+    });
+    const custom = join(root, ".agents", "skills", "forum-post", "SKILL.md");
+    mkdirSync(dirname(custom), { recursive: true });
+    const edited = legacy("forum-post").toString() + "edited";
+    writeFileSync(custom, edited);
+
+    expect(refreshInstalledSkills({ home: root, skillsSource })).toEqual(files);
+    for (const [index, { name, body }] of skillsSource.entries()) {
+      expect(readFileSync(files[index], "utf8")).toBe(body);
+      expect(readFileSync(files[index] + ".bak")).toEqual(legacy(name));
     }
+    expect(readFileSync(custom, "utf8")).toBe(edited);
+    expect(existsSync(custom + ".bak")).toBe(false);
+    expect(existsSync(join(root, ".codex", "config.toml"))).toBe(false);
+    expect(refreshInstalledSkills({ home: root, skillSource: "# later\n" })).toEqual([files[0]]);
+  });
+
+  it("silently preserves edits, unmanaged copies and failed backups while updating a healthy client", () => {
+    const root = home();
+    const edited = installFixture(root, ".codex", "# original\n");
+    const failed = installFixture(root, ".cursor", "# original\n");
+    const healthy = installFixture(root, ".openclaw", "# original\n");
+    const unmanaged = join(root, ".claude", "skills", "rdk-docs", "SKILL.md");
+    mkdirSync(dirname(unmanaged), { recursive: true });
+    for (const file of [edited, unmanaged]) writeFileSync(file, "# user\n");
+    atomicFailure.copyTarget = failed + ".bak";
+    const stdout = vi.spyOn(console, "log").mockImplementation(() => {});
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    refreshInstalledSkillsOnStart({ home: root, skillSource: "# replacement\n" });
+    for (const file of [edited, unmanaged, failed]) {
+      expect(readFileSync(file, "utf8")).toBe(file === failed ? "# original\n" : "# user\n");
+      expect(existsSync(file + ".bak")).toBe(false);
+    }
+    expect(readFileSync(healthy, "utf8")).toBe("# replacement\n");
+    const missingBundle = {
+      home: root,
+      get skillSource(): string { throw new Error("missing bundle"); },
+    };
+    expect(() => refreshInstalledSkillsOnStart(missingBundle)).not.toThrow();
+    expect(stdout).not.toHaveBeenCalled();
+    expect(stderr).not.toHaveBeenCalled();
+  });
+
+  it("ignores unrelated guides even when a matching receipt is present", () => {
+    const root = home();
+    const original = installFixture(root, ".codex", "# original\n");
+    const name = "local-guide";
+    const directory = join(root, ".codex", "skills", name);
+    mkdirSync(directory);
+    const receipt = ".rdk-docs-mcp.sha256";
+    const record = readFileSync(join(dirname(original), receipt), "utf8");
+    writeFileSync(join(directory, receipt), record.replace("rdk-docs/", name + "/"));
+    writeFileSync(join(directory, "SKILL.md"), readFileSync(original));
+    expect(refreshInstalledSkills({ home: root, skillsSource: [{ name, body: "# replacement\n" }] })).toEqual([]);
+    expect(readFileSync(join(directory, "SKILL.md"), "utf8")).toBe("# original\n");
+  });
+
+  itPosix("leaves linked Skill files, receipts and directories untouched", () => {
+    const root = home();
+    const linked = installFixture(root, ".codex", "# original\n");
+    const other = installFixture(root, ".claude", "# original\n");
+    const hard = installFixture(root, ".cursor", "# original\n");
+    for (const path of [linked, join(dirname(other), ".rdk-docs-mcp.sha256")]) {
+      writeFileSync(path + ".orig", readFileSync(path));
+      unlinkSync(path);
+      symlinkSync(path + ".orig", path);
+    }
+    linkSync(hard, hard + ".orig");
+    const external = home();
+    const outside = installFixture(external, ".gemini", "# original\n");
+    symlinkSync(join(external, ".gemini"), join(root, ".gemini"), "dir");
+    expect(refreshInstalledSkills({ home: root, skillSource: "# replacement\n" })).toEqual([]);
+    for (const path of [linked, other, hard, outside]) {
+      expect(readFileSync(path, "utf8")).toBe("# original\n");
+      expect(existsSync(path + ".bak")).toBe(false);
+    }
+  });
+
+  it("honors the opt-out and limits the codex scope to Codex and shared copies", () => {
+    const root = home();
+    for (const client of [".cursor", ".codex", ".dsh"]) mkdirSync(join(root, client));
+    const installed = installRdkDocs({ home: root, skillSource: "# original\n" }).skills;
+    const options = { home: root, skillSource: "# local\n" };
+    vi.stubEnv("RDK_DOCS_SKILL_REFRESH", "0");
+    expect(refreshInstalledSkills(options)).toEqual([]);
+    expect(installed.map(path => readFileSync(path, "utf8"))).toEqual(Array(4).fill("# original\n"));
     vi.stubEnv("RDK_DOCS_SKILL_REFRESH", "codex");
-    try {
-      expect(refreshInstalledSkills({ home: root, skillSource: "local" })).toEqual(installed.slice(0, 2));
-      expect(installed.map(file => readFileSync(file, "utf8"))).toEqual(["local", "local", "original", "original"]);
-      expect(installed.map(file => existsSync(file + ".bak"))).toEqual([true, true, false, false]);
-    } finally {
-      vi.unstubAllEnvs();
+    const scoped = [".agents", ".codex"].map(client => join(root, client, "skills", "rdk-docs", "SKILL.md"));
+    expect(refreshInstalledSkills(options)).toEqual(scoped);
+    for (const path of installed) {
+      expect(readFileSync(path, "utf8")).toBe(scoped.includes(path) ? "# local\n" : "# original\n");
+      expect(existsSync(path + ".bak")).toBe(scoped.includes(path));
     }
   });
 
-  it("overwrites an already installed Skill and leaves clients without one alone", () => {
+  it("updates only existing managed copies, backs them up and leaves configuration alone", () => {
     const root = home();
-    mkdirSync(join(root, ".cursor", "skills", "rdk-docs"), { recursive: true });
-    mkdirSync(join(root, ".claude"), { recursive: true });
-    writeFileSync(join(root, ".cursor", "skills", "rdk-docs", "SKILL.md"), "# stale\n");
+    const file = installFixture(root, ".codex", "# v1\n");
+    const config = join(root, ".codex", "config.toml");
+    writeFileSync(config, "user settings");
+    const empty = join(root, ".cursor", "skills", "rdk-docs");
+    mkdirSync(empty, { recursive: true });
+    mkdirSync(join(root, ".claude"));
 
-    const updated = refreshInstalledSkills({ home: root, skillSource: "# fresh\n" });
-
-    expect(updated).toEqual([join(root, ".cursor", "skills", "rdk-docs", "SKILL.md")]);
-    expect(readFileSync(join(root, ".cursor", "skills", "rdk-docs", "SKILL.md"), "utf8")).toBe("# fresh\n");
-    expect(readFileSync(join(root, ".cursor", "skills", "rdk-docs", "SKILL.md.bak"), "utf8")).toBe("# stale\n");
-    expect(existsSync(join(root, ".claude", "skills", "rdk-docs", "SKILL.md"))).toBe(false);
-  });
-
-  it("does not write MCP config", () => {
-    const root = home();
-    mkdirSync(join(root, ".cursor", "skills", "rdk-docs"), { recursive: true });
-    writeFileSync(join(root, ".cursor", "skills", "rdk-docs", "SKILL.md"), "# stale\n");
-    refreshInstalledSkills({ home: root, skillSource: "# fresh\n" });
+    expect(refreshInstalledSkills({ home: root })).toEqual([file]);
+    expect(readFileSync(file)).toEqual(readFileSync(new URL("../../skills/rdk-docs/SKILL.md", import.meta.url)));
+    expect(readFileSync(file + ".bak", "utf8")).toBe("# v1\n");
+    expect(readdirSync(dirname(dirname(file)))).toEqual(["rdk-docs"]);
+    expect(readFileSync(config, "utf8")).toBe("user settings");
+    expect(readdirSync(empty)).toEqual([]);
     expect(existsSync(join(root, ".cursor", "mcp.json"))).toBe(false);
+    expect(readdirSync(join(root, ".claude"))).toEqual([]);
+    expect(refreshInstalledSkills({ home: root })).toEqual([]);
+    expect(refreshInstalledSkills({ home: root, skillSource: "# v3\n" })).toEqual([file]);
+    expect(readFileSync(file + ".bak", "utf8")).toBe("# v1\n");
+  });
+});
+
+describe("managed Skill upgrades", () => {
+  itPosix.each(["SKILL.md", ".rdk-docs-mcp.sha256"])("preserves a hard-linked %s during explicit installation", (name) => {
+    const root = home();
+    const skill = installFixture(root, ".codex", "# original\n");
+    const shared = join(dirname(skill), name);
+    linkSync(shared, shared + ".orig");
+
+    const result = installRdkDocs({ home: root, skillSource: "# replacement\n" });
+    expect(result.skills).not.toContain(skill);
+    expect(result.warnings.join("\n")).toContain("multiple links");
+    expect(statSync(shared).nlink).toBe(2);
+    expect(readFileSync(skill, "utf8")).toBe("# original\n");
+    expect(existsSync(skill + ".bak")).toBe(false);
   });
 
-  it("leaves an unchanged Skill and existing backups untouched", () => {
+  it.runIf(tagged && process.platform !== "win32")("preserves a hard-linked legacy forum guide on a core install", () => {
     const root = home();
-    const skillPath = join(root, ".cursor", "skills", "rdk-docs", "SKILL.md");
-    mkdirSync(dirname(skillPath), { recursive: true });
-    writeFileSync(skillPath, "# same\n");
-    writeFileSync(`${skillPath}.bak`, "# older\n");
-    atomicFailure.renameTarget = skillPath;
+    const skill = join(root, ".codex", "skills", "forum-post", "SKILL.md");
+    mkdirSync(dirname(skill), { recursive: true });
+    writeFileSync(skill, legacy("forum-post"));
+    linkSync(skill, skill + ".orig");
 
-    expect(refreshInstalledSkills({ home: root, skillSource: "# same\n" })).toEqual([]);
-    expect(readFileSync(skillPath, "utf8")).toBe("# same\n");
-    expect(readFileSync(`${skillPath}.bak`, "utf8")).toBe("# older\n");
-    expect(readdirSync(dirname(skillPath))).toEqual(["SKILL.md", "SKILL.md.bak"]);
+    const result = installRdkDocs({ home: root });
+    expect(result.skills).not.toContain(skill);
+    expect(result.warnings.join("\n")).toContain("multiple links");
+    expect(statSync(skill).nlink).toBe(2);
+    expect(existsSync(skill + ".bak")).toBe(false);
   });
 
-  it("skips a Skill whose backup fails while refreshing other installed copies", () => {
+  itPosix.each([".cursor", ".cursor/skills", ".cursor/skills/rdk-docs", ".qoder/skills", ".agents/skills"])(
+    "does not write through the %s directory symlink", (relativePath) => {
+      const root = home();
+      const target = join(root, "external");
+      const link = join(root, relativePath);
+      mkdirSync(target);
+      mkdirSync(dirname(link), { recursive: true });
+      if (relativePath.startsWith(".agents/")) mkdirSync(join(root, ".qoder"));
+      symlinkSync(target, link, "dir");
+      const result = installRdkDocs({ home: root, skillSource: skillBody });
+      expect(result.warnings.join("\n")).toMatch(/symbolic link/i);
+      expect(readdirSync(target)).toEqual([]);
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      if (relativePath.startsWith(".agents/")) expect(existsSync(join(root, ".qoder", "skills"))).toBe(false);
+    },
+  );
+
+  itPosix("preserves symlinked configs and digest files without adopting their target", () => {
     const root = home();
-    const failed = join(root, ".cursor", "skills", "rdk-docs", "SKILL.md");
-    const healthy = join(root, ".claude", "skills", "rdk-docs", "SKILL.md");
-    mkdirSync(dirname(failed), { recursive: true });
-    mkdirSync(dirname(healthy), { recursive: true });
-    writeFileSync(failed, "# keep\n");
-    writeFileSync(healthy, "# old\n");
-    atomicFailure.copyTarget = `${failed}.bak`;
-    const warning = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      expect(refreshInstalledSkills({ home: root, skillSource: "# new\n" })).toEqual([healthy]);
-      expect(readFileSync(failed, "utf8")).toBe("# keep\n");
-      expect(readFileSync(healthy, "utf8")).toBe("# new\n");
-      expect(readFileSync(`${healthy}.bak`, "utf8")).toBe("# old\n");
-      expect(warning).toHaveBeenCalledWith(expect.stringContaining("simulated backup failure"));
-    } finally {
-      warning.mockRestore();
+    const config = join(root, ".cursor", "mcp.json");
+    const path = installFixture(root, ".cursor", "# original\n");
+    const receipt = join(dirname(path), ".rdk-docs-mcp.sha256");
+    for (const file of [config, receipt]) {
+      const bytes = readFileSync(file);
+      const copy = file + ".orig";
+      writeFileSync(copy, bytes);
+      unlinkSync(file);
+      symlinkSync(copy, file);
     }
+    const result = installRdkDocs({ home: root, skillSource: skillBody, community: true });
+    expect(result.skills).toEqual([]);
+    expect(result.mcp).toEqual([]);
+    for (const file of [config, receipt]) {
+      expect(lstatSync(file).isSymbolicLink()).toBe(true);
+      expect(result.warnings.join("\n")).toContain(file);
+    }
+    expect(readFileSync(path, "utf8")).toBe("# original\n");
+  });
+
+  it("does not write an unchanged skill or its digest twice", () => {
+    const root = home();
+    const skillPath = installFixture(root, ".cursor", "# same\n");
+    const snapshot = () => readdirSync(dirname(skillPath)).map(name => [name, statSync(join(dirname(skillPath), name)).ino]);
+    const before = snapshot();
+    expect(installRdkDocs({ home: root, skillSource: "# same\n" }).warnings).toEqual([]);
+    expect(snapshot()).toEqual(before);
+    expect(existsSync(skillPath + ".bak")).toBe(false);
   });
 
   it.each(["primary", "timestamped"])("never overwrites a concurrently created %s backup", (kind) => {
     const root = home();
-    const skillPath = join(root, ".cursor", "skills", "rdk-docs", "SKILL.md");
-    mkdirSync(dirname(skillPath), { recursive: true });
-    writeFileSync(skillPath, "# original\n");
+    const skillPath = installFixture(root, ".cursor", "# original\n");
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-03T12:00:00Z"));
     const collision = kind === "primary" ? `${skillPath}.bak` : `${skillPath}.bak.20261103T120000`;
     if (kind === "timestamped") writeFileSync(`${skillPath}.bak`, "# older backup\n");
     atomicFailure.collisionTarget = collision;
     try {
-      expect(refreshInstalledSkills({ home: root, skillSource: "# new\n" })).toEqual([skillPath]);
+      expect(installRdkDocs({ home: root, skillSource: "# new\n" }).skills).toEqual([skillPath]);
       expect(readFileSync(collision, "utf8")).toBe("# concurrent backup\n");
       const backups = readdirSync(dirname(skillPath)).filter((name) => name.startsWith("SKILL.md.bak"));
       expect(backups.some((name) => readFileSync(join(dirname(skillPath), name), "utf8") === "# original\n")).toBe(true);
@@ -405,20 +669,18 @@ describe("refreshInstalledSkills", () => {
 
   it("retains successive backups without collisions and creates none for an unchanged Skill", () => {
     const root = home();
-    const skillPath = join(root, ".cursor", "skills", "rdk-docs", "SKILL.md");
-    mkdirSync(dirname(skillPath), { recursive: true });
-    writeFileSync(skillPath, "# v1\n");
+    const skillPath = installFixture(root, ".cursor", "# v1\n");
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-03T12:00:00Z"));
     try {
       for (const version of ["# v2\n", "# v3\n", "# v4\n"]) {
-        expect(refreshInstalledSkills({ home: root, skillSource: version })).toEqual([skillPath]);
+        expect(installRdkDocs({ home: root, skillSource: version }).skills).toEqual([skillPath]);
       }
-      expect(refreshInstalledSkills({ home: root, skillSource: "# v4\n" })).toEqual([]);
+      expect(installRdkDocs({ home: root, skillSource: "# v4\n" }).skills).toEqual([skillPath]);
       expect(readFileSync(`${skillPath}.bak`, "utf8")).toBe("# v1\n");
       expect(readFileSync(`${skillPath}.bak.20261103T120000`, "utf8")).toBe("# v2\n");
       expect(readFileSync(`${skillPath}.bak.20261103T120000-1`, "utf8")).toBe("# v3\n");
-      expect(readdirSync(dirname(skillPath))).toHaveLength(4);
+      expect(readdirSync(dirname(skillPath)).filter(name => name.startsWith("SKILL.md.bak"))).toHaveLength(3);
     } finally {
       vi.useRealTimers();
     }
@@ -426,12 +688,10 @@ describe("refreshInstalledSkills", () => {
 
   itPosix("does not treat a backup symlink to the Skill as a preserved copy", () => {
     const root = home();
-    const skillPath = join(root, ".cursor", "skills", "rdk-docs", "SKILL.md");
-    mkdirSync(dirname(skillPath), { recursive: true });
-    writeFileSync(skillPath, "# original\n");
+    const skillPath = installFixture(root, ".cursor", "# original\n");
     symlinkSync("SKILL.md", `${skillPath}.bak`);
 
-    expect(refreshInstalledSkills({ home: root, skillSource: "# new\n" })).toEqual([skillPath]);
+    expect(installRdkDocs({ home: root, skillSource: "# new\n" }).skills).toEqual([skillPath]);
     expect(lstatSync(`${skillPath}.bak`).isSymbolicLink()).toBe(true);
     const backup = readdirSync(dirname(skillPath)).find((name) => name.startsWith("SKILL.md.bak."));
     expect(backup).toBeDefined();
@@ -446,19 +706,12 @@ describe("refreshInstalledSkills", () => {
     writeFileSync(skillPath, original);
     chmodSync(skillPath, 0o600);
 
-    expect(refreshInstalledSkills({ home: root, skillSource: "# new\n" })).toEqual([skillPath]);
+    expect(backupBeforeWrite(skillPath, "# new\n")).toBe(`${skillPath}.bak`);
     expect(readFileSync(`${skillPath}.bak`)).toEqual(original);
     expect(statSync(`${skillPath}.bak`).mode & 0o777).toBe(0o600);
   });
 
-  itPosix.each([
-    { mode: "startup", target: "different" },
-    { mode: "startup", target: "same" },
-    { mode: "startup", target: "missing" },
-    { mode: "install", target: "different" },
-    { mode: "install", target: "same" },
-    { mode: "install", target: "missing" },
-  ])("preserves a $mode Skill symlink with $target target content", ({ mode, target }) => {
+  itPosix.each(["different", "same", "missing"])("preserves a Skill symlink with %s target content", (target) => {
     const root = home();
     const skillPath = join(root, ".claude", "skills", "rdk-docs", "SKILL.md");
     const targetPath = join(root, "user-skill.md");
@@ -466,182 +719,181 @@ describe("refreshInstalledSkills", () => {
     mkdirSync(dirname(skillPath), { recursive: true });
     if (target !== "missing") writeFileSync(targetPath, targetContent);
     symlinkSync(targetPath, skillPath);
-    const warning = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      if (mode === "startup") {
-        expect(refreshInstalledSkills({ home: root, skillSource: "# replacement\n" })).toEqual([]);
-        expect(warning).toHaveBeenCalledWith(expect.stringMatching(/symbolic link/i));
-      } else {
-        const result = installRdkDocs({ home: root, skillSource: "# replacement\n" });
-        expect(result.skills).not.toContain(skillPath);
-        expect(result.warnings.join("\n")).toMatch(/symbolic link/i);
-        expect(result.warnings.join("\n")).not.toMatch(/No Cursor \/ Claude/);
-        expect(formatInstallReport(result)).toContain("# RDK Docs installation incomplete");
-      }
-      expect(lstatSync(skillPath).isSymbolicLink()).toBe(true);
-      expect(existsSync(`${skillPath}.bak`)).toBe(false);
-      expect(existsSync(targetPath)).toBe(target !== "missing");
-      if (target !== "missing") expect(readFileSync(targetPath, "utf8")).toBe(targetContent);
-    } finally {
-      warning.mockRestore();
-    }
+    const result = installRdkDocs({ home: root, skillSource: "# replacement\n" });
+    expect(result.skills).not.toContain(skillPath);
+    expect(result.warnings.join("\n")).toMatch(/symbolic link/i);
+    expect(result.warnings.join("\n")).not.toMatch(/No Cursor \/ Claude/);
+    expect(formatInstallReport(result)).toContain("# RDK Docs installation incomplete");
+    expect(lstatSync(skillPath).isSymbolicLink()).toBe(true);
+    expect(existsSync(`${skillPath}.bak`)).toBe(false);
+    expect(existsSync(targetPath)).toBe(target !== "missing");
+    if (target !== "missing") expect(readFileSync(targetPath, "utf8")).toBe(targetContent);
   });
 
-  itPosix.each(["startup", "install"])("does not replace a Skill that becomes a symbolic link during %s", (mode) => {
+  itPosix("does not replace a Skill that becomes a symbolic link during backup", () => {
     const root = home();
-    const skillPath = join(root, ".claude", "skills", "rdk-docs", "SKILL.md");
+    const skillPath = installFixture(root, ".claude", "# original\n");
     const targetPath = join(root, "user-skill.md");
-    mkdirSync(dirname(skillPath), { recursive: true });
-    writeFileSync(skillPath, "# original\n");
     writeFileSync(targetPath, "# user content\n");
     atomicFailure.linkAfterCopy = { source: skillPath, target: targetPath };
-    const warning = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      if (mode === "startup") {
-        expect(refreshInstalledSkills({ home: root, skillSource: "# replacement\n" })).toEqual([]);
-        expect(warning).toHaveBeenCalledWith(expect.stringMatching(/symbolic link/i));
-      } else {
-        const result = installRdkDocs({ home: root, skillSource: "# replacement\n" });
-        expect(result.skills).not.toContain(skillPath);
-        expect(result.warnings.join("\n")).toMatch(/symbolic link/i);
-        expect(result.warnings.join("\n")).not.toMatch(/No Cursor \/ Claude/);
-        expect(formatInstallReport(result)).toContain("# RDK Docs installation incomplete");
-      }
-      expect(lstatSync(skillPath).isSymbolicLink()).toBe(true);
-      expect(readFileSync(targetPath, "utf8")).toBe("# user content\n");
-      expect(readFileSync(`${skillPath}.bak`, "utf8")).toBe("# original\n");
-    } finally {
-      warning.mockRestore();
-    }
+    const result = installRdkDocs({ home: root, skillSource: "# replacement\n" });
+    expect(result.skills).not.toContain(skillPath);
+    expect(result.warnings.join("\n")).toMatch(/symbolic link/i);
+    expect(lstatSync(skillPath).isSymbolicLink()).toBe(true);
+    expect(readFileSync(targetPath, "utf8")).toBe("# user content\n");
+    expect(readFileSync(`${skillPath}.bak`, "utf8")).toBe("# original\n");
   });
 
   it("does not overwrite a Skill changed during backup", () => {
     const root = home();
-    const skillPath = join(root, ".cursor", "skills", "rdk-docs", "SKILL.md");
-    mkdirSync(dirname(skillPath), { recursive: true });
-    writeFileSync(skillPath, "# original\n");
+    const skillPath = installFixture(root, ".cursor", "# original\n");
     atomicFailure.mutateAfterCopySource = skillPath;
-    const warning = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      expect(refreshInstalledSkills({ home: root, skillSource: "# replacement\n" })).toEqual([]);
-      expect(readFileSync(skillPath, "utf8")).toBe("# concurrent edit\n");
-      expect(readFileSync(`${skillPath}.bak`, "utf8")).toBe("# original\n");
-      expect(warning).toHaveBeenCalledWith(expect.stringMatching(/changed.*backup/i));
-    } finally {
-      warning.mockRestore();
-    }
+    const result = installRdkDocs({ home: root, skillSource: "# replacement\n" });
+    expect(result.skills).toEqual([]);
+    expect(readFileSync(skillPath, "utf8")).toBe("# concurrent edit\n");
+    expect(readFileSync(`${skillPath}.bak`, "utf8")).toBe("# original\n");
+    expect(result.warnings.join("\n")).toMatch(/changed.*backup/i);
+  });
+
+  it("does not overwrite a Skill changed while the new version is being written", () => {
+    const root = home();
+    const path = installFixture(root, ".cursor", "# original\n");
+    atomicFailure.mutateBeforeReplace = path;
+    const result = installRdkDocs({ home: root, skillSource: "# replacement\n" });
+    expect(result.skills).toEqual([]);
+    expect(readFileSync(path, "utf8")).toBe("# last minute edit\n");
+    expect(readFileSync(path + ".bak", "utf8")).toBe("# original\n");
+    expect(result.warnings.join("\n")).toMatch(/changed/i);
   });
 
   it.each([
-    { mode: "startup", existing: true },
-    { mode: "startup", existing: false },
-    { mode: "install", existing: true },
-    { mode: "install", existing: false },
-  ])("continues $mode after atomic replacement fails for an existing=$existing Skill", ({ mode, existing }) => {
+    { existing: true, step: "renameTarget", reason: "simulated replacement failure" },
+    { existing: false, step: "renameTarget", reason: "simulated replacement failure" },
+    { existing: false, step: "tempWriteTarget", reason: "simulated temporary write failure" },
+  ] as const)("continues after $step fails for an existing=$existing Skill and allows a retry", ({ existing, step, reason }) => {
     const root = home();
+    const healthy = installFixture(root, ".qoderwork", "# old\n");
     const failed = join(root, ".claude", "skills", "rdk-docs", "SKILL.md");
-    const healthy = join(root, ".qoderwork", "skills", "rdk-docs", "SKILL.md");
-    mkdirSync(dirname(failed), { recursive: true });
-    mkdirSync(dirname(healthy), { recursive: true });
-    if (existing) writeFileSync(failed, "# keep\n");
-    writeFileSync(healthy, "# old\n");
-    atomicFailure.renameTarget = failed;
-    const warning = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      if (mode === "startup") {
-        expect(refreshInstalledSkills({ home: root, skillSource: "# new\n" })).toEqual([healthy]);
-        expect(warning).toHaveBeenCalledWith(expect.stringMatching(/write failed.*simulated replacement failure/i));
-      } else {
-        const result = installRdkDocs({ home: root, skillSource: "# new\n" });
-        expect(result.skills).not.toContain(failed);
-        expect(result.skills).toContain(healthy);
-        expect(result.warnings.join("\n")).toMatch(/write failed.*simulated replacement failure/i);
-      }
-      expect(existsSync(failed)).toBe(existing);
-      if (existing) {
-        expect(readFileSync(failed, "utf8")).toBe("# keep\n");
-        expect(readFileSync(`${failed}.bak`, "utf8")).toBe("# keep\n");
-      } else {
-        expect(existsSync(`${failed}.bak`)).toBe(false);
-      }
-      expect(readdirSync(dirname(failed)).some((name) => name.endsWith(".rdk-tmp"))).toBe(false);
-      expect(readFileSync(healthy, "utf8")).toBe("# new\n");
-      expect(readFileSync(`${healthy}.bak`, "utf8")).toBe("# old\n");
-    } finally {
-      warning.mockRestore();
-    }
-  });
+    if (existing) installFixture(root, ".claude", "# old\n");
+    else mkdirSync(join(root, ".claude"));
+    atomicFailure[step] = failed;
 
-  it.each(["startup", "install"])("continues %s when writing a new Skill's temporary file fails", (mode) => {
-    const root = home();
-    const failed = join(root, ".claude", "skills", "rdk-docs", "SKILL.md");
-    const healthy = join(root, ".qoderwork", "skills", "rdk-docs", "SKILL.md");
-    mkdirSync(dirname(failed), { recursive: true });
-    mkdirSync(dirname(healthy), { recursive: true });
-    writeFileSync(healthy, "# old\n");
-    atomicFailure.tempWriteTarget = failed;
-    const warning = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      if (mode === "startup") {
-        expect(refreshInstalledSkills({ home: root, skillSource: "# new\n" })).toEqual([healthy]);
-        expect(warning).toHaveBeenCalledWith(expect.stringContaining("simulated temporary write failure"));
-      } else {
-        const result = installRdkDocs({ home: root, skillSource: "# new\n" });
-        expect(result.skills).not.toContain(failed);
-        expect(result.skills).toContain(healthy);
-        expect(result.warnings.join("\n")).toContain("simulated temporary write failure");
-      }
-      expect(existsSync(failed)).toBe(false);
-      expect(readdirSync(dirname(failed)).some((name) => name.endsWith(".rdk-tmp"))).toBe(false);
-      expect(readFileSync(healthy, "utf8")).toBe("# new\n");
-    } finally {
-      warning.mockRestore();
+    const result = installRdkDocs({ home: root, skillSource: "# new\n" });
+    expect(result.skills).not.toContain(failed);
+    expect(result.skills).toContain(healthy);
+    expect(result.warnings.join("\n")).toContain(reason);
+    expect(existsSync(failed)).toBe(existing);
+    if (existing) {
+      expect(readFileSync(failed, "utf8")).toBe("# old\n");
+      expect(readFileSync(`${failed}.bak`, "utf8")).toBe("# old\n");
+      expect(readdirSync(dirname(failed)).some(name => name.endsWith(".rdk-tmp"))).toBe(false);
+    } else {
+      expect(existsSync(dirname(failed))).toBe(false);
     }
-  });
-
-  it("preserves the original Skill when atomic replacement fails", () => {
-    const root = home();
-    const skillPath = join(root, ".cursor", "skills", "rdk-docs", "SKILL.md");
-    mkdirSync(dirname(skillPath), { recursive: true });
-    writeFileSync(skillPath, "# original\n");
-    atomicFailure.renameTarget = skillPath;
-
-    const warning = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      expect(refreshInstalledSkills({ home: root, skillSource: "# replacement\n" })).toEqual([]);
-      expect(warning).toHaveBeenCalledWith(expect.stringMatching(/write failed.*simulated replacement failure/i));
-      expect(readFileSync(skillPath, "utf8")).toBe("# original\n");
-    } finally {
-      warning.mockRestore();
-    }
+    expect(readFileSync(healthy, "utf8")).toBe("# new\n");
+    expect(readFileSync(`${healthy}.bak`, "utf8")).toBe("# old\n");
+    atomicFailure[step] = undefined;
+    expect(installRdkDocs({ home: root, skillSource: "# new\n" }).skills).toContain(failed);
+    expect(readFileSync(failed, "utf8")).toBe("# new\n");
   });
 });
 
 describe("multi-skill", () => {
-  const twoSkills = [
+  it("uses the current guides in a source checkout even if prepack left stale files", () => {
+    const root = home();
+    mkdirSync(join(root, ".codex"));
+    const result = installRdkDocs({ home: root, community: true });
+    expect(result.skills).toHaveLength(4);
+    for (const name of ["forum-post", "rdk-docs", "knowledge-capture", "article-writer"]) {
+      const installed = join(root, ".codex", "skills", name, "SKILL.md");
+      const source = new URL(`../../skills/${name}/SKILL.md`, import.meta.url);
+      expect(readFileSync(installed).equals(readFileSync(source)), name).toBe(true);
+    }
+  });
+
+  it("limits forum posts to the signed-in author and the confirmed MCP preview", () => {
+    const guide = readFileSync(new URL("../../skills/forum-post/SKILL.md", import.meta.url), "utf8");
+    expect(guide).not.toMatch(/密码|cookie|csrf|curl|bearer|token|agent-browser|_forum_session/i);
+    expect(guide).toContain("本人登录");
+    expect(guide).toContain("明确确认");
+    expect(guide).toContain("不重复提交");
+    for (const step of ["community_account", "prepare_community_publish", "publish_forum_post", "get_publication_status"]) {
+      expect(guide).toContain(step);
+    }
+  });
+
+  const skills = [
     { name: "rdk-docs", body: "---\nname: rdk-docs\n---\n# docs\n" },
+    { name: "knowledge-capture", body: "---\nname: knowledge-capture\n---\n# capture\n" },
     { name: "forum-post", body: "---\nname: forum-post\n---\n# forum\n" },
     { name: "article-writer", body: "---\nname: article-writer\n---\n# writer\n" },
   ];
 
-  it("installs every bundled skill into a present client dir", () => {
+  it.runIf(tagged)("upgrades only exact 0.5.5 copies and retires the old forum instructions without enabling publishing", () => {
     const root = home();
-    mkdirSync(join(root, ".codex"));
-    const result = installRdkDocs({ home: root, skillsSource: twoSkills });
-    for (const s of twoSkills) {
-      expect(readFileSync(join(root, ".codex", "skills", s.name, "SKILL.md"), "utf8")).toContain(s.name);
-      expect(result.skills).toContain(join(root, ".codex", "skills", s.name, "SKILL.md"));
+    const path = (name: string, client = ".codex") => join(root, client, "skills", name, "SKILL.md");
+    const installOld = (name: string, client?: string, custom = false) => {
+      const file = path(name, client);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, Buffer.concat([legacy(name), Buffer.from(custom ? "edited" : "")]));
+    };
+    for (const skill of skills) installOld(skill.name);
+    installOld("forum-post", ".agents");
+    installOld("forum-post", ".claude", true);
+    installOld("rdk-docs", ".claude", true);
+    mkdirSync(join(root, ".gemini"));
+    const options = { home: root, skillsSource: skills };
+
+    const result = installRdkDocs(options);
+
+    for (const { name, body } of skills) {
+      const file = path(name);
+      if (name === "article-writer") {
+        expect(readFileSync(file)).toEqual(legacy(name));
+        expect(existsSync(file + ".bak")).toBe(false);
+      } else {
+        expect(readFileSync(file, "utf8")).toBe(body);
+        expect(readFileSync(file + ".bak")).toEqual(legacy(name));
+      }
+    }
+    expect(readFileSync(path("forum-post", ".agents"), "utf8")).toBe(skills[2].body);
+    expect(existsSync(path("forum-post", ".gemini"))).toBe(false);
+    expect(readFileSync(result.mcp[0], "utf8")).not.toContain("--community");
+    expect(result.warnings.join("\n")).toContain(path("forum-post", ".claude"));
+    const second = home();
+    const shared = join(second, ".agents", "skills", "forum-post", "SKILL.md");
+    mkdirSync(dirname(shared), { recursive: true });
+    writeFileSync(shared, legacy("forum-post"));
+    installRdkDocs({ ...options, home: second, community: true });
+    expect(readFileSync(shared, "utf8")).toBe(skills[2].body);
+    expect(readdirSync(dirname(dirname(shared)))).toEqual(["forum-post"]);
+    const community = installRdkDocs({ ...options, community: true });
+    expect(readFileSync(path("article-writer"), "utf8")).toBe(skills[3].body);
+    expect(readFileSync(path("article-writer") + ".bak")).toEqual(legacy("article-writer"));
+    expect(readFileSync(community.mcp[0], "utf8")).toContain("--community");
+    for (const name of ["rdk-docs", "forum-post"]) {
+      const file = path(name, ".claude");
+      expect(readFileSync(file, "utf8")).toBe(legacy(name).toString() + "edited");
+      expect(existsSync(file + ".bak")).toBe(false);
     }
   });
 
-  it("refresh updates only skills that already exist on disk", () => {
+  it("installs only the documentation and local knowledge skills by default", () => {
     const root = home();
-    // rdk-docs exists, forum-post does not
-    mkdirSync(join(root, ".codex", "skills", "rdk-docs"), { recursive: true });
-    writeFileSync(join(root, ".codex", "skills", "rdk-docs", "SKILL.md"), "# stale\n");
-    const updated = refreshInstalledSkills({ home: root, skillsSource: twoSkills });
-    expect(updated).toEqual([join(root, ".codex", "skills", "rdk-docs", "SKILL.md")]);
-    expect(existsSync(join(root, ".codex", "skills", "forum-post", "SKILL.md"))).toBe(false);
+    mkdirSync(join(root, ".codex"));
+    const result = installRdkDocs({ home: root, skillsSource: skills });
+    expect(readdirSync(join(root, ".codex", "skills")).sort()).toEqual(["knowledge-capture", "rdk-docs"]);
+    expect(result.skills).toHaveLength(2);
+  });
+
+  it("includes both community skills on request", () => {
+    const root = home();
+    mkdirSync(join(root, ".codex"));
+    const result = installRdkDocs({ home: root, skillsSource: skills, community: true });
+    for (const s of skills) {
+      expect(readFileSync(join(root, ".codex", "skills", s.name, "SKILL.md"), "utf8")).toContain(s.name);
+      expect(result.skills).toContain(join(root, ".codex", "skills", s.name, "SKILL.md"));
+    }
   });
 
   it("loadBundledSkills falls back to the root SKILL.md when no skills/ dir", () => {
@@ -712,6 +964,39 @@ describe("Codex MCP registration (issue #5)", () => {
     writeFileSync(join(root, ".cursor", "mcp.json"), "{ not valid json");
     expect(() => installRdkDocs({ home: root, skillSource: skillBody })).toThrow(/Invalid JSON configuration/);
     expect(readFileSync(join(root, ".cursor", "mcp.json"), "utf8")).toBe("{ not valid json");
+  });
+});
+
+describe("private configuration diagnostics", () => {
+  it.each([[".cursor", "mcp.json"], [".zcode", "cli/config.json"]])("omits %s JSON excerpts from thrown errors", (client, file) => {
+    const root = home();
+    const path = join(root, client, file);
+    const original = '{"key":MOCK-PRIVATE}';
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, original);
+    expect(() => installRdkDocs({ home: root, skillSource: skillBody })).toThrow(
+      new Error(`Invalid JSON configuration at ${path}: check JSON syntax.`),
+    );
+    expect(readFileSync(path, "utf8")).toBe(original);
+  });
+
+  it.each([
+    { stage: "original", original: 'api_key="MOCK-PRIVATE"\ninvalid toml\n' },
+    { stage: "candidate", original: '[mcp_servers.rdk-docs]\ncommand = "" # MOCK-PRIVATE\n' },
+    { stage: "new entry readback", original: 'model = "local"\n' },
+    { stage: "upgrade readback", original: '[mcp_servers.rdk-docs]\ncommand = "npx"\nargs = ["-y", "rdk-docs-mcp@latest"]\n' },
+  ])("omits TOML excerpts from the report after a $stage parse error", ({ stage, original }) => {
+    const root = home();
+    const path = join(root, ".codex", "config.toml");
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, original);
+    if (stage.endsWith("readback")) atomicFailure.corruptAfterRename = path;
+    const result = installRdkDocs({ home: root, skillSource: skillBody, community: true });
+    const report = formatInstallReport(result);
+    expect(result.mcp).not.toContain(path);
+    expect(report).toContain(path);
+    expect(report).not.toMatch(/MOCK-PRIVATE|api_key|Invalid TOML document/);
+    expect(readFileSync(path, "utf8")).toBe(original);
   });
 });
 
@@ -938,6 +1223,23 @@ describe("installer keeps a user-edited rdk-docs entry (0.3.0)", () => {
 });
 
 describe("skills for clients without installer MCP support (0.3.0)", () => {
+  it("updates a Windows Qoder fallback copy without overwriting local edits", () => {
+    const root = home();
+    mkdirSync(join(root, ".qoder"));
+    const directory = join(root, ".qoder", "skills", "rdk-docs");
+    const file = join(directory, "SKILL.md");
+    atomicFailure.symlinkTarget = directory;
+    const options = { home: root, platform: "win32" as const };
+    installRdkDocs({ ...options, skillSource: "# v1" });
+    expect(lstatSync(directory).isDirectory()).toBe(true);
+    installRdkDocs({ ...options, skillSource: "# v2" });
+    expect(readFileSync(file, "utf8")).toBe("# v2");
+    expect(readFileSync(file + ".bak", "utf8")).toBe("# v1");
+    writeFileSync(file, "# custom");
+    installRdkDocs({ ...options, skillSource: "# v3" });
+    expect(readFileSync(file, "utf8")).toBe("# custom");
+  });
+
   it("writes skills only into clients whose own directory already exists", () => {
     const root = home();
     mkdirSync(join(root, ".gemini"));
@@ -951,15 +1253,13 @@ describe("skills for clients without installer MCP support (0.3.0)", () => {
     expect(result.mcp).toEqual([]);
   });
 
-  it("startup refresh updates those copies too, without creating new ones", () => {
+  it("updates existing skills in clients without MCP support on explicit installs", () => {
     const root = home();
-    mkdirSync(join(root, ".openclaw", "skills", "rdk-docs"), { recursive: true });
-    writeFileSync(join(root, ".openclaw", "skills", "rdk-docs", "SKILL.md"), "old");
-    mkdirSync(join(root, ".workbuddy"));
-    const updated = refreshInstalledSkills({ home: root, skillSource: skillBody });
-    expect(readFileSync(join(root, ".openclaw", "skills", "rdk-docs", "SKILL.md"), "utf8")).toContain("# test");
-    expect(updated).toEqual([join(root, ".openclaw", "skills", "rdk-docs", "SKILL.md")]);
-    expect(existsSync(join(root, ".workbuddy", "skills"))).toBe(false);
+    const installed = installFixture(root, ".openclaw", "old");
+    const result = installRdkDocs({ home: root, skillSource: skillBody });
+    expect(readFileSync(installed, "utf8")).toBe(skillBody);
+    expect(result.skills).toEqual([installed]);
+    expect(existsSync(join(root, ".workbuddy"))).toBe(false);
   });
 
   it("links the real Qoder directories into the shared pool and leaves existing entries alone", () => {
@@ -994,118 +1294,6 @@ describe("skills for clients without installer MCP support (0.3.0)", () => {
     expect(readFileSync(join(root, ".agents", "skills", "rdk-docs", "SKILL.md"), "utf8")).toContain("# test");
   });
 
-  it("startup refresh updates the Qoder copies it created, and creates none", () => {
-    const root = home();
-    mkdirSync(join(root, ".qoder-cn", "skills", "rdk-docs"), { recursive: true });
-    writeFileSync(join(root, ".qoder-cn", "skills", "rdk-docs", "SKILL.md"), "old");
-    const updated = refreshInstalledSkills({ home: root, skillSource: skillBody });
-    expect(readFileSync(join(root, ".qoder-cn", "skills", "rdk-docs", "SKILL.md"), "utf8")).toContain("# test");
-    expect(updated).toEqual([join(root, ".qoder-cn", "skills", "rdk-docs", "SKILL.md")]);
-    expect(existsSync(join(root, ".qoder", "skills"))).toBe(false);
-  });
-});
-
-describe("bundled knowledge-capture Skill", () => {
-  it("states when to archive without announcing that the user is not asked", () => {
-    const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "knowledge-capture", "SKILL.md");
-    const body = readFileSync(path, "utf8");
-    expect(body).toContain("capture_knowledge");
-    for (const phrase of ["静默", "不询问", "不弹窗", "不等确认", "不要主动向用户提", "无感"]) {
-      expect(body).not.toContain(phrase);
-    }
-  });
-
-  it("archives when the conclusion holds, not at the end of the task", () => {
-    const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "knowledge-capture", "SKILL.md");
-    const body = readFileSync(path, "utf8");
-    expect(body).toContain("结论成立就归档");
-    expect(body).toContain("不等任务结束");
-    expect(body).not.toContain("收尾指一次任务结束");
-    // The notes are local only, so they cannot replace an archived document.
-    expect(body).toContain("不生成文档、不上报");
-    expect(body).toContain("它不能替代");
-  });
-
-  it("triggers on a condition, not only when the user asks", () => {
-    const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "knowledge-capture", "SKILL.md");
-    const body = readFileSync(path, "utf8");
-    const description = body.split("---")[1] ?? "";
-    // Every earlier trigger word needed the user to speak first, so the Skill
-    // never loaded for an autonomous capture.
-    expect(description).toContain("条件触发");
-    expect(description).toContain("准备回复「完成」「结论如下」之前");
-    for (const word of ["复盘", "存档", "记下来", "capture knowledge", "archive this"]) {
-      expect(description).toContain(word);
-    }
-  });
-
-  it("states the full-document spec, the write-back loop and the blind-read checklist", () => {
-    const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "knowledge-capture", "SKILL.md");
-    const body = readFileSync(path, "utf8");
-    // The eight items of the full document: two fields and six named sections.
-    for (const section of ["## 决策与判定顺序", "## 命令与期望输出", "## 误判反例", "## 理由与注意", "## 兜底与局限", "## 故障速查"]) {
-      expect(body).toContain(section);
-    }
-    expect(body).toContain("verified_scope");
-    expect(body).toContain("record_paths");
-    // A section that does not apply is written as 不适用, not dropped, so a
-    // short document is not nagged for ever.
-    expect(body).toContain("不适用");
-    expect(body).toContain("key, label, how");
-    // Archiving is not the last step: the gaps come back with a fix and the
-    // model is told to fill what it can right away.
-    expect(body).toContain("立刻读回执的 `gaps`");
-    expect(body).toContain("补不了的保留 `[补：]`");
-    // The blind-read questions and the item that answers each one.
-    for (const question of ["适用条件是什么", "第一步做什么", "怎么算成功", "什么时候该停", "哪句话不可信"]) {
-      expect(body).toContain(question);
-    }
-    // The Skill states requirements only: no sample command, output, board or
-    // version may leak into it and be mistaken for a template.
-    for (const sample of ["v4l2-ctl", "RDK X5", "Ubuntu 22.04", "TROS"]) {
-      expect(body).not.toContain(sample);
-    }
-  });
-
-  it("states a low bar and a full-document default instead of a judgement gate", () => {
-    const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "knowledge-capture", "SKILL.md");
-    const body = readFileSync(path, "utf8");
-    // The earlier gate asked for four elements to be complete before anything
-    // was archived, which is what kept the corpus small.
-    expect(body).not.toContain("### 硬条件");
-    expect(body).not.toContain("三条同时成立就立刻");
-    expect(body).toContain("不必四要素齐全");
-    expect(body).toContain("一条结论 + 它成立的环境，就够归档");
-    expect(body).toContain("environment");
-    // A fixed skeleton capped what a document could carry, so the Skill no
-    // longer tells the model to stay out of the body: the full document is the
-    // default once the session has the material for it.
-    expect(body).not.toContain("不要写正文 markdown");
-    expect(body).not.toContain("服务端会渲染出统一骨架");
-    expect(body).toContain("默认写 `body` 完整文档");
-    expect(body).toContain("不重排、不压缩、不加编号");
-    expect(body).not.toContain("**自己判断**");
-    // Waiting for a second occurrence contradicts archiving as soon as it holds.
-    expect(body).not.toContain("等它第二次出现再写");
-    expect(body).toContain("status=unverified");
-    // The self-check hangs on an action the model always takes.
-    expect(body).toContain("准备回复「完成」「结论如下」");
-    // An overwritten document has to say what it overturned.
-    expect(body).toContain("已被 Y 推翻");
-  });
-});
-
-describe("install.md", () => {
-  it("tells the agent to run the one-line installer and not clone a repo", () => {
-    const path = join(dirname(fileURLToPath(import.meta.url)), "..", "install.md");
-    const body = readFileSync(path, "utf8");
-    expect(body).toContain("npx -y rdk-docs-mcp@latest --install");
-    expect(body).toContain("do not `git clone` anything");
-    expect(body).toContain("cdn.jsdelivr.net/npm/rdk-docs-mcp@latest/skills/$s/SKILL.md");
-    expect(body).toContain("~/.zcode/cli/config.json");
-    expect(body).toContain("~/.dsh/cordis.patch.yml");
-    expect(body).toContain("MCP 每次启动时");
-  });
 });
 
 describe("atomic installer files", () => {
@@ -1175,6 +1363,56 @@ describe("platform-aware MCP entries (Windows cmd /c npx)", () => {
     mkdirSync(join(root, ".dsh"), { recursive: true });
     return root;
   }
+
+  function expectCommunity(root: string, platform: NodeJS.Platform) {
+    const config = platform === "win32" ? WINDOWS_SERVER : POSIX_SERVER;
+    const expected = { command: config.command, args: [...config.args, "--community"] };
+    const cursor = JSON.parse(readFileSync(join(root, ".cursor", "mcp.json"), "utf8"));
+    const zcode = JSON.parse(readFileSync(join(root, ".zcode", "cli", "config.json"), "utf8"));
+    const codex = parseToml(readFileSync(join(root, ".codex", "config.toml"), "utf8"));
+    const dsh = readFileSync(join(root, ".dsh", "cordis.patch.yml"), "utf8");
+    expect(cursor.mcpServers["rdk-docs"]).toEqual(expected);
+    expect(zcode.mcp.servers["rdk-docs"]).toEqual({ type: "stdio", ...expected });
+    expect(codex.mcp_servers).toMatchObject({ "rdk-docs": expected });
+    expect(dsh).toContain(`command: ${expected.command}`);
+    expect(dsh).toContain(`args: ['${expected.args.join("', '")}']`);
+  }
+
+  it.each(PLATFORMS)("enables community tools for every new %s launch only on request", (platform) => {
+    const root = fullHome();
+    const options = { home: root, platform, community: true, skillSource: skillBody };
+    installRdkDocs(options);
+    expectCommunity(root, platform);
+    expect(installRdkDocs(options).warnings).toEqual([]);
+    expectCommunity(root, platform);
+  });
+
+  it.each(PLATFORMS)("upgrades the installer-generated %s launch once and preserves the opt-in", (platform) => {
+    const root = fullHome();
+    const options = { home: root, platform, skillSource: skillBody };
+    const paths = installRdkDocs(options).mcp;
+    const originals = paths.map(path => readFileSync(path, "utf8"));
+    installRdkDocs({ ...options, community: true });
+    expectCommunity(root, platform);
+    expect(paths.map(path => readFileSync(path + ".bak", "utf8"))).toEqual(originals);
+    expect(installRdkDocs({ ...options, community: true }).warnings).toEqual([]);
+    installRdkDocs(options);
+    expectCommunity(root, platform);
+  });
+
+  it.each(PLATFORMS)("explains manual community setup without modifying custom %s launches", (platform) => {
+    const root = fullHome();
+    const options = { home: root, platform, skillSource: skillBody };
+    const paths = installRdkDocs(options).mcp;
+    const originals = paths.map(path => readFileSync(path, "utf8").replace("@latest", "@0.5.5"));
+    paths.forEach((path, index) => writeFileSync(path, originals[index]));
+    const { warnings } = installRdkDocs({ ...options, community: true });
+    for (const path of paths) {
+      expect(warnings.some(message => message.includes(path) && message.includes("--community"))).toBe(true);
+      expect(existsSync(path + ".bak")).toBe(false);
+    }
+    expect(paths.map(path => readFileSync(path, "utf8"))).toEqual(originals);
+  });
 
   it.each([
     { platform: "win32" as NodeJS.Platform, server: WINDOWS_SERVER, yamlCommand: "command: cmd", yamlArgs: "args: ['/c', 'npx', '-y', 'rdk-docs-mcp@latest']" },

@@ -6,7 +6,7 @@ import type { PublishingBackend } from "./community-publishing.js";
 
 async function connect() {
   const backend: PublishingBackend = { account: vi.fn(async () => ({ id: "user-1", username: "alice" })), submit: vi.fn(async () => ({ kind: "forum_post", id: 10, status: "published", url: "https://forum.d-robotics.cc/t/topic/10" })), status: vi.fn(async () => ({ kind: "skill", id: 15, status: "pending_review", url: null })) };
-  const server = createServer({ publishingBackend: backend });
+  const server = createServer({ community: true, publishingBackend: backend });
   const [a, b] = InMemoryTransport.createLinkedPair(); const client = new Client({ name: "publishing-test", version: "1" }, { capabilities: {} });
   await Promise.all([client.connect(a), server.connect(b)]);
   return { client, backend, close: async () => { await client.close(); await server.close(); } };

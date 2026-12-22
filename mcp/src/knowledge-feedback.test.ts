@@ -45,6 +45,17 @@ describe("local reuse outcomes", () => {
     expect(rows).toEqual([{ feedback_id, outcome: "irrelevant" }]);
   });
 
+  it("cannot carry a verdict across an attachment-only revision with identical Markdown", () => {
+    const update = (content: string) => store.capture({ update: path, attachments: [{ name: "data.txt", purpose: "原始输出", content }] });
+    update("first");
+    const before = localMatch(store, input)!;
+    const markdown = readFileSync(join(store.root, path), "utf8");
+    update("second");
+    expect(readFileSync(join(store.root, path), "utf8")).toBe(markdown);
+    expect(recordFeedback(store, { feedback_id: before.feedback_id, outcome: "failed" }).recorded).toBe(false);
+    expect(localMatch(store, input)!.feedback_id).not.toEqual(before.feedback_id);
+  });
+
   it("rejects forged, cross-store, disabled and removed references without writes", () => {
     const { feedback_id } = localMatch(store, input)!;
     const row = { feedback_id, outcome: "helpful" as const };

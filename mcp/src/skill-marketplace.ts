@@ -1,21 +1,16 @@
 import { z } from "zod";
 import { sliceContent } from "./content-window.js";
 import { fetchSkillText, MAX_SKILL_BYTES } from "./skill-content.js";
-import { SkillError } from "./skill-catalog.js";
+import { SkillError } from "./skill-error.js";
 import { buildMatcher, skillQueryTokens } from "./skill-search.js";
 import { exactBoards, withoutBoards, type ExactBoard } from "./products.js";
 
 /**
  * D-Robotics community Skill marketplace (https://developer.d-robotics.cc/marketplace).
  *
- * This is a different catalog from the D-Robotics/rdk-skills GitHub index:
- * entries are community submissions reviewed for distribution, carry a
- * numeric skillId, and are delivered as a ZIP rather than through the GitHub
- * installer. The read endpoints below are the public ones the marketplace
- * page itself calls; list/detail/file reads need no account.
- *
- * Everything returned here is a candidate, not an installed skill and not
- * evidence of compatibility or safety.
+ * Community submissions have numeric IDs and versioned ZIP archives.
+ * Public list, detail and file reads need no account. A listing alone cannot
+ * establish that a Skill is installed, compatible or safe.
  */
 
 export const MARKETPLACE_ORIGIN = "https://developer.d-robotics.cc";
@@ -149,11 +144,6 @@ export function marketplaceSkillFileUrl(skillId: number, version: string): strin
   return `${MARKETPLACE_API}/${skillId}/file?version=${encodeURIComponent(version)}&path=SKILL.md`;
 }
 
-/**
- * Load every marketplace entry (currently ~100, two 100-per-page requests).
- * The list endpoint's only text filter is displayName, so callers rank the
- * fetched rows locally against the full description.
- */
 type MarketplacePageData = z.infer<typeof listPageSchema>["data"];
 
 async function fetchMarketplaceListPage(page: number, http: MarketplaceHttp): Promise<MarketplacePageData> {
@@ -172,14 +162,9 @@ async function fetchMarketplaceListPage(page: number, http: MarketplaceHttp): Pr
 }
 
 /**
- * Load every marketplace entry (currently ~100: one 100-per-page request and
- * a second page whose totalPages the first response announces). Pages after
- * the first are fetched in parallel; the list endpoint's only text filter is
- * displayName, so callers rank the fetched rows locally against the full
- * description. Explicit queries use the current public listing, not a local snapshot.
- *
- * A partial read is a failure rather than a silently truncated catalog: the
- * result is only returned when every advertised entry was received.
+ * Fetch the advertised pages in parallel after the first response. The server
+ * only filters displayName, so ranking against full descriptions needs every
+ * entry. Fail a partial read to avoid silently omitting candidates.
  */
 export async function loadMarketplaceSkills(
   http: MarketplaceHttp = fetchMarketplaceText,
@@ -268,9 +253,8 @@ export type MarketplaceContentInput = {
 };
 
 /**
- * Same bounded-window contract as the GitHub catalog reader, but the source is
- * the marketplace file endpoint for the resolved version. Continuation errors
- * are invalid_input (not "unavailable"), matching readSkillContent.
+ * Read a bounded window at the resolved version. Keep continuation errors
+ * distinct from unavailable source files.
  */
 export async function readMarketplaceSkillContent(
   detail: Pick<MarketplaceSkillDetail, "skillId" | "version">,
@@ -342,8 +326,8 @@ export type MarketplaceSearchOutcome = {
 };
 
 export const MARKETPLACE_GUIDANCE =
-  "Community Skill marketplace matches (developer.d-robotics.cc/marketplace); these are community submissions reviewed for distribution, " +
-  "not the GitHub rdk-skills catalog and not an official endorsement. Confirm the exact record with get_skill({source:\"marketplace\", skill_id}) " +
+  "Community Skill marketplace matches (developer.d-robotics.cc/marketplace). Review for distribution does not imply official endorsement. " +
+  "Confirm the exact record with get_skill({skill_id}) " +
   "before recommending. Board mentions are text evidence only. Verify prerequisites and install only when explicitly requested.";
 
 export const MARKETPLACE_NO_MATCH_GUIDANCE =

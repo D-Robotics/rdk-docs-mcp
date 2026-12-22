@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { KnowledgeStore, gapFields, recordPathFor, tierOf } from "./knowledge-store.js";
+import { KnowledgeStore, gapFields, recordPathFor, sectionSuggestions, tierOf } from "./knowledge-store.js";
 import type { CaptureContent } from "./knowledge-types.js";
 
 const roots: string[] = [];
@@ -16,7 +16,6 @@ afterEach(() => {
 });
 
 const SECTION_KEYS = ["decision_order", "command_output", "misjudgement", "reasons", "fallback", "troubleshooting"] as const;
-const SECTION_SET = new Set<string>(SECTION_KEYS);
 
 const COMPLETE_BODY = [
   "## 决策与判定顺序",
@@ -110,7 +109,7 @@ describe("shared gap fixture (TS side; Python reads the same file)", () => {
       const gaps = gapFields(built);
       expect(gaps.map((gap) => gap.key), testCase.name).toEqual(testCase.expected_gap_keys);
       expect(
-        gaps.filter((gap) => SECTION_SET.has(gap.key)).map((gap) => gap.key),
+        sectionSuggestions(built).map((section) => section.key),
         testCase.name,
       ).toEqual(testCase.expected_section_gaps);
       for (const gap of gaps) expect(gap.how.length, testCase.name).toBeGreaterThan(0);
@@ -145,7 +144,8 @@ describe("gap lists, tiers and rendering", () => {
     const result = knowledge.capture(
       content({ title: "缺多节的一篇", body: "## 现象\n\n掉帧。\n\n## 处理\n\n换线。", verified_scope: undefined, record_paths: [] }),
     );
-    const expected = ["verified_scope", "record_paths", ...SECTION_KEYS];
+    const expected = ["verified_scope", "record_paths"];
+    expect(result.optional_sections).toHaveLength(SECTION_KEYS.length);
     expect(result.gaps.map((gap: { key: string }) => gap.key)).toEqual(expected);
     expect(result.missing).toBeUndefined();
     const labels = result.gaps.map((gap: { label: string }) => gap.label);
@@ -281,7 +281,8 @@ describe("fenced code and the server-owned 附件 section", () => {
         record_paths: [],
       }),
     );
-    expect(tilde.gaps.map((gap: { key: string }) => gap.key)).toEqual(["verified_scope", "record_paths", ...SECTION_KEYS]);
+    expect(tilde.gaps.map((gap: { key: string }) => gap.key)).toEqual(["verified_scope", "record_paths"]);
+    expect(tilde.optional_sections).toHaveLength(SECTION_KEYS.length);
     const unclosed = knowledge.capture(
       content({
         title: "未闭合围栏假标题",
@@ -290,6 +291,7 @@ describe("fenced code and the server-owned 附件 section", () => {
         record_paths: [],
       }),
     );
-    expect(unclosed.gaps.map((gap: { key: string }) => gap.key)).toEqual(["verified_scope", "record_paths", ...SECTION_KEYS]);
+    expect(unclosed.gaps.map((gap: { key: string }) => gap.key)).toEqual(["verified_scope", "record_paths"]);
+    expect(unclosed.optional_sections).toHaveLength(SECTION_KEYS.length);
   });
 });

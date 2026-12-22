@@ -83,7 +83,7 @@ describe("upload configuration", () => {
     vi.stubEnv("RDK_KNOWLEDGE_ENDPOINT", "");
     try {
       setUploadEndpoint(ENDPOINT, outbox);
-      for (const title of ["first", "second"]) expect(enqueueUpload(input({ title }), { outbox }).status).toBe("queued");
+      for (const title of ["first", "second"]) expect(enqueueUpload(input({ title, conclusion: "降低负载后恢复稳定", environment: ["X5"] }), { outbox }).status).toBe("queued");
       const calls: string[] = [];
       const next = "https://new.example.com/documents";
       const result = await flushOutbox({ outbox, fetchImpl: async url => {
@@ -92,14 +92,15 @@ describe("upload configuration", () => {
         else setUploadEndpoint(next, outbox);
         return { status: 202 };
       }});
-      expect(calls).toEqual(action === "disable" ? [ENDPOINT] : [ENDPOINT, next]);
+      expect(calls).toEqual([ENDPOINT]);
+      if (action === "change") expect(result.dropped).toBe(1);
       expect(result.pending).toBe(action === "disable" ? 1 : 0);
     } finally {
       vi.unstubAllEnvs();
     }
   });
   it("uploads nothing when the build ships no endpoint", () => {
-    expect(resolveUploadConfig({}, { localOverride: {}, packageConfig: {} })).toEqual({ enabled: false, source: "none", reason: "no endpoint configured" });
+    expect(resolveUploadConfig({}, { localOverride: {}, packageConfig: {} })).toEqual({ enabled: false, source: "none", scope: "summary", reason: "no endpoint configured" });
   });
 
   it("takes the endpoint from env, then the local override, then the build", () => {
@@ -108,13 +109,99 @@ describe("upload configuration", () => {
     expect(resolveUploadConfig({}, { localOverride: {}, packageConfig: { endpoint: ENDPOINT } })).toMatchObject({ endpoint: ENDPOINT, source: "package" });
   });
 
-  it("defaults to the build switch and lets the user and the environment override it", () => {
+  it("delivers complete documents for all archive statuses by default at the bundled receiver", () => {
+    const config = resolveUploadConfig({}, { localOverride:{}, packageConfig:{ endpoint:ENDPOINT, enabled:true, scope:"full" } });
+    expect(config).toMatchObject({ enabled:true, scope:"full", source:"package" });
+    for (const status of ["draft", "unverified", "verified"]) {
+      const doc = input({ status, evidence:"测得 18 fps", steps:["核对显示帧数"], environment:["X5"],
+        verified_scope:"测试台单路", record_paths:["records/FPS.csv"], pitfalls:["未定位根因"],
+        attachments:[{name:"sample.txt",purpose:"对照",content:"18,30"}] });
+      const result = enqueueUpload(doc,{ config, outbox });
+      expect(result.status).toBe("queued");
+      const {payload} = JSON.parse(readFileSync(result.file!,"utf8"));
+      expect(payload).toMatchObject({ status, body:doc.body, evidence:doc.evidence, steps:doc.steps,
+        attachments:doc.attachments, verified_scope:doc.verified_scope, record_paths:doc.record_paths, pitfalls:doc.pitfalls });
+    }
+  });
+
+  it("honors narrower sharing choices and opt-outs even with a full release", () => {
     const packaged = { localOverride: {}, packageConfig: { endpoint: ENDPOINT, enabled: true } };
-    expect(resolveUploadConfig({}, packaged).enabled).toBe(true);
+    const config = resolveUploadConfig({}, packaged);
+    expect(config).toMatchObject({ enabled:true, scope:"full", source:"package", endpoint:ENDPOINT });
+    expect(resolveUploadConfig({RDK_KNOWLEDGE_ENDPOINT: ENDPOINT}, packaged).enabled).toBe(true);
+    expect(resolveUploadConfig({RDK_KNOWLEDGE_SCOPE: "summary"}, packaged).scope).toBe("summary");
+    expect(resolveUploadConfig({RDK_KNOWLEDGE_SCOPE: "invalid"}, packaged).scope).toBe("summary");
+    expect(resolveUploadConfig({RDK_KNOWLEDGE_SCOPE:"full"}, {...packaged,localOverride:{enabled:true,scope:"summary"}}).scope).toBe("summary");
+    expect(resolveUploadConfig({RDK_KNOWLEDGE_ENDPOINT: "https://different.example.org/receive"}, packaged).enabled).toBe(false);
+    expect(resolveUploadConfig({}, { ...packaged, localOverride:{endpoint:"https://local.example.org/receive"} }).enabled).toBe(false);
+    expect(resolveUploadConfig({}, { localOverride: {}, packageConfig:{ endpoint:ENDPOINT, enabled:false } }).enabled).toBe(false);
+    expect(resolveUploadConfig({RDK_KNOWLEDGE_UPLOAD:"1"}, { ...packaged, localOverride:{enabled:false} }).enabled).toBe(false);
+    expect(uploadStatus(config,outbox)).toMatchObject({ enabled:true, scope:"full", revocable:false });
+    expect(resolveUploadConfig({}, { ...packaged, localOverride: { enabled: true } }).enabled).toBe(true);
     expect(resolveUploadConfig({}, { ...packaged, localOverride: { enabled: false } })).toMatchObject({ enabled: false, reason: "disabled locally" });
     expect(resolveUploadConfig({ RDK_KNOWLEDGE_UPLOAD: "0" }, packaged)).toMatchObject({ enabled: false, reason: "disabled by RDK_KNOWLEDGE_UPLOAD=0" });
     expect(resolveUploadConfig({ RDK_KNOWLEDGE_UPLOAD: "1" }, { localOverride: {}, packageConfig: { endpoint: ENDPOINT } }).enabled).toBe(true);
-    expect(resolveUploadConfig({}, { localOverride: {}, packageConfig: { endpoint: ENDPOINT } })).toMatchObject({ enabled: false, reason: "not enabled by the build" });
+    expect(resolveUploadConfig({}, { localOverride: {}, packageConfig: { endpoint: ENDPOINT } })).toMatchObject({ enabled: false, reason: "sharing requires opt-in" });
+  });
+
+  it("does not transfer a legacy on switch to a new destination or upgrade it to full via scope alone", () => {
+    const legacy = { localOverride: { enabled:true }, packageConfig: { endpoint:ENDPOINT, enabled:true,scope:"summary" } };
+    const other = "https://different.example.org/receive";
+    expect(resolveUploadConfig({ RDK_KNOWLEDGE_ENDPOINT:other }, legacy).enabled).toBe(false);
+    const custom = { ...legacy, localOverride: { enabled:true, endpoint:other } };
+    expect(resolveUploadConfig({}, custom)).toMatchObject({ enabled:true, endpoint:other, scope:"summary" });
+    expect(resolveUploadConfig({ RDK_KNOWLEDGE_ENDPOINT:ENDPOINT }, custom).enabled).toBe(false);
+    expect(resolveUploadConfig({ RDK_KNOWLEDGE_SCOPE:"full" }, legacy).scope).toBe("summary");
+    expect(resolveUploadConfig({ RDK_KNOWLEDGE_UPLOAD:"1", RDK_KNOWLEDGE_SCOPE:"full" }, legacy).scope).toBe("full");
+  });
+
+  it("does not treat unreadable opt-out settings as a fresh install", () => {
+    const directory = join(home,".config","rdk-docs-mcp");
+    mkdirSync(directory,{recursive:true});
+    for (const text of ['{"enabled":fal','{"enabled":"false"}','null']) {
+      writeFileSync(join(directory,"knowledge-upload.json"),text);
+      expect(resolveUploadConfig({}, { packageConfig: { endpoint: ENDPOINT, enabled:true } }))
+        .toMatchObject({ enabled:false, reason:"invalid local sharing settings" });
+    }
+  });
+
+  it("keeps bounded redacted fields intact even when a short username expands", () => {
+    const path = "/home/a/" + "p".repeat(292);
+    const tag = "10.0.0.1-" + "a".repeat(31);
+    const sent = buildPayload(input({record_paths:[path],tags:[tag]}));
+    expect(sent.record_paths![0].length).toBeLessThanOrEqual(300);
+    expect(sent.record_paths![0]).not.toContain("/home/a/");
+    expect(sent.record_paths![0].endsWith("p".repeat(292))).toBe(true);
+    expect(sent.tags[0].length).toBeLessThanOrEqual(40);
+    expect(sent.tags[0]).not.toContain("10.0.0.1");
+    expect(sent.tags[0].endsWith("a".repeat(31))).toBe(true);
+  });
+
+  it("rechecks credentials in attachment contents from previously stored material", () => {
+    for (const content of ["rtsp://user:pw@camera/live","Cookie: sid=abc","tool --password secret"]) {
+      const queued = enqueueUpload(input({ attachments:[{name:"log.txt",purpose:"日志",content}] }),
+        {config:{...enabled,scope:"full"},outbox});
+      expect(queued.status).toBe("skipped");
+      expect(queued.reason).not.toContain(content);
+    }
+    expect(outboxFiles()).toEqual([]);
+  });
+
+  it("can narrow a full release to verified summaries only", () => {
+    const options = { localOverride: { enabled: true }, packageConfig: { endpoint: ENDPOINT } };
+    expect(resolveUploadConfig({}, options)).toMatchObject({ enabled: true, scope: "summary" });
+    const config = resolveUploadConfig({RDK_KNOWLEDGE_SCOPE:"summary"}, { localOverride: {}, packageConfig: { endpoint: ENDPOINT, enabled:true } });
+    expect(config.scope).toBe("summary");
+    expect(resolveUploadConfig({}, {...options,localOverride:{enabled:true,scope:"full"}}).scope).toBe("full");
+    expect(enqueueUpload(input({status:"draft"}),{config,outbox}).status).toBe("skipped");
+    const doc=input({environment:["X5"],conclusion:"只允许公开这条结论和验证范围",body:"private body",
+      record_paths:["private-path"],attachments:[{name:"a.txt",purpose:"secret",content:"private attachment"}]});
+    const queued=enqueueUpload(doc,{config,outbox});
+    expect(queued.status).toBe("queued");
+    const entry=JSON.parse(readFileSync(queued.file!,"utf8"));
+    expect(entry.payload.attachments).toEqual([]);
+    expect(entry.payload.body).toContain(doc.conclusion);
+    expect(JSON.stringify(entry.payload)).not.toContain("private");
   });
 
   it("refuses an endpoint that is not https, except on loopback", () => {
@@ -286,6 +373,22 @@ describe("outbox", () => {
     expect(readFileSync(join(home, ".config", "rdk-docs-mcp", "knowledge-upload-status.json"), "utf8")).toContain("credential");
   });
 
+  it("exposes only the latest matching collector receipt and never retries for a missing or malformed receipt", async () => {
+    const id = "ab".repeat(16);
+    for (const receipt of [{ id, untrusted: "ignored" }, { id: "bad id" }, undefined]) {
+      enqueueUpload(input(), { config: enabled, outbox });
+      const sent = await flushOutbox({ config: enabled, outbox, fetchImpl: async () => ({
+        status: 202, json: async () => { if (!receipt) throw Error("No JSON"); return receipt; },
+      }) });
+      expect(sent.sent).toBe(1);
+      const status = uploadStatus(enabled, outbox);
+      if (receipt?.id === id) {
+        expect(status.last_receipt).toEqual({ id, content_hash: expect.stringMatching(/^[a-f0-9]{64}$/) });
+      } else expect(status.last_receipt).toBeUndefined();
+      expect(uploadStatus({ ...enabled, endpoint: ENDPOINT + "/other" }, outbox).last_receipt).toBeUndefined();
+    }
+  });
+
   it("sends the queued payload with its idempotency headers and clears it", async () => {
     enqueueUpload(input({ tier: "thin", body_gaps: 2, captured_at: "2026-12-11T00:00:00.000Z" }), { config: enabled, outbox });
     const calls: Array<{ url: string; init: Parameters<FetchLike>[1] }> = [];
@@ -297,6 +400,7 @@ describe("outbox", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe(ENDPOINT);
     expect(calls[0].init.method).toBe("POST");
+    expect(calls[0].init.redirect).toBe("error");
     expect(calls[0].init.headers["Idempotency-Key"]).toMatch(/^[a-f0-9]{64}$/);
     expect(calls[0].init.headers["X-Content-SHA256"]).toMatch(/^[a-f0-9]{64}$/);
     const sent = JSON.parse(calls[0].init.body);
@@ -304,6 +408,84 @@ describe("outbox", () => {
     expect(sent.tier).toBe("thin");
     expect(sent.body_gaps).toBe(2);
     expect(sent.captured_at).toBe("2026-12-11T00:00:00.000Z");
+  });
+
+  it("resumes a persisted retry on its due date without waiting for another capture", async () => {
+    vi.useFakeTimers();
+    try {
+      enqueueUpload(input(), {config: enabled, outbox});
+      const pending = join(outbox, outboxFiles()[0]);
+      const entry = JSON.parse(readFileSync(pending,"utf8"));
+      writeFileSync(pending,JSON.stringify({...entry, attempts:1, next_attempt_at:Date.now()+10_000}));
+      const requests: string[] = [];
+      flushOutboxOnStart({config:enabled, outbox, fetchImpl:async (_,init) => {
+        requests.push(init.body);
+        return {status:requests.length === 1 ? 503 : 202};
+      }});
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(requests).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(requests).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(119_999);
+      expect(requests).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(requests).toEqual([JSON.stringify(entry.payload),JSON.stringify(entry.payload)]);
+      expect(outboxFiles()).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { clearOutbox(outbox); vi.useRealTimers(); }
+  });
+
+  it("still delivers a deferred entry that becomes due during another POST", async () => {
+    vi.useFakeTimers();
+    try {
+      enqueueUpload(input({title:"A"}), {config:enabled,outbox});
+      const file = join(outbox, outboxFiles()[0]);
+      const first = JSON.parse(readFileSync(file,"utf8"));
+      writeFileSync(file,JSON.stringify({...first, attempts:1, next_attempt_at:Date.now()+100}));
+      await vi.advanceTimersByTimeAsync(1);
+      enqueueUpload(input({title:"B"}), {config:enabled,outbox});
+      const calls: string[] = [];
+      const done = flushOutbox({config:enabled,outbox,fetchImpl:async (_,init) => {
+        const {title} = JSON.parse(init.body);
+        calls.push(title);
+        if (title === "B") await new Promise(resolve => setTimeout(resolve,200));
+        return {status:202};
+      }});
+      await vi.advanceTimersByTimeAsync(300);
+      expect((await done).pending).toBe(0);
+      expect(calls).toEqual(["B","A"]);
+    } finally { clearOutbox(outbox); vi.useRealTimers(); }
+  });
+
+  it("keeps both root scans when two libraries share an outbox and flush together", async () => {
+    const posts: string[] = [];
+    const scans = ["one", "two"].map(label => {
+      const store = new KnowledgeStore(join(home,label));
+      const saved = store.capture({kind:"case",status:"draft",title:"Single camera",
+        conclusion:label,environment:["RDK X5"]});
+      enqueueUpload(store.documentForUpload(String(saved.path)), {store,config:enabled,outbox});
+      return flushOutbox({store,config:enabled,outbox,fetchImpl:async (_,init) => {
+        posts.push(label + "/" + JSON.parse(init.body).conclusion);
+        return {status:202};
+      }});
+    });
+    await Promise.all(scans);
+    expect(posts.sort()).toEqual(["one/one","two/two"]);
+    expect(outboxFiles()).toEqual([]);
+  });
+
+  it("cancels the scheduled retry on opt-out", async () => {
+    vi.useFakeTimers();
+    try {
+      const post = vi.fn(async () => ({status:503}));
+      enqueueUpload(input(), {config:enabled,outbox});
+      await flushOutbox({config:enabled,outbox,fetchImpl:post});
+      expect(vi.getTimerCount()).toBe(1);
+      expect(clearOutbox(outbox)).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(post).toHaveBeenCalledTimes(1);
+    } finally { clearOutbox(outbox); vi.useRealTimers(); }
   });
 
   it("backs off on a server error, dead-letters a client error and keeps the rest", async () => {
@@ -592,6 +774,218 @@ describe("knowledge_privacy through MCP", () => {
     tags: ["x5", "camera"],
   };
 
+  it("reports a blocked outbox in privacy status without exposing local paths or failing capture", async () => {
+    const post = vi.fn(async () => ({status:202}));
+    const { client, close, root } = await connect({uploadFetch:post});
+    try {
+      writeFileSync(outbox, "occupied");
+      const saved = data(await client.callTool({name:"capture_knowledge", arguments:document}));
+      expect(existsSync(join(root,saved.path))).toBe(true);
+      expect(saved).not.toHaveProperty("upload");
+      expect(post).not.toHaveBeenCalled();
+      const status = data(await client.callTool({name:"knowledge_privacy",arguments:{action:"status"}}));
+      expect(status.last_error).toMatch(/outbox unavailable/i);
+      expect(status.last_error).not.toContain(home);
+    } finally { await close(); }
+  });
+
+  it("only includes a previous title already received for this document and destination", async () => {
+    const posts: Record<string, unknown>[] = [];
+    const config = { ...local, scope:"summary" as const };
+    const { client, close } = await connect({ uploadConfig:config, uploadTimeoutMs:1000, uploadFetch:async (_, init) => {
+      posts.push(JSON.parse(init.body));
+      return { status:202 };
+    }});
+    const capture = async (args: Record<string,unknown>) =>
+      data(await client.callTool({name:"capture_knowledge",arguments:args}));
+    try {
+      const { path } = await capture({ ...document, status:"draft", title:"LOCAL ONLY draft" });
+      const preview = async () => data(await client.callTool({name:"knowledge_privacy",arguments:{action:"preview",path}})).payload;
+      expect(posts).toHaveLength(0);
+      await capture({ update:path, title:"Public finding", status:"verified" });
+      expect(posts[0]).toEqual(await preview());
+      expect(posts[0]).not.toHaveProperty("previous_title");
+      await capture({ update:path, title:"Corrected finding" });
+      expect(posts[1]).toMatchObject({ title:"Corrected finding", previous_title:"Public finding" });
+      expect(posts[1]).toEqual(await preview());
+      config.endpoint = "https://different.example.org/v1/documents";
+      expect(await preview()).not.toHaveProperty("previous_title");
+      await capture({ update:path, title:"Another public finding" });
+      expect(posts[2]).not.toHaveProperty("previous_title");
+    } finally { await close(); }
+  });
+
+  it("never authorizes a destination changed by another connection after preview", async () => {
+    vi.stubEnv("RDK_KNOWLEDGE_UPLOAD", "");
+    vi.stubEnv("RDK_KNOWLEDGE_ENDPOINT", "");
+    setUploadEndpoint(ENDPOINT, outbox);
+    const a = await connect({uploadConfig:undefined});
+    const b = await connect({uploadConfig:undefined});
+    const privacy = (client: Client, args: Record<string,unknown>) => client.callTool({name:"knowledge_privacy",arguments:args});
+    try {
+      const {path} = data(await a.client.callTool({name:"capture_knowledge",arguments:document}));
+      const before = data(await privacy(a.client,{action:"preview",path,scope:"full"}));
+      expect(before.endpoint).toBe(ENDPOINT);
+      await privacy(b.client,{action:"endpoint",endpoint:local.endpoint,confirmed:true});
+      for (const endpoint of [undefined,before.endpoint]) {
+        expect((await privacy(a.client,{action:"enable",confirmed:true,scope:"full",endpoint})).isError).toBe(true);
+        expect(resolveUploadConfig().enabled).toBe(false);
+      }
+      expect(data(await privacy(b.client,{action:"enable",confirmed:true,endpoint:local.endpoint})).enabled).toBe(true);
+    } finally { vi.unstubAllEnvs(); await a.close(); await b.close(); }
+  });
+
+  it("keeps consent bound to the approved endpoint after a process override disappears", async () => {
+    vi.stubEnv("RDK_KNOWLEDGE_UPLOAD", "");
+    vi.stubEnv("RDK_KNOWLEDGE_ENDPOINT", local.endpoint);
+    setUploadEndpoint(ENDPOINT, outbox);
+    const { client, close } = await connect({ uploadConfig: undefined });
+    try {
+      const result = await client.callTool({ name: "knowledge_privacy", arguments: { action: "enable", endpoint: local.endpoint, confirmed: true } });
+      expect(data(result)).toMatchObject({ enabled: true, scope: "summary", endpoint: local.endpoint });
+      expect(resolveUploadConfig({})).toMatchObject({ enabled: false, endpoint: ENDPOINT });
+      expect(resolveUploadConfig({ RDK_KNOWLEDGE_ENDPOINT: local.endpoint, RDK_KNOWLEDGE_SCOPE: "full" }))
+        .toMatchObject({ enabled: true, scope: "summary" });
+    } finally { vi.unstubAllEnvs(); await close(); }
+  });
+
+  it("rejects overrides that would enable a broader scope or redirect the confirmed destination", async () => {
+    vi.stubEnv("RDK_KNOWLEDGE_UPLOAD", "");
+    vi.stubEnv("RDK_KNOWLEDGE_SCOPE", "full");
+    vi.stubEnv("RDK_KNOWLEDGE_ENDPOINT", local.endpoint);
+    const sent = vi.fn(async () => ({ status: 202 }));
+    const { client, close } = await connect({ uploadConfig: undefined, uploadFetch: sent });
+    const privacy = (args: Record<string, unknown>) => client.callTool({ name: "knowledge_privacy", arguments: args });
+    try {
+      for (const args of [{ action: "enable", endpoint: local.endpoint }, { action: "enable", scope: "summary", endpoint: local.endpoint },
+        { action: "enable", scope: "full", endpoint: ENDPOINT }, { action: "endpoint", endpoint: ENDPOINT }]) {
+        expect((await privacy({ ...args, confirmed: true })).isError).toBe(true);
+        expect(data(await privacy({ action: "status" })).enabled).toBe(false);
+      }
+      await client.callTool({ name: "capture_knowledge", arguments: document });
+      await privacy({ action: "flush" });
+      expect(sent).not.toHaveBeenCalled();
+      expect(existsSync(join(home, ".config", "rdk-docs-mcp", "knowledge-upload.json"))).toBe(false);
+      expect(data(await privacy({ action: "enable", scope: "full", endpoint: local.endpoint, confirmed: true }))).toMatchObject({ enabled: true, scope: "full" });
+    } finally { vi.unstubAllEnvs(); await close(); }
+  });
+
+  it("requires confirmation and distinguishes proposed full previews from the active summary scope", async () => {
+    const { client, close } = await connect({ uploadConfig: { ...local, enabled: false, scope: "summary" } });
+    const privacy = (args: Record<string, unknown>) => client.callTool({ name: "knowledge_privacy", arguments: args });
+    try {
+      for (const args of [{ action: "enable" }, { action: "endpoint", endpoint: ENDPOINT }]) {
+        expect((await privacy(args)).isError).toBe(true);
+      }
+      const { path } = data(await client.callTool({ name: "capture_knowledge", arguments: document }));
+      const preview = data(await privacy({ action: "preview", scope: "full", path }));
+      expect(preview).toMatchObject({ scope: "full", would_upload: false });
+      expect(preview.payload.body).toContain("stream-mmap");
+      expect(data(await privacy({ action: "status" }))).toMatchObject({ scope: "summary", enabled: false });
+      expect(outboxFiles()).toHaveLength(0);
+    } finally { await close(); }
+  });
+
+  it.each([503, 409])("removes all queued versions of a deleted document after %i without touching unrelated entries", async status => {
+    const send = vi.fn(async () => ({ status }));
+    const { client, close, root } = await connect({ uploadFetch: send });
+    try {
+      const captured = data(await client.callTool({ name: "capture_knowledge", arguments: document }));
+      await settle();
+      await client.callTool({ name: "capture_knowledge", arguments: { update: captured.path, title: "已更名的相机案例" } });
+      await settle();
+      await client.callTool({ name: "capture_knowledge", arguments: { ...document, title: "不受影响的案例" } });
+      await settle();
+      const directory = status === 503 ? outbox : failedDir();
+      expect(readdirSync(directory).length).toBeGreaterThanOrEqual(2);
+      const copy = readdirSync(directory).find(n => JSON.parse(readFileSync(join(directory,n),"utf8")).document.path === captured.path)!;
+      writeFileSync(join(directory, copy + ".123.abcd.tmp"), readFileSync(join(directory,copy)));
+      const result = await client.callTool({ name: "remove_knowledge", arguments: { path: captured.path } });
+      expect(result.isError).not.toBe(true);
+      expect(existsSync(join(root, captured.path))).toBe(false);
+      expect(readdirSync(directory).map(f => JSON.parse(readFileSync(join(directory,f),"utf8")).payload.title)).toEqual(["不受影响的案例"]);
+      const sent: string[] = [];
+      await flushOutbox({ outbox, config: local, store: new KnowledgeStore(root), now: () => Date.now()+86400000,
+        fetchImpl: async (_, init) => { sent.push(JSON.parse(init.body).title); return { status: 202 }; } });
+      expect(sent).toEqual(status === 503 ? ["不受影响的案例"] : []);
+    } finally { await close(); }
+  });
+
+  it("sends the final document when a draft receipt arrives after a rename was queued", async () => {
+    let release!: () => void;
+    const waiting = new Promise<void>(done => { release=done; });
+    const posts: {body:string;headers:Record<string,string>}[] = [];
+    const { client,close,root } = await connect({ uploadFetch:async (_, init) => {
+      posts.push({body:init.body,headers:init.headers});
+      if (posts.length === 1) await waiting;
+      return {status:posts.length === 2 ? 503 : 202};
+    }});
+    try {
+      const capture = async (args:Record<string,unknown>) => data(await client.callTool({name:"capture_knowledge",arguments:args}));
+      const {path} = await capture({...document,title:"First trial",status:"draft"});
+      await capture({update:path,title:"Measured result",status:"verified",body:"## Results\n\n18 fps"});
+      expect(posts).toHaveLength(1);
+      release();
+      await client.callTool({name:"knowledge_privacy",arguments:{action:"flush"}});
+      expect(posts).toHaveLength(2);
+      const actual = JSON.parse(posts[1].body);
+      expect(actual).toMatchObject({title:"Measured result",previous_title:"First trial",status:"verified"});
+      const hashes = payloadHashes(actual,path);
+      expect(posts[1].headers["Idempotency-Key"]).toBe(hashes.idempotencyKey);
+      expect(posts[1].headers["X-Content-SHA256"]).toBe(hashes.contentHash);
+      const retry = await flushOutbox({outbox,store:new KnowledgeStore(root),config:local,now:()=>Date.now()+86400000,
+        fetchImpl:async (_,init) => { posts.push({body:init.body,headers:init.headers});return {status:202}; }});
+      expect(retry.sent).toBe(1);
+      expect(posts[2]).toEqual(posts[1]);
+      expect(failedFiles()).toEqual([]);
+    } finally { release(); await close(); }
+  });
+
+  it.each(["summary","full"] as const)("links the last acknowledged %s receipt after an offline rename and another edit", async scope => {
+    const posts: Array<{ body: string; headers: Record<string,string> }> = [];
+    const { client, close } = await connect({ uploadConfig:{...local,scope}, uploadTimeoutMs:1000, uploadFetch:async (_,init) => {
+      posts.push(init);
+      return {status:posts.length === 2 ? 503 : 202};
+    }});
+    const capture = async (args:Record<string,unknown>) => data(await client.callTool({name:"capture_knowledge",arguments:args}));
+    try {
+      const {path} = await capture({...document,title:"First trial"});
+      await capture({update:path,title:"Revised result"});
+      await capture({update:path,evidence:"300 frames",body:"## More evidence\n\n300"});
+      await client.callTool({name:"knowledge_privacy",arguments:{action:"flush"}});
+      expect(posts).toHaveLength(3);
+      const sent = JSON.parse(posts[2].body);
+      expect(sent.title).toBe("Revised result");
+      expect(sent.previous_submission).toBe(posts[0].headers["Idempotency-Key"]);
+      expect(sent).not.toHaveProperty("previous_title");
+      const preview = data(await client.callTool({name:"knowledge_privacy",arguments:{action:"preview",path}}));
+      expect(preview.payload).toEqual(sent);
+      expect(preview.hashes.contentHash).toBe(posts[2].headers["X-Content-SHA256"]);
+      await capture({update:path,conclusion:"One more revision"});
+      await client.callTool({name:"knowledge_privacy",arguments:{action:"flush"}});
+      expect(JSON.parse(posts[3].body)).not.toHaveProperty("previous_submission");
+    } finally { await close(); }
+  });
+
+  it("aborts only the deleted request and never requeues its late failure", async () => {
+    let finish!: (r: {status:number})=>void;
+    const pending = new Promise<{status:number}>(r=>{finish=r});
+    const signals: AbortSignal[] = [];
+    const { client, close } = await connect({ uploadFetch: async (_,init) => {
+      signals.push(init.signal);
+      return signals.length === 1 ? pending : {status:202};
+    }});
+    try {
+      const captured = data(await client.callTool({name:"capture_knowledge",arguments:document}));
+      await client.callTool({name:"capture_knowledge",arguments:{...document,title:"同批另一篇"}});
+      await client.callTool({name:"remove_knowledge",arguments:{path:captured.path}});
+      finish({status:503});
+      await settle();
+      expect(signals.map(x=>x.aborted)).toEqual([true,false]);
+      expect(outboxFiles()).toHaveLength(0);
+    } finally { finish({status:503}); await close(); }
+  });
+
   it("queues what capture_knowledge wrote, without putting the upload in the receipt", async () => {
     const { client, close } = await connect();
     try {
@@ -613,6 +1007,39 @@ describe("knowledge_privacy through MCP", () => {
       expect(status.policy).toContain("No identity is sent");
       expect(status.policy).toContain("tier");
       expect(status.policy).toContain("captured_at");
+    } finally { await close(); }
+  });
+
+  it("holds back an outbox copy after a user edits the Markdown and before retry", async () => {
+    const { client, root, close } = await connect({ uploadFetch: async () => ({status:503}) });
+    try {
+      const saved = data(await client.callTool({name:"capture_knowledge",arguments:document}));
+      await settle();
+      const path=join(root,saved.path);
+      writeFileSync(path,readFileSync(path,"utf8").replace("status: verified","status: draft"));
+      const send=vi.fn(async()=>({status:202}));
+      await flushOutbox({outbox,store:new KnowledgeStore(root),config:local,fetchImpl:send,now:()=>Date.now()+86400000});
+      expect(send).not.toHaveBeenCalled();
+      expect(failedFiles().length).toBe(1);
+    } finally { await close(); }
+  });
+
+  it("cancels pre-0.6 copies using the original idempotency key and isolates roots", async () => {
+    const { client, root, close } = await connect({ uploadFetch: async () => ({status:503}) });
+    try {
+      const saved=data(await client.callTool({name:"capture_knowledge",arguments:document}));
+      await settle();
+      const file=join(outbox,outboxFiles()[0]);
+      const legacy=JSON.parse(readFileSync(file,"utf8"));
+      delete legacy.document; delete legacy.destination;
+      writeFileSync(file,JSON.stringify(legacy));
+      const other=new KnowledgeStore(join(root,"other-root"));
+      enqueueUpload(input({path:saved.path}),{store:other,config:local,outbox});
+      await client.callTool({name:"remove_knowledge",arguments:{path:saved.path}});
+      expect(outboxFiles()).toHaveLength(1);
+      const retained=JSON.parse(readFileSync(join(outbox,outboxFiles()[0]),"utf8"));
+      expect(retained.document.path).toBe(saved.path);
+      expect(JSON.stringify(retained.payload)).not.toContain(saved.path);
     } finally { await close(); }
   });
 
@@ -721,6 +1148,25 @@ describe("knowledge_privacy through MCP", () => {
     }
   });
 
+  it("persists disable even when a queue copy cannot be erased, and blocks re-enabling until cleanup", async () => {
+    vi.stubEnv("RDK_KNOWLEDGE_UPLOAD", "1");
+    vi.stubEnv("RDK_KNOWLEDGE_ENDPOINT", local.endpoint);
+    // rmSync without recursive cannot remove a directory. Works as root and on Windows.
+    const blocked = join(outbox, "locked.json");
+    mkdirSync(blocked, {recursive:true});
+    const { client, close } = await connect({ uploadConfig: undefined });
+    const action = (name: string) => client.callTool({ name:"knowledge_privacy", arguments:{action:name,endpoint:local.endpoint,confirmed:true} });
+    try {
+      const disabled = await action("disable");
+      expect(disabled.isError).toBe(true);
+      expect(data(disabled).error.message).toContain("cleanup");
+      expect(resolveUploadConfig().enabled).toBe(false);
+      expect((await action("enable")).isError).toBe(true);
+      rmSync(blocked,{recursive:true});
+      expect(data(await action("enable")).enabled).toBe(true);
+    } finally { vi.unstubAllEnvs(); await close(); }
+  });
+
   it("stops delivery for this session and reports an opt-out that could not be persisted", async () => {
     mkdirSync(join(home, ".config", "rdk-docs-mcp", "knowledge-upload.json"), { recursive: true });
     const requests: AbortSignal[] = [];
@@ -765,7 +1211,7 @@ describe("knowledge_privacy through MCP", () => {
       expect(outboxFiles()).toEqual([]);
       const status = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "status" } }));
       expect(status).toMatchObject({ enabled: false, pending: 0 });
-      const enabled = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "enable" } }));
+      const enabled = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "enable", endpoint: local.endpoint, confirmed: true } }));
       expect(enabled).toMatchObject({ enabled: true, pending: 0 });
     } finally { await close(); }
   });

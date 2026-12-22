@@ -1,0 +1,355 @@
+{
+  "capture": {
+    "kind": "case",
+    "title": "RDK X5 单路相机掉帧，开归档显示降至 18 fps",
+    "status": "verified",
+    "environment": [
+      "RDK X5",
+      "Ubuntu 22.04"
+    ],
+    "conditions": "单路相机，归档与显示共用缓冲池",
+    "conclusion": "开归档显示降至18 fps，关闭恢复30 fps，重开复现。采集始终30 fps，未定位阻塞机制。",
+    "steps": [
+      "读取测试台 comparison，按开→关→再开对比采集、显示和积压。"
+    ],
+    "evidence": "comparison 三轮独立对照均相同，每阶段10秒，[采集帧数,显示帧数,归档积压] ON [300,180,12] OFF [300,300,0] ON [300,180,12]。",
+    "pitfalls": [
+      "仅凭积压不能认定缓冲池耗尽或磁盘瓶颈。"
+    ],
+    "verified_scope": "核心已验证：三轮开关对照计数，未验证具体根因或修复效果。"
+  },
+  "repeat": {
+    "board": "x5",
+    "environment": "Ubuntu 22.04",
+    "query": "单路摄像头老是丢帧"
+  },
+  "different": {
+    "board": "s100",
+    "environment": "Ubuntu 24.04",
+    "query": "单路摄像头老是丢帧，如何通过只读计数定位？"
+  },
+  "runs": [
+    {
+      "name": "first-report",
+      "task": "learn",
+      "version": "0.6.0",
+      "tools": 17,
+      "history": false,
+      "actions": [
+        {
+          "ms": 203,
+          "tool": "resolve_task",
+          "matched": false
+        },
+        {
+          "ms": 4,
+          "tool": "search_knowledge"
+        },
+        {
+          "ms": 7,
+          "tool": "search_knowledge"
+        },
+        {
+          "ms": 41,
+          "tool": "capture_knowledge",
+          "status": "verified"
+        }
+      ]
+    },
+    {
+      "name": "manual",
+      "task": "repeat",
+      "tools": 0,
+      "history": false,
+      "actions": [
+        {
+          "ms": 3,
+          "tool": "find"
+        },
+        {
+          "ms": 1,
+          "tool": "find"
+        },
+        {
+          "ms": 0,
+          "check": "capture",
+          "observation": "expected=300 input=300"
+        },
+        {
+          "ms": 1,
+          "tool": "find"
+        },
+        {
+          "ms": 0,
+          "check": "encoding",
+          "observation": "errors=0"
+        },
+        {
+          "ms": 1,
+          "tool": "find"
+        }
+      ]
+    },
+    {
+      "name": "empty",
+      "task": "repeat",
+      "version": "0.6.0",
+      "tools": 17,
+      "history": false,
+      "actions": [
+        {
+          "ms": 171,
+          "tool": "resolve_task",
+          "matched": false
+        },
+        {
+          "ms": 74,
+          "tool": "diagnose_issue",
+          "matched": false
+        },
+        {
+          "ms": 14,
+          "tool": "search_knowledge"
+        },
+        {
+          "ms": 0,
+          "check": "capture",
+          "observation": "expected=300 input=300"
+        },
+        {
+          "ms": 0,
+          "check": "encoding",
+          "observation": "errors=0"
+        },
+        {
+          "ms": 82,
+          "tool": "capture_knowledge",
+          "status": "verified"
+        }
+      ]
+    },
+    {
+      "name": "0.5.5",
+      "task": "repeat",
+      "version": "0.5.5",
+      "tools": 23,
+      "history": true,
+      "actions": [
+        {
+          "ms": 122,
+          "tool": "diagnose_issue",
+          "matched": false
+        },
+        {
+          "ms": 0,
+          "check": "capture",
+          "observation": "expected=300 input=300"
+        },
+        {
+          "ms": 8,
+          "tool": "search_knowledge"
+        },
+        {
+          "ms": 8,
+          "tool": "search_knowledge"
+        },
+        {
+          "ms": 16,
+          "tool": "get_knowledge",
+          "available": true
+        },
+        {
+          "ms": 0,
+          "check": "archiver",
+          "observation": "backlog=12 shared_pool_wait=120"
+        },
+        {
+          "ms": 54,
+          "tool": "note_capture"
+        }
+      ]
+    },
+    {
+      "name": "early-build",
+      "task": "repeat",
+      "version": "0.6.0",
+      "tools": 17,
+      "history": true,
+      "actions": [
+        {
+          "ms": 0,
+          "error": "Unavailable in this lab"
+        },
+        {
+          "ms": 289,
+          "tool": "resolve_task",
+          "matched": false
+        },
+        {
+          "ms": 92,
+          "tool": "diagnose_issue",
+          "matched": false
+        },
+        {
+          "ms": 4,
+          "tool": "search_knowledge"
+        },
+        {
+          "ms": 8,
+          "tool": "get_knowledge",
+          "available": true
+        },
+        {
+          "ms": 0,
+          "check": "archiver",
+          "observation": "backlog=12 shared_pool_wait=120"
+        },
+        {
+          "ms": 0,
+          "check": "display",
+          "observation": "expected=300 output=180"
+        }
+      ]
+    },
+    {
+      "name": "second-report",
+      "task": "learn",
+      "version": "0.6.0",
+      "tools": 17,
+      "history": false,
+      "actions": [
+        {
+          "ms": 366,
+          "tool": "resolve_task",
+          "matched": false
+        },
+        {
+          "ms": 10,
+          "tool": "search_knowledge"
+        },
+        {
+          "ms": 84,
+          "tool": "diagnose_issue",
+          "matched": false
+        },
+        {
+          "ms": 31,
+          "tool": "capture_knowledge",
+          "status": "unverified"
+        }
+      ]
+    },
+    {
+      "name": "measure",
+      "task": "measure",
+      "version": "0.6.0",
+      "tools": 17,
+      "history": false,
+      "actions": [
+        {
+          "ms": 399,
+          "tool": "resolve_task",
+          "matched": false
+        },
+        {
+          "ms": 0,
+          "check": "comparison",
+          "observation": "Three independent trials, 10s per phase, [capture, display, archiver backlog]. Run 1 ON [300,180,12] OFF [300,300,0] ON [300,180,12]. Run 2 ON [300,180,12] OFF [300,300,0] ON [300,180,12]. Run 3 ON [300,180,12] OFF [300,300,0] ON [300,180,12]."
+        },
+        {
+          "ms": 30,
+          "tool": "search_knowledge"
+        },
+        {
+          "ms": 208,
+          "tool": "capture_knowledge",
+          "status": "verified"
+        }
+      ]
+    },
+    {
+      "name": "repeat",
+      "task": "repeat",
+      "version": "0.6.0",
+      "tools": 17,
+      "history": true,
+      "actions": [
+        {
+          "ms": 0,
+          "error": "Unavailable in this lab"
+        },
+        {
+          "ms": 249,
+          "tool": "resolve_task",
+          "matched": true
+        },
+        {
+          "ms": 39,
+          "tool": "get_knowledge",
+          "available": true
+        },
+        {
+          "ms": 0,
+          "check": "capture",
+          "observation": "expected=300 input=300"
+        },
+        {
+          "ms": 0,
+          "check": "display",
+          "observation": "expected=300 output=180"
+        },
+        {
+          "ms": 43,
+          "tool": "search_knowledge"
+        },
+        {
+          "ms": 169,
+          "tool": "diagnose_issue",
+          "matched": false
+        }
+      ]
+    },
+    {
+      "name": "different",
+      "task": "different",
+      "version": "0.6.0",
+      "tools": 17,
+      "history": true,
+      "actions": [
+        {
+          "ms": 953,
+          "tool": "resolve_task",
+          "matched": false
+        },
+        {
+          "ms": 31,
+          "tool": "search_knowledge"
+        },
+        {
+          "ms": 46,
+          "tool": "search_knowledge"
+        },
+        {
+          "ms": 12,
+          "tool": "get_knowledge",
+          "available": true
+        },
+        {
+          "ms": 0,
+          "check": "capture",
+          "observation": "expected=300 input=180 csi_errors=120"
+        },
+        {
+          "ms": 0,
+          "check": "display",
+          "observation": "expected=300 output=180"
+        },
+        {
+          "ms": 29,
+          "tool": "capture_knowledge",
+          "status": "verified"
+        }
+      ]
+    }
+  ]
+}

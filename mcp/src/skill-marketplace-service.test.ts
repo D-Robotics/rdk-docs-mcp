@@ -1,23 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SkillError, type SkillCatalogSnapshot } from "./skill-catalog.js";
-import { getSkillDetail, searchSkills, type SkillServiceDeps } from "./skill-service.js";
-
-const SNAPSHOT: SkillCatalogSnapshot = {
-  schema: 1,
-  revision: "a".repeat(40),
-  fetched_at: "2026-09-20T08:00:00.000Z",
-  skills: [
-    {
-      name: "rdk-gpio-40pin",
-      description: "Use the 40PIN interface on D-Robotics RDK devices with the preinstalled Hobot.GPIO Python library.",
-      pack: "RDK Device Skills",
-      repo: "D-Robotics/rdk-device-skills",
-      catalog_path: "skills/rdk-gpio-40pin",
-      install_type: "flat",
-    },
-  ],
-  packs: [],
-};
+import { getSkillDetail, searchSkills } from "./skill-service.js";
 
 const MARKET_ITEMS = [
   {
@@ -83,103 +65,85 @@ function httpFor(overrides: { list?: () => Promise<string> } = {}) {
   return { http, calls };
 }
 
-function deps(overrides: Partial<SkillServiceDeps> = {}): SkillServiceDeps {
-  return {
-    loadCatalog: async () => ({ snapshot: SNAPSHOT, warnings: [], from_cache: false }),
-    ...overrides,
-  };
-}
-
-describe("search_skills source=marketplace / all", () => {
+describe("search_skills marketplace service", () => {
   it("passes the exact target through to marketplace filtering", async () => {
     const { http, calls } = httpFor();
-    const result = await searchSkills({ source: "marketplace", board: "s100p", query: "hrt_model_exec" }, deps({ marketplaceHttp: http }));
+    const result = await searchSkills({ source: "marketplace", board: "s100p", query: "hrt_model_exec" }, { marketplaceHttp: http });
     expect(result.marketplace_matches).toEqual([]);
-    const conflict = await searchSkills({ source: "marketplace", board: "s100p", query: "X5 hrt_model_exec" }, deps({ marketplaceHttp: http }));
+    const conflict = await searchSkills({ source: "marketplace", board: "s100p", query: "X5 hrt_model_exec" }, { marketplaceHttp: http });
     expect(conflict.guidance_kind).toBe("platform_conflict");
     expect(calls).toHaveLength(1);
   });
-  it("defaults to source=all and keeps catalog matches and marketplace matches separate", async () => {
+  it("defaults to the marketplace with the selected record, public URL and fetch time", async () => {
     const { http } = httpFor();
-    const output = await searchSkills({ query: "GPIO" }, deps({ marketplaceHttp: http, now: () => 1 }));
-    expect(output.source).toBe("all");
-    expect(output.matches[0]?.name).toBe("rdk-gpio-40pin");
-    expect(output.marketplace_matches?.some((match) => match.name === "rdk-gpio-40pin")).toBe(true);
-    expect(output.marketplace_matches?.[0]?.source).toBe("marketplace");
-    expect(output.marketplace_total).toBe(3);
-    expect(output.catalog_revision).toBe(SNAPSHOT.revision);
-    expect(output.guidance_kind).toBe("default");
-  });
-
-  it("does not leave top-level guidance at no_match when only the marketplace matched", async () => {
-    const { http } = httpFor();
-    const output = await searchSkills({ query: "摄像头 画面卡顿" }, deps({ marketplaceHttp: http, now: () => 1 }));
-    expect(output.matches).toEqual([]);
-    expect(output.marketplace_matches?.length).toBeGreaterThan(0);
-    expect(output.guidance_kind).toBe("marketplace_only");
-    expect(output.guidance).toMatch(/marketplace_matches/);
-  });
-
-  it("answers from the marketplace even when the GitHub catalog is down (source=marketplace)", async () => {
-    const { http } = httpFor();
-    const output = await searchSkills(
-      { query: "摄像头 画面卡顿", source: "marketplace" },
-      deps({
-        loadCatalog: async () => {
-          throw new SkillError("catalog_unavailable", "HTTP 403");
-
-        },
-        marketplaceHttp: http,
-        now: () => 1,
-      }),
-    );
+    const output = await searchSkills({ query: "GPIO" }, { marketplaceHttp: http, now: () => 1 });
     expect(output.source).toBe("marketplace");
-    expect(output.matches).toEqual([]);
-    expect(output.marketplace_matches?.[0]?.name).toBe("rdk-vision-pipeline");
-    expect(output.catalog_revision).toBeUndefined();
+    expect(output.marketplace_matches[0]).toMatchObject({
+      name: "rdk-gpio-40pin",
+      source: "marketplace",
+      skill_id: 57,
+      source_url: "https://developer.d-robotics.cc/skills/57",
+    });
+    expect(output.marketplace_total).toBe(3);
+    expect(output.marketplace_fetched_at).toBe(new Date(1).toISOString());
+    expect(output).not.toHaveProperty("catalog_revision");
     expect(output.guidance_kind).toBe("default");
   });
 
-  it("default all still returns marketplace results when the catalog is unavailable, with a warning", async () => {
+  it("provides marketplace guidance when a description matches", async () => {
     const { http } = httpFor();
-    const output = await searchSkills(
-      { query: "摄像头 画面卡顿" },
-      deps({
-        loadCatalog: async () => {
-          throw new SkillError("catalog_unavailable", "HTTP 403");
-        },
-        marketplaceHttp: http,
-        now: () => 1,
-      }),
-    );
-    expect(output.marketplace_matches?.[0]?.name).toBe("rdk-vision-pipeline");
-    expect(output.warnings.some((warning) => warning.startsWith("catalog_unavailable:"))).toBe(true);
+    const output = await searchSkills({ query: "摄像头 画面卡顿" }, { marketplaceHttp: http, now: () => 1 });
+    expect(output.marketplace_matches[0]?.name).toBe("rdk-vision-pipeline");
+    expect(output.guidance_kind).toBe("default");
+    expect(output.guidance).toMatch(/get_skill/);
   });
 
-  it("default all keeps catalog results when the marketplace is unavailable, with a warning", async () => {
+  it("treats explicit source=marketplace the same as the default", async () => {
+    const { http, calls } = httpFor();
+    const options = { marketplaceHttp: http, now: () => 1 };
+    const implicit = await searchSkills({ query: "摄像头 画面卡顿" }, options);
+    const explicit = await searchSkills({ query: "摄像头 画面卡顿", source: "marketplace" }, options);
+    expect(explicit).toEqual(implicit);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("distinguishes an unrelated query from a query without usable search terms", async () => {
+    const { http } = httpFor();
+    const options = { marketplaceHttp: http };
+    expect(await searchSkills({ query: "量子纠缠曲奇" }, options)).toMatchObject({
+      marketplace_matches: [], guidance_kind: "no_match", guidance: expect.stringMatching(/no marketplace/i),
+    });
+    expect(await searchSkills({ query: "!!!" }, options)).toMatchObject({
+      marketplace_matches: [], guidance_kind: "invalid_input", guidance: expect.stringMatching(/no usable/i),
+    });
+  });
+
+  it("propagates a marketplace outage without substituting another directory", async () => {
     const { http } = httpFor({
       list: async () => {
         throw new Error("HTTP 503");
       },
     });
-    const output = await searchSkills({ query: "GPIO" }, deps({ marketplaceHttp: http, now: () => 1 }));
-    expect(output.matches[0]?.name).toBe("rdk-gpio-40pin");
-    expect(output.marketplace_matches).toBeUndefined();
-    expect(output.warnings.some((warning) => warning.startsWith("marketplace_unavailable:"))).toBe(true);
+    await expect(searchSkills({ query: "GPIO" }, { marketplaceHttp: http })).rejects.toMatchObject({
+      code: "marketplace_unavailable", message: expect.stringContaining("HTTP 503"),
+    });
   });
 
-  it("does not touch the marketplace for source=catalog", async () => {
+  it.each(["catalog", "all"])("rejects source=%s before fetching from either tool", async source => {
     const { http, calls } = httpFor();
-    const output = await searchSkills({ query: "GPIO", source: "catalog" }, deps({ marketplaceHttp: http }));
-    expect(output.source).toBe("catalog");
-    expect(output.marketplace_matches).toBeUndefined();
+    const options = { marketplaceHttp: http };
+    await expect(searchSkills({ query: "GPIO", source: source as never }, options))
+      .rejects.toMatchObject({ code: "invalid_input" });
+    await expect(getSkillDetail({ skill_id: 102, source: source as never }, options))
+      .rejects.toMatchObject({ code: "invalid_input" });
     expect(calls).toEqual([]);
   });
 
   it("rejects catalog-only filters with source=marketplace instead of silently ignoring them", async () => {
     const { http } = httpFor();
+    const filter = { task: "gpio" };
     await expect(
-      searchSkills({ query: "GPIO", source: "marketplace", task: "gpio" }, deps({ marketplaceHttp: http })),
+      searchSkills({ query: "GPIO", source: "marketplace", ...filter }, { marketplaceHttp: http }),
     ).rejects.toMatchObject({ code: "invalid_input" });
   });
 });
@@ -187,18 +151,18 @@ describe("search_skills source=marketplace / all", () => {
 describe("get_skill source=marketplace", () => {
   it("uses the selected numeric ID even when two skills have the same display name", async () => {
     const { http, calls } = httpFor();
-    const result = await getSkillDetail({ skill_id: 102, source: "marketplace" }, deps({ marketplaceHttp: http }));
+    const result = await getSkillDetail({ skill_id: 102 }, { marketplaceHttp: http });
     expect(result.skill_id).toBe(102);
     expect(calls).toEqual(["https://developer.d-robotics.cc/api/skills/102"]);
     const duplicate = httpFor({ list: async () => JSON.stringify({ success: true, data: {
       items: [MARKET_ITEMS[0], { ...MARKET_ITEMS[0], skillId: 103 }], total: 2,
     } }) });
-    await expect(getSkillDetail({ name: DETAIL.displayName, source: "marketplace" }, deps({ marketplaceHttp: duplicate.http })))
+    await expect(getSkillDetail({ name: DETAIL.displayName, source: "marketplace" }, { marketplaceHttp: duplicate.http }))
       .rejects.toThrow(/ambiguous.*skill_id/i);
   });
   it("returns marketplace detail, version and a marketplace_zip installation", async () => {
     const { http } = httpFor();
-    const result = await getSkillDetail({ name: "x5-runtime-perf-eval", source: "marketplace" }, deps({ marketplaceHttp: http }));
+    const result = await getSkillDetail({ name: "x5-runtime-perf-eval", source: "marketplace" }, { marketplaceHttp: http });
     expect(result.source).toBe("marketplace");
     expect(result.skill_id).toBe(102);
     expect(result.version).toBe("1.0.1");
@@ -220,7 +184,7 @@ describe("get_skill source=marketplace", () => {
     const { http } = httpFor();
     const result = await getSkillDetail(
       { name: "x5-runtime-perf-eval", source: "marketplace", include_content: true },
-      deps({ marketplaceHttp: http }),
+      { marketplaceHttp: http },
     );
     expect(result.content?.status).toBe("available");
     if (result.content?.status === "available") {
@@ -231,10 +195,10 @@ describe("get_skill source=marketplace", () => {
     expect(result.warnings).toEqual([]);
   });
 
-  it("reports an unknown marketplace name without falling back to the GitHub catalog", async () => {
+  it("requires an exact name without falling back to a partial match", async () => {
     const { http } = httpFor();
     await expect(
-      getSkillDetail({ name: "no-such-marketplace-skill", source: "marketplace" }, deps({ marketplaceHttp: http })),
+      getSkillDetail({ name: "x5-runtime-perf", source: "marketplace" }, { marketplaceHttp: http }),
     ).rejects.toMatchObject({ code: "unknown_skill" });
   });
 });

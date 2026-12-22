@@ -1,23 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { SkillError } from "./skill-catalog.js";
 import { createServer } from "./server.js";
 
-/**
- * Real MCP protocol tests over the SDK's in-memory transport: tool discovery,
- * both new tools, error payloads, and isolation of the four original tools
- * from catalog failures (issue #4 A1).
- */
-
 async function withClient(
-  options: Parameters<typeof createServer>[0],
+  options: NonNullable<Parameters<typeof createServer>[0]>,
 ): Promise<Client> {
-  // Keep protocol tests off the network unless a fixture is supplied.
-  const withMarketplace = options.skillDeps && !options.skillDeps.marketplaceHttp
-    ? { ...options, skillDeps: { ...options.skillDeps, marketplaceHttp: async () => EMPTY_MARKETPLACE } }
-    : options;
-  const server = createServer(withMarketplace);
+  const server = createServer({
+    ...options,
+    skillDeps: {
+      marketplaceHttp: async () => { throw new Error("Unexpected marketplace request"); },
+      ...options.skillDeps,
+    },
+  });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "skill-server-test", version: "1.0.0" }, { capabilities: {} });
   await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
@@ -34,17 +29,15 @@ function parseText(result: CallToolResult): any {
 }
 
 describe("MCP server: skill tools over the protocol", () => {
-  it("advertises retrieval, diagnostics and community publishing tools", async () => {
+  it("advertises retrieval, diagnostics and local knowledge tools by default", async () => {
     const client = await withClient({});
     const tools = await client.listTools();
     const names = tools.tools.map((tool) => tool.name).sort();
     expect(names).toEqual([
       "capture_knowledge",
-      "community_account",
       "diagnose_issue",
       "get_knowledge",
       "get_page",
-      "get_publication_status",
       "get_skill",
       "get_status",
       "knowledge_feedback",
@@ -52,10 +45,6 @@ describe("MCP server: skill tools over the protocol", () => {
       "list_manuals",
       "list_toc",
       "note_capture",
-      "prepare_community_publish",
-      "publish_case",
-      "publish_forum_post",
-      "publish_skill",
       "remove_knowledge",
       "resolve_task",
       "search_docs",
@@ -115,13 +104,8 @@ describe("community marketplace source over the protocol", () => {
   };
 
   it("uses the live community directory by default for search, detail and diagnostics", async () => {
-    const loadCatalog = vi.fn(async () => { throw new Error("unexpected GitHub directory access"); });
-    const client = await withClient({
-      skillDeps: {
-        loadCatalog,
-        marketplaceHttp,
-      },
-    });
+    const http = vi.fn(marketplaceHttp);
+    const client = await withClient({ skillDeps: { marketplaceHttp: http } });
     const search = parseText(
       (await client.callTool({ name: "search_skills", arguments: { query: "摄像头 画面卡顿" } })) as CallToolResult,
     );
@@ -141,25 +125,40 @@ describe("community marketplace source over the protocol", () => {
     expect(got.installation.download_url).toContain("/api/skills/79/download?version=1.0.1");
     const status = parseText(await client.callTool({ name: "get_status", arguments: { check_catalog: true } }) as CallToolResult);
     expect(status.catalog).toMatchObject({ status: "available", source: "marketplace", total: 1 });
-    expect(loadCatalog).not.toHaveBeenCalled();
+    expect(http.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      "/api/skills", "/api/skills/79", "/api/skills",
+    ]);
     await client.close();
   });
 
-  it("accepts explicit source=marketplace and rejects the retired GitHub source", async () => {
-    const client = await withClient({
-      skillDeps: {
-        loadCatalog: async () => {
-          throw new SkillError("catalog_unavailable", "HTTP 403");
-        },
-        marketplaceHttp,
-      },
-    });
+  it("accepts explicit source=marketplace and rejects retired sources before HTTP", async () => {
+    const http = vi.fn(marketplaceHttp);
+    const client = await withClient({ skillDeps: { marketplaceHttp: http } });
     const search = parseText(
       (await client.callTool({ name: "search_skills", arguments: { query: "摄像头 画面卡顿", source: "marketplace" } })) as CallToolResult,
     );
     expect(search.matches[0]?.name).toBe("rdk-vision-pipeline");
-    const rejected = await client.callTool({ name: "search_skills", arguments: { query: "camera", source: "catalog" } });
-    expect(rejected.isError).toBe(true);
+    for (const source of ["catalog", "all"]) {
+      const rejected = await client.callTool({ name: "search_skills", arguments: { query: "camera", source } });
+      expect(rejected.isError).toBe(true);
+      const detail = await client.callTool({ name: "get_skill", arguments: { skill_id: 79, source } });
+      expect(detail.isError).toBe(true);
+    }
+    expect(http).toHaveBeenCalledOnce();
+    await client.close();
+  });
+
+  it("preserves marketplace failure codes and keeps manual discovery usable", async () => {
+    const client = await withClient({ skillDeps: { marketplaceHttp: async () => { throw new Error("HTTP 503"); } } });
+    const result = await client.callTool({ name: "search_skills", arguments: { query: "camera" } }) as CallToolResult;
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content?.[0]?.text ?? "")).toMatchObject({
+      error: { code: "marketplace_unavailable", message: expect.stringContaining("503") },
+    });
+    const status = parseText(await client.callTool({ name: "get_status", arguments: { check_catalog: true } }) as CallToolResult);
+    expect(status.catalog).toMatchObject({ status: "unavailable", error: { code: "marketplace_unavailable" } });
+    const manuals = await client.callTool({ name: "list_manuals", arguments: {} });
+    expect(manuals.isError).toBeFalsy();
     await client.close();
   });
 });

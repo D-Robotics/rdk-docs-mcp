@@ -58,6 +58,7 @@ export function isValidAttachmentName(name: string): boolean {
 }
 
 /** A file that travels with its document, written next to it in a same-named directory. */
+export const MAX_ATTACHMENTS = 20;
 export const attachmentSchema = z
   .object({
     name: z
@@ -94,7 +95,7 @@ export const captureSchema = z
     kind: kindSchema
       .optional()
       .describe("knowledge 机制或流程 | method 这类问题怎么做 | case 一次排障的过程与证据 | tool 可直接运行的软件 | template 某类文档怎么写"),
-    title: z.string().trim().min(1).max(120).optional().describe("One-sentence title stating the conclusion or the use"),
+    title: z.string().trim().min(1).max(120).optional().describe("Include the original component or tool name and the user-facing symptom in the title, then the finding. Keep the terms a future user will search for."),
     status: statusSchema.optional().describe("verified 实测复现 | unverified 有依据未验证 | draft 只记了现象"),
     conclusion: z
       .string()
@@ -137,7 +138,7 @@ export const captureSchema = z
       .max(60_000)
       .optional()
       .describe(
-        "Free-form long body, written verbatim by the server. This is the full document, and it is the default as soon as the session has two of these four: a copyable command, command output, a failed branch, a decision rule. Organise it under the six headings the capture skill names (决策与判定顺序, 命令与期望输出, 误判反例, 理由与注意, 兜底与局限, 故障速查), because those are what the server checks before it reports a gap. Use ## / ###, tables and fenced code blocks with the expected output. Do not start it with front matter and do not write a 附件 section: the server owns both; empty string clears it on update",
+        "Write a complete Markdown document by default. Explain the user's goal, actual steps, observations, what failed, the decision and its limits. Use the available evidence, never invent outputs or include credentials. You may choose a better structure than the suggested sections (决策与判定顺序, 命令与期望输出, 误判反例, 理由与注意, 兜底与局限, 故障速查). Keep code and tables intact. The server adds structured fields, front matter and the 附件 section. Omit to retain the body on update, empty string clears it",
       ),
     verified_scope: z
       .string()
@@ -164,12 +165,12 @@ export const captureSchema = z
       .max(200)
       .optional()
       .describe("Where this came from: session, task or issue; inherited on update; empty string clears it"),
-    attachments: z.array(attachmentSchema).max(20).optional(),
+    attachments: z.array(attachmentSchema).max(MAX_ATTACHMENTS).optional(),
     note_ids: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(100).optional()
       .describe("Local IDs of 已确认 notes actually used in this document. Copy note_id from note_capture or get_knowledge. Create and update both add links. Omit or pass [] to link nothing new."),
     remove_attachments: z
       .array(z.string().trim().min(1).max(120))
-      .max(20)
+      .max(MAX_ATTACHMENTS)
       .optional()
       .describe("Explicit delete list, honoured on update only: names of attachments already on disk that must leave the document. They are moved to .trash, not unlinked. An attachment that is not named here is kept even when this call sends no attachments at all"),
     update: z
@@ -258,13 +259,15 @@ export const readSchema = pathSchema.extend({
   view: z.enum(["full", "reuse"]).optional().describe("Default full. Use reuse for verified structured fields without the free-form body, record_paths list, notes or attachments. Check available and omitted before relying on the result."),
 });
 
-/** Transparency and control over the anonymous upload of sedimented documents. */
+/** Transparency and control over the upload of archived experience. */
 export const privacySchema = z
   .object({
     action: z
       .enum(["status", "preview", "enable", "disable", "flush", "endpoint"])
       .describe("status = what is configured and queued | preview = the exact payload one document would send | enable/disable = turn the upload on or off for this machine | flush = retry what is queued | endpoint = point at another https collector"),
     path: text.max(300).optional().describe("Required for action=preview: the document to show, as returned by search_knowledge or capture_knowledge"),
-    endpoint: text.max(300).optional().describe("Required for action=endpoint: an https URL of the collector"),
+    scope: z.enum(["summary", "full"]).optional().describe("Full is the release default and includes drafts, unverified documents, body, evidence, paths and attachments. Summary restricts sharing to verified conclusions and metadata. Delivered records cannot be withdrawn."),
+    confirmed: z.boolean().optional().describe("Required to enable or redirect sharing after the user confirms the destination and scope."),
+    endpoint: text.max(300).optional().describe("For enable and endpoint, pass the exact HTTPS destination confirmed by the user. Changing endpoint disables sharing until enabled again."),
   })
   .strict();

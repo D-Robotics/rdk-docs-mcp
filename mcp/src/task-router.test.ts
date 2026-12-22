@@ -79,6 +79,19 @@ afterEach(async () => {
 });
 
 describe("offline task outcomes over MCP", () => {
+  it("guides the agent after real observations without treating a question as an experience", async () => {
+    for (const task of [
+      await call("diagnose_issue", { board:"x5", query:"相机掉帧", log:"do not embed this log" }),
+      await resolve("X5 部署 YOLO11"),
+    ]) {
+      expect(task.after_observation).toMatchObject({ tool:"capture_knowledge", required_if:expect.stringContaining("可复用") });
+      expect(task.after_observation.kind).toBe(task.intent === "diagnosis" ? "case" : "method");
+      expect(JSON.stringify(task.after_observation)).not.toContain("do not embed");
+      expect(task.next?.tool).not.toBe("capture_knowledge");
+    }
+    expect((await resolve("X5 支持 PoE 吗", {source:"docs"})).after_observation).toBeUndefined();
+    expect((await call("search_knowledge", {query:""})).hits).toEqual([]);
+  });
   it("does not drop spaced model generations or select a sibling by numeric prefix", async () => {
     expect((await resolve("X5 部署 YOLO 99")).models.matches).toHaveLength(0);
     expect((await resolve("X5 部署 YOLO 11")).models.matches[0].name).toBe("YOLO11");
@@ -394,6 +407,18 @@ describe("offline task outcomes over MCP", () => {
     expect(JSON.stringify(data)).not.toContain("降低负载");
     expect((await resolve(query, { environment: "Ubuntu 24.04" })).local_matches).toBeUndefined();
     expect((await resolve(query, { log: "Ubuntu 24.04" })).local_matches).toBeUndefined();
+    for (const size of [300, 301, 8000 + query.length + 1]) {
+      const log = "[camera]".padEnd(size - query.length - 1, ".");
+      const diagnosed = await call("diagnose_issue", {query, environment:"Ubuntu 22.04", log});
+      expect(diagnosed.local_matches, "combined length " + size).toEqual(data.local_matches);
+    }
+    const noise = "2026-07-01T10:30:34.999Z [info] frame 0001 ok\n".repeat(70);
+    for (const conflict of ["Ubuntu 24.04", "不是掉帧，是黑屏", "S100P", "SDK 3.1", "相机黑屏"]) {
+      const result = await resolve(query, { log: noise + conflict + "\n" + noise });
+      expect(result.local_matches, conflict).toBeUndefined();
+    }
+    expect((await resolve(query, {log: noise,environment:"Ubuntu 22.04"})).local_matches).toEqual(data.local_matches);
+    expect((await resolve(query, {log: noise,source:"docs"})).local_matches).toBeUndefined();
     expect((await resolve(query, { log: "相机并没有掉帧，实际是黑屏" })).local_matches).toBeUndefined();
     expect((await resolve(query, { source: "docs" })).local_matches).toBeUndefined();
     const feedback_id = data.local_matches[0].feedback_id;

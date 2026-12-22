@@ -7,7 +7,7 @@ import { allowFeedback, feedbackId, knowledgeRecallEnabled, outcomes } from "./k
 
 export { knowledgeRecallEnabled };
 
-type Lookup = { query: string; board?: ExactBoard; manual?: string; source?: string; environment?: string };
+type Lookup = { query: string; log?: string; board?: ExactBoard; manual?: string; source?: string; environment?: string };
 type Match = { path: string; status: "verified"; board?: ExactBoard; feedback_id: string };
 
 // Collapse equivalent expressions to one concept. Never expand a vague
@@ -73,6 +73,22 @@ function constraints(text: string, mode: "query" | "environment" | "scope"): Set
   }
   return keys;
 }
+// Channel counts constrain applicability. Do not rank them as the component
+// or infer a single channel when the record explicitly excludes it.
+const CHANNEL = /(?:单|双|多|[一二两三四五六七八九十]+|\d+)路/g;
+function channels(text: string): string[] {
+  return [...new Set(text.match(CHANNEL) ?? [])];
+}
+
+// Keep unfamiliar phrases and identifiers. Strip only clauses made entirely
+// of interaction instructions, after checking the whole input for conflicts.
+const REQUEST_WORDS = /请|先|只读|只|用|帮我|如何|看|检查|排查|定位|计数器?|最多|读取?|测量|[一两二三0-9]项|测试台|的|附上?|日志|如下|别改设备|不要修改设备|\s/g;
+function subject(text: string) {
+  return text.split(/[,，。!！?？;；]/)
+    .filter(part => part.replace(REQUEST_WORDS, "").length)
+    .join(" ").replace(CHANNEL, " ");
+}
+
 const FILLER =
   /如何|怎么办|怎么|请问|为什么|出现|问题|错误|报错|失败|排查|解决|无法|使用|方法|版本|一直|总是|经常|老是|频繁|配置|系统|安装/g;
 const WEAK = new Set(["rdk", "board", "error", "failed", "help", "system"]);
@@ -142,7 +158,11 @@ function indexFields(doc: KnowledgeDocument) {
   if (contradicted(topic) || exactBoards([topic, conclusion].join(" ")).some((other) => other !== board)) return;
   const recorded = constraints(environment, "environment");
   if (!recorded || !consistentScope(scope, recorded, board)) return;
-  return { board, topic, symptoms: topic.match(SYMPTOM) ?? [], environment: recorded, conclusion };
+  const configuration = [environment, topic, scope].join(" ");
+  const counts = channels(configuration);
+  const excluded = configuration.split(/[,，。;；\n]/).some(clause =>
+    channels(clause).length > 0 && /不适用|未覆盖|未验证|未测试|不支持|不含|排除|未实测|未复现|not (?:tested|verified)/.test(clause));
+  return { board, topic, channels: excluded ? [] : counts, symptoms: topic.match(SYMPTOM) ?? [], environment: recorded, conclusion };
 }
 
 // KnowledgeStore replaces parsed documents on file changes. No caching of query
@@ -150,31 +170,53 @@ function indexFields(doc: KnowledgeDocument) {
 const index = new WeakMap<KnowledgeDocument, ReturnType<typeof indexFields>>();
 
 function selectMatch(store: KnowledgeStore, input: Lookup): Match | undefined {
-  const query = normalize(input.query);
+  // Preserve the short question for ranking. Every line still participates in
+  // safety checks, including the middle of long traces. Timestamps aren't SDK versions.
+  const [question, ...tail] = input.query.trim().split(/\r?\n/);
+  const log = [...tail, input.log ?? ""].join("\n")
+    .replace(/\b\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?Z?\b/gi, " ")
+    .replace(/(^|\n)\s*\[\s*\d+\.\d{6}\]/g, "$1");
+  const query = normalize(question + " " + log);
   if (contradicted(query) || /已(?:经)?(?:解决|修复|恢复正常)/.test(query)) return;
-  const symptoms = query.match(SYMPTOM) ?? [];
+  const symptoms = [...new Set(query.match(SYMPTOM) ?? [])];
   const context = normalize(input.environment ?? "");
+  const counts = channels(query + " " + context);
+  if (counts.length > 1) return;
   const boards = exactBoards([query, input.board, input.manual, context].join(" "));
   if (boards.length > 1) return;
   const board = boards[0];
   const queryKeys = constraints(query, "query");
-  const contextKeys = constraints(context, "environment");
+  // Clients sometimes repeat the subject with the OS. Its presence in the
+  // question already requires a component match in the title or conclusion.
+  const platform = context.replace(CHANNEL, " ").replace(/相机/g, term => query.includes(term) ? " " : term);
+  const contextKeys = constraints(platform, "environment");
   if (!queryKeys || !contextKeys) return;
-  const required = [...new Set([...queryKeys, ...contextKeys])];
-  const terms = features(query, symptoms);
+  // Keep exact sensor models and explicit device bindings from any log
+  // line. They constrain compatibility even if absent from the short query.
+  const sensorModels: string[] = normalize(log).match(/\b(?:imx|ov|os|sc|gc|ar)\d{2,}[a-z0-9_-]*\b/g) ?? [];
+  for (const match of log.matchAll(/\b(?:sensor|camera|sensor_model|camera_model)\s*[:=]\s*([a-z][a-z0-9_-]*\d[a-z0-9_-]*)\b/gi)) {
+    sensorModels.push(match[1].toLowerCase());
+  }
+  const required = [...new Set([...queryKeys, ...contextKeys, ...sensorModels])];
+  // Keep discriminating error codes, not every tag, path or timestamp in the trace.
+  const identifiers = new Set(log.match(/\b(?:[A-Z][A-Z0-9]+_(?:ERR|ERROR|FAIL)[A-Z0-9_]*|(?:ERR|ERROR|HB|HBN|V4L2)_[A-Z0-9_]+|EACCES|ENOSPC|ENOENT|ETIMEDOUT|EIO|ECONNREFUSED)\b/g) ?? []);
+  if (identifiers.size > 8) return;
+  const primary = normalize(question);
+  const terms = features([symptoms.length ? subject(primary) : primary, ...identifiers].join(" ").toLowerCase(), symptoms);
   const hasIdentifier = terms.some((t) => t.identifier);
   const names = terms.filter((t) => /^[a-z][a-z0-9_.-]+$/.test(t.term));
   const preciseAction = names.length >= 2 || (names.length === 1 && /启动失败|启动报错|failed to start/.test(query));
   const minimum = hasIdentifier ? 1 : 2;
   if (terms.length < minimum) return;
-  const intent = JSON.stringify([board, required.sort(), terms.map((item) => item.term).sort()]);
+  const intent = JSON.stringify([board, [...required, ...counts].sort(), terms.map((item) => item.term).sort()]);
   let feedback: ReturnType<typeof outcomes> | undefined;
-  let best: { doc: KnowledgeDocument; id: string } | undefined;
+  let best: { doc: KnowledgeDocument; version: string; id: string } | undefined;
   let bestScore = 0;
   for (const doc of store.list()) {
     if (!index.has(doc)) index.set(doc, indexFields(doc));
     const fields = index.get(doc);
     if (!fields || fields.board !== board) continue;
+    if (counts.length && (fields.channels.length !== 1 || counts[0] !== fields.channels[0])) continue;
     const { environment, topic, conclusion } = fields;
     if (fields.symptoms.length && !symptoms.length && !hasIdentifier && !preciseAction) continue;
     if (
@@ -196,7 +238,9 @@ function selectMatch(store: KnowledgeStore, input: Lookup): Match | undefined {
       matched++;
     }
     if (missing || !focus || matched < minimum || matched * 2 < terms.length) continue;
-    const id = feedbackId(doc, intent);
+    const version = store.reuseVersion(doc);
+    if (!version) continue;
+    const id = feedbackId(version, intent);
     feedback ??= outcomes(store);
     const outcome = feedback.get(id);
     if (outcome === "irrelevant" || outcome === "failed") continue;
@@ -206,18 +250,18 @@ function selectMatch(store: KnowledgeStore, input: Lookup): Match | undefined {
     if (score === bestScore) best = undefined;
     if (score > bestScore) {
       bestScore = score;
-      best = { doc, id };
+      best = { doc, version, id };
     }
   }
-  if (!best || !store.read(best.doc.path, "reuse").available) return;
-  allowFeedback(store, best.doc, best.id);
+  if (!best) return;
+  allowFeedback(store, best.doc.path, best.version, best.id);
   return { path: best.doc.path, status: "verified", ...(board ? { board } : {}), feedback_id: best.id };
 }
 
 /** Return a reference, never local content or evidence for an official hit. */
 export function localMatch(store: KnowledgeStore, input: Lookup): Match | undefined {
   if (!knowledgeRecallEnabled() || input.source || isForumRef(input.manual ?? "")) return;
-  if (!input.query.trim() || input.query.length > 300) return;
+  if (!input.query.trim() || input.query.length > 1000 || (input.log?.length ?? 0) > 8000) return;
   try {
     return selectMatch(store, input);
   } catch {

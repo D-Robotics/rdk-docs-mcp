@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Anonymous knowledge ingest for rdk-docs-mcp. Standard library only.
+"""Archived knowledge ingest for rdk-docs-mcp. Standard library only.
 
 Public write surface (behind nginx TLS, proxied from 127.0.0.1:4194):
   POST /v1/documents   store one document, idempotent on Idempotency-Key
@@ -26,6 +26,8 @@ Write contract:
     the same key with the same hash is a duplicate (202, duplicate=true).
   - A document is identified by (install_id, title): re-uploading a title is a
     revision of the same row, keeping its id and bumping `revisions`.
+  - Each accepted key has a permanent receipt containing the original request
+    bytes. The read API exposes only the current document.
 """
 from __future__ import annotations
 
@@ -111,7 +113,12 @@ _ISO_TIMESTAMP_RE = re.compile(
 
 
 def parse_timestamp(value: str) -> int:
-    """Parse an ISO 8601 timestamp or epoch seconds/milliseconds to epoch seconds.
+    """Keep the storage and admin query contract in whole epoch seconds."""
+    return parse_timestamp_ns(value) // 1_000_000_000
+
+
+def parse_timestamp_ns(value: str) -> int:
+    """Preserve subsecond order when two revisions arrive out of order.
 
     Raises ValueError for anything else, which the admin surface maps to 400.
     A timestamp without an offset is read as UTC, so `since` never depends on
@@ -124,10 +131,10 @@ def parse_timestamp(value: str) -> int:
         raise ValueError("timestamp must not be empty")
     if _EPOCH_RE.match(text):
         number = int(text)
-        seconds = number // 1000 if abs(number) >= _EPOCH_MS_THRESHOLD else number
+        seconds, millis = divmod(number, 1000) if abs(number) >= _EPOCH_MS_THRESHOLD else (number, 0)
         if abs(seconds) > 2**63 - 1:
             raise ValueError("timestamp is out of range")
-        return seconds
+        return seconds * 1_000_000_000 + millis * 1_000_000
     if "T" in text:
         # An unencoded `+` in a query string arrives as a space (`...00 08:00`).
         text = re.sub(r" (\d{2}:?\d{2})$", r"+\1", text)
@@ -136,7 +143,7 @@ def parse_timestamp(value: str) -> int:
         raise ValueError("timestamp must be ISO 8601 (e.g. 2026-12-13T02:00:00+08:00 or ...Z) or epoch seconds/milliseconds")
     groups = match.groupdict()
     fraction = groups["fraction"] or ""
-    microsecond = int((fraction + "000000")[:6]) if fraction else 0
+    nanoseconds = int(fraction.ljust(9, "0"))
     tz_text = groups["tz"]
     if not tz_text or tz_text in ("Z", "z"):
         tzinfo = timezone.utc
@@ -155,13 +162,12 @@ def parse_timestamp(value: str) -> int:
             int(groups["hour"] or 0),
             int(groups["minute"] or 0),
             int(groups["second"] or 0),
-            microsecond,
-            tzinfo,
+            tzinfo=tzinfo,
         )
     except ValueError as error:
         raise ValueError(f"timestamp is not a valid date/time: {error}") from error
     try:
-        return int(moment.timestamp())
+        return int(moment.timestamp()) * 1_000_000_000 + nanoseconds
     except (OverflowError, OSError, ValueError) as error:
         raise ValueError("timestamp is out of range") from error
 
@@ -262,9 +268,36 @@ def backfill_received_ts(conn: sqlite3.Connection) -> int:
     return len(rows)
 
 
+def write_one(conn: sqlite3.Connection, sql: str, params: tuple) -> None:
+    # SQLite triggers can ignore a write without raising. Roll back the whole
+    # transaction rather than acknowledging or migrating a partial delivery.
+    if conn.execute(sql, params).rowcount != 1:
+        raise sqlite3.IntegrityError("expected exactly one row to be written")
+
+
+def preserve_legacy_documents(conn: sqlite3.Connection) -> None:
+    """Save each pre-upgrade row once, before any revision or deduplication.
+
+    Those writers kept a digest but discarded the original bytes. A row
+    snapshot must never be passed off as the request that produced the digest.
+    """
+    for row in conn.execute(
+        "SELECT * FROM documents AS d WHERE NOT EXISTS "
+        "(SELECT 1 FROM document_receipts AS r WHERE r.idempotency_key = d.idempotency_key)"
+    ):
+        write_one(
+            conn,
+            "INSERT INTO document_receipts (idempotency_key, document_id, content_hash, received_ts, legacy_snapshot) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (row["idempotency_key"], row["id"], row["content_hash"], row["received_ts"],
+             json.dumps(dict(row), ensure_ascii=False)),
+        )
+
+
 def init_db() -> None:
     os.makedirs(DATA_DIR, exist_ok=True)
     with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """CREATE TABLE IF NOT EXISTS documents (
                 id TEXT PRIMARY KEY,
@@ -284,12 +317,38 @@ def init_db() -> None:
                 payload_bytes INTEGER NOT NULL
             )"""
         )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS document_receipts (
+                idempotency_key TEXT PRIMARY KEY,
+                document_id TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                received_ts INTEGER NOT NULL,
+                raw_body BLOB,
+                legacy_snapshot TEXT,
+                CHECK ((raw_body IS NULL) <> (legacy_snapshot IS NULL))
+            ) WITHOUT ROWID"""
+        )
+        for operation in ("UPDATE", "DELETE"):
+            conn.execute(
+                f"""CREATE TRIGGER IF NOT EXISTS receipts_no_{operation.lower()}
+                    BEFORE {operation} ON document_receipts
+                    BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END"""
+            )
+        # REPLACE need not fire DELETE triggers. Block an existing key before
+        # insertion. WITHOUT ROWID makes the key the only replacement target.
+        conn.execute(
+            """CREATE TRIGGER IF NOT EXISTS receipts_no_replace
+                BEFORE INSERT ON document_receipts
+                WHEN EXISTS (SELECT 1 FROM document_receipts WHERE idempotency_key = NEW.idempotency_key)
+                BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END"""
+        )
         existing = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
         for name, decl in STRUCTURED_COLUMNS:
             if name in existing:
                 continue
             conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {decl}")
         backfill_received_ts(conn)
+        preserve_legacy_documents(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_received ON documents(received_at DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_received_ts ON documents(received_ts DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_kind ON documents(kind)")
@@ -432,10 +491,8 @@ def validate_structured(payload: dict) -> dict:
     }
 
 
-# The six sections a full document carries, with the headings that count as the
-# same section. This mirrors the client (knowledge-store.ts BODY_SECTIONS); the
-# server keeps its own copy so a document assembled by hand, or by a client that
-# skips the check, is still judged. The rule is shared with the client:
+# Legacy documents without tier use the old six-section check. Current writers
+# use the same heading rules only as optional editorial hints.
 #   - only headings outside ``` / ~~~ fences count (3+ markers, an unclosed
 #     fence runs to the end of the body);
 #   - the heading text is cleaned of leading numbering, punctuation, `**`,
@@ -571,7 +628,7 @@ def expected_gaps(body: str, document: dict) -> list[dict]:
     The writer sends its tier so the server applies the same rule the writer did:
       - thin: only steps/pitfalls/evidence are checked; the two fields and the
         six sections do not apply because the writer had no free-form body;
-      - full: verified_scope, record_paths and the six sections;
+      - full: verified_scope and record_paths. The writer chooses the outline;
       - no tier (a client before the field existed): the legacy rule, keeping
         the old client's meaning unchanged.
     """
@@ -590,10 +647,6 @@ def expected_gaps(body: str, document: dict) -> list[dict]:
     if not document.get("record_paths"):
         gaps.append({"key": "record_paths", "label": "原始记录"})
     if tier == "full":
-        satisfied = satisfied_sections(body)
-        for key, label, _names in BODY_SECTIONS:
-            if key not in satisfied:
-                gaps.append({"key": key, "label": label})
         return gaps
     if body.strip():
         satisfied = satisfied_sections(body)
@@ -695,6 +748,9 @@ def validate(payload: object) -> dict:
         raise ValueError("unknown status")
     title = text_field(payload, "title", MAX_TITLE)
     previous_title = text_field(payload, "previous_title", MAX_TITLE, required=False)
+    previous_submission = text_field(payload, "previous_submission", 64, required=False)
+    if previous_submission and not re.fullmatch(r"[a-f0-9]{64}", previous_submission):
+        raise ValueError("invalid previous_submission")
     body = text_field(payload, "body", MAX_DOC_BODY)
     source = text_field(payload, "source", MAX_SOURCE, required=False)
     version = text_field(payload, "server_version", MAX_VERSION, required=False)
@@ -742,6 +798,7 @@ def validate(payload: object) -> dict:
         "status": status,
         "title": title,
         "previous_title": previous_title or None,
+        "previous_submission": previous_submission or None,
         "body": body,
         "source": source,
         "server_version": version,
@@ -753,7 +810,7 @@ def validate(payload: object) -> dict:
     }
 
 
-def row_values(document: dict, idempotency_key: str, content_hash: str, payload_bytes: int) -> list:
+def row_values(document: dict, idempotency_key: str, content_hash: str, payload_bytes: int, received_ts: int) -> list:
     """Every writable column for one upload, in WRITABLE_COLUMNS order.
 
     `received_at` is the human-readable receipt time and `received_ts` its epoch
@@ -763,13 +820,12 @@ def row_values(document: dict, idempotency_key: str, content_hash: str, payload_
     """
     gaps = expected_gaps(document["body"], document)
     structured = is_structured(document)
-    now = time.time()
     client_gaps = document.get("gaps")
     by_name = {
         "idempotency_key": idempotency_key,
         "install_id": document["install_id"],
-        "received_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
-        "received_ts": int(now),
+        "received_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(received_ts)),
+        "received_ts": received_ts,
         "server_version": document["server_version"],
         "kind": document["kind"],
         "title": document["title"],
@@ -809,11 +865,12 @@ class IdempotencyConflict(Exception):
         self.existing_id = existing_id
 
 
-def store(document: dict, idempotency_key: str, content_hash: str, payload_bytes: int) -> tuple[str, bool, bool]:
+def store(document: dict, idempotency_key: str, content_hash: str, raw: bytes) -> tuple[str, bool, bool]:
     """Store one upload. Returns (id, duplicate, revised).
 
     - duplicate: this exact payload was already stored, or a late retry carried
-      an older `captured_at` than the stored revision; nothing changed.
+      an older `captured_at` than the stored revision. The current document
+      stays unchanged. A first delivery of an older payload still gets a receipt.
     - revised:  a document with the same (install_id, title) exists and was
                 replaced by this one. Its id is kept, so a reader that bookmarked
                 the document keeps finding it; `revisions` is the revision number
@@ -824,15 +881,18 @@ def store(document: dict, idempotency_key: str, content_hash: str, payload_bytes
     maps to 409 with the existing id. `content_hash` is the computed digest of
     the body, never the header.
     """
-    values = row_values(document, idempotency_key, content_hash, payload_bytes)
+    received_ts = int(time.time())
+    values = row_values(document, idempotency_key, content_hash, len(raw), received_ts)
     with connect() as conn:
+        # Serialize retries with both writes. A 202 is sent only after commit.
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT id, content_hash FROM documents WHERE idempotency_key = ?", (idempotency_key,)
+            "SELECT document_id, content_hash FROM document_receipts WHERE idempotency_key = ?", (idempotency_key,)
         ).fetchone()
         if row:
             if row["content_hash"] != content_hash:
-                raise IdempotencyConflict(row["id"])
-            return row["id"], True, False
+                raise IdempotencyConflict(row["document_id"])
+            return row["document_id"], True, False
         # Look up by identity even when the unique index could not be built: an
         # older library may still hold duplicate titles, and a new upload must
         # update the existing row rather than add another one. `--dedupe-documents`
@@ -848,6 +908,22 @@ def store(document: dict, idempotency_key: str, content_hash: str, payload_bytes
                 "SELECT id, captured_at FROM documents WHERE install_id = ? AND title = ?",
                 (document["install_id"], document["previous_title"]),
             ).fetchone()
+        if existing is None and document.get("previous_submission"):
+            # A rename may be superseded offline before the next delivery.
+            # Only link to a real receipt belonging to this same installation.
+            existing = conn.execute(
+                "SELECT d.id, d.captured_at FROM document_receipts AS r "
+                "JOIN documents AS d ON d.id = r.document_id "
+                "WHERE r.idempotency_key = ? AND d.install_id = ?",
+                (document["previous_submission"], document["install_id"]),
+            ).fetchone()
+        document_id = existing["id"] if existing else uuid.uuid4().hex
+        write_one(
+            conn,
+            "INSERT INTO document_receipts (idempotency_key, document_id, content_hash, received_ts, raw_body) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (idempotency_key, document_id, content_hash, received_ts, raw),
+        )
         if existing:
             # A retried older revision can arrive after a newer one went out (an
             # offline outbox entry whose retry fires late). An older `captured_at`
@@ -857,20 +933,21 @@ def store(document: dict, idempotency_key: str, content_hash: str, payload_bytes
             stored = existing["captured_at"]
             if incoming and stored:
                 try:
-                    if parse_timestamp(incoming) < parse_timestamp(stored):
+                    if parse_timestamp_ns(incoming) < parse_timestamp_ns(stored):
                         return existing["id"], True, False
                 except ValueError:
                     pass
             assignments = ", ".join(f"{column} = ?" for column in WRITABLE_COLUMNS)
-            conn.execute(
+            write_one(
+                conn,
                 f"UPDATE documents SET {assignments}, revisions = revisions + 1 WHERE id = ?",
                 (*values, existing["id"]),
             )
             return existing["id"], False, True
-        document_id = uuid.uuid4().hex
         columns = ", ".join(("id", *WRITABLE_COLUMNS))
         placeholders = ", ".join("?" * (len(WRITABLE_COLUMNS) + 1))
-        conn.execute(
+        write_one(
+            conn,
             f"INSERT INTO documents ({columns}) VALUES ({placeholders})",
             (document_id, *values),
         )
@@ -892,6 +969,8 @@ def dedupe_documents(dry_run: bool = False) -> dict:
     """
     kept = removed = 0
     with connect() as conn:
+        if not dry_run:
+            conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute(
             "SELECT id, install_id, title, received_ts, received_at FROM documents "
             "ORDER BY install_id, title, COALESCE(received_ts, 0) DESC, rowid DESC"
@@ -906,10 +985,12 @@ def dedupe_documents(dry_run: bool = False) -> dict:
                 latest[key] = row
         kept = len(latest)
         removed = len(superseded)
-        if not dry_run:
+        if not dry_run and superseded:
+            # A direct invocation may see legacy rows imported since startup.
+            # Archive them under the same lock as the current-view cleanup.
+            preserve_legacy_documents(conn)
             for document_id in superseded:
-                conn.execute("DELETE FROM documents WHERE id = ?", (document_id,))
-            conn.commit()
+                write_one(conn, "DELETE FROM documents WHERE id = ?", (document_id,))
     return {"documents_kept": kept, "documents_superseded": removed, "dry_run": dry_run}
 
 
@@ -998,7 +1079,7 @@ class IngestHandler(BaseHandler):
             )
             return
         try:
-            document_id, duplicate, revised = store(document, idempotency_key, content_hash, len(raw))
+            document_id, duplicate, revised = store(document, idempotency_key, content_hash, raw)
         except IdempotencyConflict as conflict:
             self.respond(
                 409,

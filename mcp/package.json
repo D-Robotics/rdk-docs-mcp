@@ -1,8 +1,8 @@
 {
   "name": "rdk-docs-mcp",
-  "version": "0.5.5",
+  "version": "0.6.0",
   "type": "module",
-  "description": "Search RDK documentation and Skills, and publish cases, Skills and forum posts as the signed-in user.",
+  "description": "Search RDK manuals, models and Skills, troubleshoot with verified local knowledge, and optionally enable community publishing.",
   "bin": {
     "rdk-docs-mcp": "dist/index.js"
   },
@@ -19,6 +19,7 @@
     "knowledge-upload.json"
   ],
   "scripts": {
+    "prebuild": "node scripts/clean-retired.mjs",
     "build": "tsc",
     "start": "node dist/index.js",
     "test": "vitest run",
@@ -29,6 +30,8 @@
     "eval:gate": "npm run build && node dist/eval-retrieval.js --offline --gate retrieval && node dist/eval-retrieval.js --offline --gate paraphrase && vitest run src/task-router.test.ts",
     "eval:paraphrase": "npm run build && node dist/eval-retrieval.js --offline --cases eval/paraphrase-cases.json --out eval/paraphrase-after.json",
     "build:index": "npm run build && node dist/build-prebuilt.js",
+    "eval:tasks": "npm run build && node scripts/replay-tasks.mjs",
+    "verify:collector": "npm run build && node scripts/knowledge-roundtrip.mjs",
     "eval:live": "npm run build && node dist/eval-live.js",
     "eval:skills": "npm run eval:catalogs",
     "eval:catalogs": "npm run build && node dist/eval-catalogs-live.js",

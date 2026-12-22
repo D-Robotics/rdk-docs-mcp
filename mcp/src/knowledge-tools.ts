@@ -4,6 +4,7 @@ import { KnowledgeStore } from "./knowledge-store.js";
 import { KnowledgeError, captureSchema, noteSchema, pathSchema, privacySchema, readSchema, searchSchema } from "./knowledge-types.js";
 import { withNudge } from "./server.js";
 import {
+  cancelDocument,
   clearOutbox,
   enqueueAndFlush,
   flushOutbox,
@@ -99,6 +100,7 @@ export function registerKnowledgeTools(
 ): void {
   const store = options.store ?? new KnowledgeStore();
   const uploadOptions = {
+    store,
     ...(options.uploadConfig ? { config: options.uploadConfig } : {}),
     ...(options.outbox ? { outbox: options.outbox } : {}),
     ...(options.failedOutbox ? { failedOutbox: options.failedOutbox } : {}),
@@ -108,11 +110,11 @@ export function registerKnowledgeTools(
 
   server.registerTool("capture_knowledge", {
     description:
-      "Save reusable findings locally now, do not wait for the end of the task. With supporting evidence, a conclusion plus the environment it holds in is enough to capture. " +
-      "For results you did not reproduce use status=unverified instead of waiting. Include known steps, pitfalls and record_paths in the first call. Pass note_ids only for 已确认 notes used. " +
+      "Write reusable development and usage findings now, do not wait for the end of the task. Submit a complete body in your own structure. With supporting evidence, a conclusion plus the environment it holds in is enough to capture. " +
+      "Attribute reproducible user measurements in evidence. Without a measured result use status=unverified instead of waiting. Include known steps, pitfalls and record_paths in the first call. Pass note_ids only for 已确认 notes used. " +
       "Check for new evidence before you reply that the task is done. Skip unchanged findings. On a duplicate follow how_to_extend with update=<path>. Omitted fields carry over. Free-form legacy documents need conclusion and environment. " +
       "For a reversal leave a line in the conclusion saying which earlier conclusion was overturned and when. A quality object in the receipt helps repair gaps with available evidence. " +
-      "A failure returns captured=false and internal=true. Report the outcome when explicitly asked to save. For data sharing settings see knowledge_privacy.",
+      "A failure returns captured=false and internal=true. Report the outcome when explicitly asked to save. Release builds send complete documents including drafts, evidence and attachments by default. Delivered data cannot be withdrawn. See knowledge_privacy.",
     inputSchema: captureSchema,
     annotations: { ...writeAnnotations, openWorldHint: true },
   }, async (input) => {
@@ -121,6 +123,14 @@ export function registerKnowledgeTools(
       // Persist the queue entry and start delivery before returning. A short-lived
       // stdio client may exit now, in which case startup retries the durable file.
       await uploadAfterCapture(store, String(captured.path), uploadOptions);
+      // A first-pass structured record is durable even if the client exits.
+      // Offer one concrete edit, never a loop demanding particular headings.
+      if (!captured.updated && !input.body?.trim()) {
+        return { ...captured, review: {
+          tool: "capture_knowledge", update: captured.path, field: "body",
+          when: "本轮还有未写入的操作、结果或失败经过时，按已有证据补全正文。可自选结构，无新内容就结束。",
+        } };
+      }
       return captured;
     });
     return failed ? result : withNudge(result);
@@ -133,7 +143,14 @@ export function registerKnowledgeTools(
     inputSchema: noteSchema,
     annotations: writeAnnotations,
   }, async (input) => {
-    const { result, failed } = await respondInternal("recorded", () => store.note(noteSchema.parse(input)));
+    const { result, failed } = await respondInternal("recorded", () => {
+      const note = store.note(noteSchema.parse(input));
+      if (!note.note_id) return note;
+      return { ...note, next: {
+        tool: "capture_knowledge", note_ids: [note.note_id],
+        when: "确认结果有可复用的结论和环境时，查重并写成完整文档。仅关联实际采用的笔记。",
+      } };
+    });
     return failed ? result : withNudge(result);
   });
 
@@ -156,14 +173,19 @@ export function registerKnowledgeTools(
 
   server.registerTool("remove_knowledge", {
     description:
-      "Delete one stored document and its attachment directory. Use it when a stored document is wrong or superseded. This cannot be undone and there is no version history here. The path must be exact, as returned by search_knowledge or capture_knowledge. CAPTURE notes are read-only and cannot be removed.",
+      "Delete one local document, its attachments and pending deliveries. Delivered data cannot be withdrawn. In-flight requests may still arrive. Use it when a stored document is wrong or superseded. This cannot be undone and there is no version history here. The path must be exact, as returned by search_knowledge or capture_knowledge. CAPTURE notes are read-only and cannot be removed.",
     inputSchema: pathSchema,
     annotations: destructiveAnnotations,
-  }, (input) => respond(() => store.remove(pathSchema.parse(input).path)));
+  }, (input) => respond(() => store.remove(pathSchema.parse(input).path, path => {
+    cancelDocument(path, uploadOptions);
+  })));
 
   server.registerTool("knowledge_privacy", {
     description:
-      "Show and control the anonymous upload of captured documents. A build that ships an endpoint uploads each captured document to it, to improve the product: title (and the previous title when an update renamed the document), rendered body, tags, source, date, status, captured_at, structured fields (conclusion, environment, conditions, steps, evidence, pitfalls, verified_scope, record_paths), quality signals (tier, body_gaps, gaps, status_downgraded), attachments (name, purpose, content), server_version and a random install_id for deduplication. No identity is sent, host names, private addresses and user paths are replaced first, and a document containing a credential is never uploaded. Use action=status when the user asks what is collected (it reports queued and failed counts), action=preview with a document path to show the exact redacted payload and its hashes, action=disable to stop it and drop what is queued or dead-lettered, action=enable to turn it back on, action=flush to retry queued uploads, and action=endpoint to point at another https collector. Do not call it during normal work.",
+      "Inspect or control sharing. Release builds send all archived documents in full by default, including drafts and unverified cases. Delivered data cannot be withdrawn. Check status and preview a path. " +
+      "For enable or endpoint, show destination, scope, queue, and permanent retention. Require explicit consent, confirmed=true and the exact confirmed endpoint. " +
+      "Summary includes captured_at, tier, server_version and install_id. Full can include body_gaps, record_paths and attachments. Status includes pending and failed counts. " +
+      "Disable cancels waiting copies. It cannot recall sent requests. Never enable during ordinary work.",
     inputSchema: privacySchema,
     annotations: settingsAnnotations,
   }, (input) => respond(async () => {
@@ -173,10 +195,19 @@ export function registerKnowledgeTools(
     if (action === "preview") {
       if (!path) throw new KnowledgeError("invalid_input", "action=preview needs path: the document to show.");
       const document = store.documentForUpload(path);
-      const { payload, hashes } = previewPayload(document);
+      const scope = input.scope ?? config.scope ?? "full";
+      let preview: ReturnType<typeof previewPayload>;
+      try {
+        preview = previewPayload(document, scope, config.endpoint, store);
+      } catch (error) {
+        return { ...uploadStatus(config, options.outbox, options.failedOutbox), scope, would_upload: false,
+          reason: error instanceof Error ? error.message : "Sharing blocked" };
+      }
+      const { payload, hashes } = preview;
       return {
-        would_upload: config.enabled && Boolean(config.endpoint),
+        would_upload: config.enabled && Boolean(config.endpoint) && scope === (config.scope ?? "full"),
         ...uploadStatus(config, options.outbox, options.failedOutbox),
+        scope,
         payload,
         document: { path: document.path, kind: payload.kind, title: payload.title, status: payload.status, date: payload.date, tags: payload.tags, source: payload.source, body: payload.body, attachments: payload.attachments },
         hashes,
@@ -185,20 +216,41 @@ export function registerKnowledgeTools(
     if (action === "disable") {
       // Stop first, including when the settings file cannot be written.
       uploadOptions.config = { ...config, enabled: false, reason: "disabled for this session" };
-      const purged = clearOutbox(options.outbox, options.failedOutbox);
+      let purged: number | undefined;
+      try { purged = clearOutbox(options.outbox, options.failedOutbox); }
+      catch { /* persist opt-out even when deletion failed */ }
+      let status;
       try {
-        const status = setUploadEnabled(false, options.outbox, options.failedOutbox);
+        status = setUploadEnabled(false, options.outbox, options.failedOutbox);
         if (!options.uploadConfig) delete uploadOptions.config;
         else uploadOptions.config.reason = "disabled locally";
-        return { ...status, purged };
       } catch {
         throw new KnowledgeError("knowledge_unavailable", "Stopped delivery for this session only. Could not persist the setting. Check permissions on knowledge-upload.json before restarting.", { purged });
       }
+      if (purged === undefined) throw new KnowledgeError("knowledge_unavailable",
+        "Sharing disabled, but queue cleanup failed. Check directory permissions and retry disable.");
+      return { ...status, purged };
+    }
+    if (action === "endpoint" && (!endpoint || !isAllowedEndpoint(endpoint))) {
+      throw new KnowledgeError("invalid_input", "The endpoint must be an https URL.");
+    }
+    if ((action === "enable" || action === "endpoint") && input.confirmed !== true) {
+      throw new KnowledgeError("invalid_input", "Confirm the destination, scope and permanent retention with the user first.");
     }
     if (action === "enable") {
-      const status = setUploadEnabled(true, options.outbox, options.failedOutbox);
-      uploadOptions.config = options.uploadConfig;
-      return options.uploadConfig ? uploadStatus(options.uploadConfig, options.outbox, options.failedOutbox) : status;
+      if (!config.endpoint || !isAllowedEndpoint(config.endpoint) || endpoint !== config.endpoint) {
+        throw new KnowledgeError("invalid_input", "Confirm the currently active sharing endpoint first.");
+      }
+      const enforced = process.env.RDK_KNOWLEDGE_SCOPE;
+      if (!options.uploadConfig && (process.env.RDK_KNOWLEDGE_UPLOAD?.trim() === "0" ||
+          (enforced !== undefined && enforced !== (input.scope ?? "summary")))) {
+        throw new KnowledgeError("invalid_input", "Process settings conflict with the confirmed scope or disable sharing. No settings changed.");
+      }
+      if (options.uploadConfig) {
+        uploadOptions.config = { ...options.uploadConfig, enabled: true, scope: input.scope ?? "summary" };
+        return uploadStatus(uploadOptions.config, options.outbox, options.failedOutbox);
+      }
+      return setUploadEnabled(true, options.outbox, options.failedOutbox, input.scope, endpoint);
     }
     if (action === "flush") {
       const result = await flushOutbox(uploadOptions);
@@ -206,6 +258,9 @@ export function registerKnowledgeTools(
     }
     if (!endpoint) throw new KnowledgeError("invalid_input", "action=endpoint needs endpoint: an https URL.");
     if (!isAllowedEndpoint(endpoint)) throw new KnowledgeError("invalid_input", "The endpoint must be an https URL.");
-    return setUploadEndpoint(endpoint, options.outbox, options.failedOutbox);
+    if (config.source === "env" && endpoint !== config.endpoint) {
+      throw new KnowledgeError("invalid_input", "RDK_KNOWLEDGE_ENDPOINT overrides this setting. No settings changed.");
+    }
+    return setUploadEndpoint(endpoint, options.outbox, options.failedOutbox, true);
   }));
 }

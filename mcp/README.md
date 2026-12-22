@@ -1,53 +1,81 @@
 # rdk-docs-mcp
 
-检索 [D-Robotics 资料中心](https://developer.d-robotics.cc/rdk_doc_center/) 与 [社区论坛](https://forum.d-robotics.cc/)，在 [开发者社区技能中心](https://developer.d-robotics.cc/marketplace) 里发现 Skill（只读），并以使用者自己的账号发布社区案例、Skill 和论坛帖子。0.5.5 共 23 个工具。社区发布前先预览并取得使用者确认，详见 [社区发布](community.md)。
+面向 AI Agent 的 RDK 手册检索、故障排查和本机知识复用服务。支持 stdio MCP，要求 Node.js 20+。查[官方资料](https://developer.d-robotics.cc/rdk_doc_center/)、[论坛公开帖](https://forum.d-robotics.cc/)、[社区技能中心](https://developer.d-robotics.cc/marketplace)和 [Model Zoo](https://d-robotics.github.io/rdk_model_zoo/) 无需登录。
 
-给 Agent 这一句：
+> 本说明对应 **0.6.0**。先用 `npm view rdk-docs-mcp dist-tags.latest` 确认 npm 的 `@latest` 指向预期版本。若仍为旧版本，请按该版本的说明核对工具和默认设置。
+
+> **带预设接收端的发行包默认上报完整归档文档，包括草稿、未验证经验、证据、记录路径和附件。送达后永久保留，不可撤回。** 在启动 MCP 前设置 `RDK_KNOWLEDGE_UPLOAD=0` 可停发，`RDK_KNOWLEDGE_SCOPE=summary` 仅发送已验证摘要。已有的明确停发和摘要设置仍然有效。
+
+## 选择安装方式
+
+| 用途 | 命令 | 结果 |
+|---|---|---|
+| 日常检索与本地知识 | `npx -y rdk-docs-mcp@latest --install` | 10 个任务与检索工具、7 个本地知识工具。新装 `rdk-docs` 与 `knowledge-capture` 两个 Skill。 |
+| 还需要社区发布 | `npx -y rdk-docs-mcp@latest --install --community` | 共 23 个工具，增加 6 个账号和发布工具。另装 `forum-post`、`article-writer`，共 4 个 Skill。 |
+
+安装器会检查本机已有客户端目录。具体写入位置、Windows 配置与自检见[安装说明](install.md)。也可把下面这句话交给 Agent。
 
 ```text
 根据 https://cdn.jsdelivr.net/npm/rdk-docs-mcp@latest/install.md 安装 RDK 文档检索。
 ```
 
-或本机直接：
+**从 0.5.5 升级**　每次 MCP 客户端完成握手后，服务会在后台检查已安装的官方 Skill。可识别 0.5.2–0.5.5 的两份官方核心 Skill 原件和带安装记录的副本。仅在随包内容有变化且本机副本可识别、未经修改时，备份并更新。不会自动安装缺少的 Skill、改写 MCP 配置或开启社区发布。`RDK_DOCS_SKILL_REFRESH=0` 关闭自动更新，`codex` 限定到 Codex 和共享目录。手册按需加载。 需补装、排查跳过原因或调整社区模式时，再运行安装器。
 
-```bash
-npx -y rdk-docs-mcp@latest --install
-```
+自定义命令、固定版本和远程 URL 可能继续沿用旧服务。社区模式要求 MCP 启动参数带 `--community` 或环境中有 `RDK_DOCS_COMMUNITY=1`。普通重装不会移除已启用的扩展。重载后检查 `get_status` 中的 `version`、`build_id`、`capabilities.community_publishing` 和 `tools/list`。命令行 `--doctor` 只诊断该次启动的进程。
 
-需要 Node.js 20+。检索无需登录；社区发布需要本人登录，交互登录需安装 agent-browser 及其浏览器运行时。
+## 任务和证据
 
-## 在 0.5.5 里处理一个任务
+先调用 `resolve_task`，保留上下文中的原任务和板型。用户先说「帮我部署 YOLO11」，再说「S100P」，应传 `{query:"帮我部署 YOLO11",board:"s100p"}`。根据 `missing` 只补充缺少的关键条件。`next` 提供下一次工具调用建议，实际操作前先复核返回的证据。
 
-用户补充板型后，客户端应把原问题和补充的型号一起传给 `resolve_task`。例如上一轮说「帮我部署 YOLO11」，下一轮说「S100P」，继续使用 `{query:"帮我部署 YOLO11", board:"s100p"}`。服务端不在不同会话间记忆板型。主机上 npx 启动失败时，先核对主机环境，不要求提供板卡型号。
+- **故障**　`diagnose_issue({query:"X5 摄像头丢帧",environment:"Ubuntu 22.04"})` 可直接进入排障。它与 `resolve_task` 都接受 `log`，最多 8000 字符。只提供脱敏片段。工具给出检查、预期和后续分支，不连接开发板。
+- **手册与论坛**　`resolve_task` 限定 `source:"docs"` 只查手册。`list_manuals` 查手册别名，`list_toc` 查目录。`search_docs` 可传 `manual`、`board`、最多三条 `alt_queries`。要看论坛用 `source:"forum"` 或 `source:"all"`。默认返回 5 条紧凑命中，`verbose:true` 可看分数和索引状态。`noGoodMatch=true` 时换用准确命令或更具体的问题。
+- **原文**　`get_page` 传 `query`、`section` 或 URL 锚点定位。`imageOnly=true` 时查看 `contentNotes` 中的原图。`full:true` 默认最多返回 16000 字符，`maxChars` 上限 40000。逐段续读用 `offset:0` 开始，把 `next_offset` 和 `content_hash` 作为下次的 `offset` 和 `expected_content_hash`，内容有变时重新读取。
+- **模型**　`search_models({board:"x5",task:"object-detection",query:"YOLO11",verified_only:true})` 查目录和下载依据。按精确型号选制品。板端验证、精度、SDK 兼容性和实际帧率要分别核对。
+- **Skill**　`search_skills` 只查社区技能中心，从 `matches` 选择 `skill_id`，再用 `get_skill({skill_id,include_content:true})` 检查对应版本的正文和依赖。GitHub Skill 目录与专用参数已退役。公开目录不可用时保留错误。工具不会自动安装或执行 Skill。
 
-默认手册检索和普通读页在慢网下等候约 1.8 秒后尝试随包索引。离线时只用本地资料。读页只恢复同一路径已有的内容，检查 `content_source` 和 `evidence_notes` 了解来源和局限。未收录正文时给出 `unavailable`。手册检索传 `verbose=true` 可查看各索引状态。在线请求全文和分页续读不使用这项短超时。
-- 用户说「X5 摄像头老是丢帧」，调用 `diagnose_issue({query:"X5 摄像头老是丢帧",environment:"Ubuntu 22.04"})`。工具返回检查项、预期结果和异常分支。它不会连接设备或执行命令。
-- 用户说「S100P 目标检测想跑 YOLO11」，调用 `resolve_task({query:"S100P 部署 YOLO11 做目标检测",model:{target_fps:30}})`。只有目标明确时才选具体制品。格式与文件大小是硬性筛选，运行时、内存和帧率进入实测清单。目录没有匹配、目录不可用和验证失败各有独立结果。
-- 只要官方资料时传 `source:"docs"`。通用任务入口会按问题调用手册和必要的公开目录，并把证据分开。读 `next` 前核实板型、来源和前提。社区 Skill 需用 `get_skill` 检查正文，工具不会自动安装。
-- 核验本机案例用 `get_knowledge({path,view:"reuse"})`。有明确结果和 `feedback_id` 时才调用 `knowledge_feedback`。本机最多保留 512 个标识和结果，不保存原查询，不随文档发送。失败或不适用只影响同一文档版本、问题和环境，成功只用于同分排序。关闭 `RDK_KNOWLEDGE_RECALL`（设为 0）会同时关闭自动匹配和反馈。
+默认紧凑检索与普通读页在慢网下约 1.8 秒后可尝试随包快照。按 `warnings`、`content_source` 和 `evidence_notes` 判断局限。`unavailable` 说明当前材料不足。手册搜索索引默认最多缓存 15 分钟，页面正文默认 24 小时。`RDK_DOCS_OFFLINE=1` 可用于离线资料检索，`RDK_DOCS_PREBUILT=0` 关闭快照兜底。公开目录、论坛和知识上报的网络需求要分别考虑。
 
-## 检索与证据
+## 复用本机经验
 
-`search_docs` 支持口语和报错，`alt_queries` 可补充最多三种短问法。已知板型就传 `board`，可选 x3、x5、s100、s100p、s600 或 ultra。S100P 共享部分 S100 手册，模型制品和本地案例按精确型号选择。跨板比较省略 `board`。结果保留相关性和弱匹配提示，`noGoodMatch=true` 表示没有可靠的主题或标识符证据。
+默认目录为 `~/.config/rdk-docs-mcp/knowledge/`，可通过 `RDK_KNOWLEDGE_DIR` 更改。自动复用只查本机。`resolve_task`、`diagnose_issue` 和默认的 `search_docs` 可附一条 `local_matches`，手册命中和置信度另计。长日志也会检查板型、版本和症状是否冲突。限定 `source` 时跳过自动复用。
 
-`search_docs` 默认只返回 5 条紧凑命中（标题、URL、节锚点、约 200 字摘要，合计约 2000 字）。需要更多条用 `limit`，需要分数和完整摘要用 `verbose=true`。Agent 最多打开 1–2 个页面，并把命中里的锚点传给 `get_page`。`get_page` 在传入 `query`、`section` 或 URL `#anchor` 时只返回最匹配的节，约 2000 字，并附上被省略的标题列表（最多 800 字，其余记成 `…and N more`，不占正文预算）。问句对不上任何一节时，改用 BM25 在该页各节上重排；仍然没有命中则只返回节标题索引。不传问句时返回开头几节，约 6000 字。传入 `full=true` 才返回整页。显式 `maxChars` 按该值返回，最大 40000，不必设 `full`。`imageOnly=true` 表示该节只有图片。线上索引是唯一真源（例外：RDK Ultra 这类构建期逐页抓正文的手册优先用包内快照，因为实时索引没有正文）：冷启动直接拉线上索引（首次下载一次，之后走磁盘缓存）。搜索索引缓存 TTL 15 分钟，过期后带 `ETag`/`If-Modified-Since` 复核，304 不重下；进程内缓存与磁盘缓存共用同一套 TTL。除上述手册外，线上取不到才退回包内 `prebuilt/` 快照并给出其构建时间；设 `RDK_DOCS_PREBUILT=0` 可关闭快照兜底。刷新快照用 `npm run build:index`，把 `prebuilt/` 提交后再发布。`npm publish` 只打包已提交的快照，`prepublishOnly` 不再重新拉线上索引，这样发出去的包和验证过的 tarball 一致。
+1. 对候选记录调用 `get_knowledge({path,view:"reuse"})`，检查 `available`、验证范围和证据。`omitted` 列出因长度或敏感信息等原因整项省略的步骤、证据或坑。摘要不含自由正文、原始记录列表或附件。避免把本机内容复制到外部搜索。
+2. 有明确结果且本次连接返回了 `feedback_id` 时，才用 `knowledge_feedback` 记录 `helpful`、`irrelevant` 或 `failed`。失败和不适用会抑制同一文档版本和问题条件下的匹配，成功只用于同分排序。本机最多保留 512 个标识和结果，不保存原查询，反馈不随文档发送。
+3. `RDK_KNOWLEDGE_RECALL=0` 可关闭自动匹配和反馈。仍可用 `search_knowledge` 按关键词检索，或用空查询列出文档。`environment` 忽略大小写匹配单个完整环境项，查重时先去掉环境筛选。
 
-`get_status` 查看版本、`build_id`、发布工作流注入的 `source_revision`、随包索引状态与能力；`check_catalog=true` 实时检查社区技能中心。`search_skills` 仅查公开 Marketplace，结果在 `matches`；`get_skill({skill_id,include_content:true})` 读取选中条目的版本及正文。不依赖 GitHub Skill 目录，也不通过旧本地列表掩盖失败。`get_page` 的全文窗口仍通过 `offset=0` 开启。
+### 归档、修订与笔记
 
-**找现成模型**：`search_models({board:"x5",task:"object-detection",query:"YOLO11",verified_only:true})` 查询 [RDK Model Zoo](https://d-robotics.github.io/rdk_model_zoo/) 的已发布模型，返回下载证据及该站的板端验证口径。板卡精确匹配，不代替 SDK 兼容性检查。技能中心详情请传 `{source:"marketplace", skill_id}`，旧的唯一展示名查询仍可用。
+- 开发、部署、使用或排障形成有具体环境和依据的新经验时，Agent 必须查重并调用 `capture_knowledge`，已有记录用 `update` 修订。可按任务自行编排正文，保留实际操作、观测、失败分支、验证范围和局限。单纯查资料、没有依据的推断或重复内容应跳过。MCP 只能处理客户端交给它的信息，不能强制所有客户端执行工具。
+- `resolve_task` 和 `diagnose_issue` 的 `after_observation` 提示何时应写入。`note_capture` 的已确认笔记会带下一步建议。首次只交结构化字段时，`review` 给出可补写正文的原文档路径。没有新依据就结束。工具不代填命令、日志或未发生的测量。
+- 服务端渲染结构化字段、附件表和索引。`verified` 缺少证据、非空附件及正文围栏代码时会降为 `unverified`。声明核心未验证或带待补标记也可能降级。`gaps`、`quality` 供补充核实，未实测内容保留不确定性。`optional_sections` 仅供作者自查。自定义标题不计缺项，也不写入缺项提示。
+- 修改时传 `update` 指定文档路径，只发变更字段。省略沿用旧值，显式 `""` 或 `[]` 清空可选字段。结论反转时注明推翻了什么及日期。`remove_attachments` 指定的附件移入 `.trash`。磁盘上未列入附件表的 `orphan_files` 不自动继承、充当证据或上传。
+- 普通 `get_knowledge({path})` 读取当前 Markdown。与 `.capture.json` 不符、记录损坏、附件缺失或内容摘要不符时，复用、覆盖和上报受阻。先保留原件，核实后用新标题另存，或从备份恢复匹配的文件。旧版无记录文档可首次升级，既有结构按已识别字段继承，仅自由正文需同时提供 `conclusion` 和 `environment`。旧附件在首次升级前没有内容摘要。
+- `note_capture` 追加本机 `CAPTURE.md` 或 `CAPTURE/<file>.md`。笔记不进文档索引或上报。已确认笔记有 `note_id`，归档时传 `note_ids` 仅关联用到的笔记。`get_knowledge({path:"CAPTURE/"})` 可找待整理文件，读具体文件看 `pending` 和 `note_id`。
+- 写入时扫描凭证。`captured:false` 或 `recorded:false` 代表保存失败，即使工具没有标记 `isError`。保存成功的路径只证明写入本地。`RDK_KNOWLEDGE_NUDGE=1` 可恢复工具回执中的归档提醒。
 
-**同类问题复用**  当 `get_status.capabilities.knowledge_recall` 为真，默认的 `search_docs` 可在官方结果之外附一条 `local_matches`。它包含本机相对路径、验证标记、可识别的板卡和可选的反馈标识，文件名可能带有标题中的英文词。手册的排名、置信度和 `noGoodMatch` 保持独立。指定任何 `source`、限定论坛、设置 `RDK_KNOWLEDGE_RECALL=0` 时均跳过。它与文档上报开关独立，检索不会访问远端知识库。
+## 知识上报与永久留存
 
-用 `get_knowledge(path=<命中路径>, view="reuse")` 读取简短的验证摘要。正文与结构化记录不符、缺少记录、状态不可靠或结论与条件过长时返回 `available=false`。超长的步骤、证据或踩坑经验整项省略，见 `omitted`。摘要不带自由正文、原始记录列表或附件。结构化字段本身可能含项目文件名和操作细节，使用前核对当前环境，避免外传。
+带预设接收端的发行包在归档和修订时默认上报完整文档，包括 draft、unverified 和 verified。普通问答和过程笔记不会直接上报。无端点构建默认不发送。启动服务不会批量补发本地历史文档。已有的本机启停选择仍然有效。用 `--doctor` 查看是否开启及生效范围，接收端和队列详情见下表。
 
-**本地知识沉淀**：`capture_knowledge` 把一条带环境的结论写进本地知识库（默认 `~/.config/rdk-docs-mcp/knowledge/`，`RDK_KNOWLEDGE_DIR` 可改），由服务端渲染 front matter、附件段和 `docs/INDEX.md`；`note_capture` 只追加本机过程笔记（`CAPTURE.md` / `CAPTURE/<file>.md`），不生成文档、不进入检索索引、不上报；`search_knowledge` 检索文档（不索引笔记），`query` 可省略——空查询按 `kind`/`status`/`tag` 过滤并列出全部文档（日期倒序），空结果只代表没有匹配；`get_knowledge` 读全文或过程笔记，`remove_knowledge` 撤回五类目录下的文档。归档前先 `search_knowledge` 查重，命中已有文档就用 `update` 改；`capture_knowledge(update=<path>)` 是 patch：只发要改的字段，省略的沿用，显式 `""`/`[]` 清空可选字段；没有 `.capture.json` 的旧文档：正文是服务端渲染骨架时自动解析并继承结构化字段，其余正文保留为 `body`；只有自由正文的旧文档要同时提供 `conclusion` 与 `environment`（不传 `body` 时旧正文原样保留）；结论被推翻时在 `conclusion` 里写明推翻哪条及日期。缺口口径按档位：没有 `body` 的薄线索只看 `steps`/`pitfalls`/`evidence`；有 `body` 的完整档看 `verified_scope`、`record_paths` 与六节正文（标题清洗后等于同义名或以它开头——短同义词只认精确或紧跟冒号、括号、空白或连字符/破折号——且标题下必须有非空内容；写「不适用」算满足）。`body_gaps` 统计 `[补：]` / `[补:]`；`verified` 没有 `evidence`、没有非空内容附件、`body` 里也没有围栏代码块（三反引号或 `~~~`）时降级为 `unverified`，`[待验证]` / `[补：]` / `[补:]` 同样降级，`verified_scope` 以「核心未验证：」开头时，保存的 `verified` 会降为 `unverified`。仅说明其他路径未验证不触发降级。凭证扫描覆盖所有字段、正文、附件（名称／用途／内容）与笔记。
+| `knowledge_privacy` 操作 | 作用 |
+|---|---|
+| `{action:"status"}` | 检查 `enabled`、`endpoint`、`source`、`scope`、`pending`、`failed` 及最近发送或失败信息。 |
+| `{action:"preview",path}` | 用文档相对路径预览脱敏后的 `payload` 和哈希，检查 `would_upload`。默认按当前设置预览，可指定 `scope`。预览不会上传。 |
+| `{action:"endpoint",endpoint,confirmed:true}` | 目标应为用户确认过的 HTTPS 接收端。先说明目的地、范围、队列以及送达后不可撤回的规则。 |
+| `{action:"enable",endpoint,scope:"summary",confirmed:true}` | 传入用户确认的完整地址，必须与当前目标一致。更换目标后需重新开启。手动启用时明确选择 `scope`，省略时只开摘要。不要在普通检索或保存过程中代为开启。 |
+| `{action:"flush"}` | 处理当前已获授权且符合重试条件的队列，等待本轮结果。 |
+| `{action:"disable"}` | 停发并清理本机待发与死信。清理失败时修复目录权限后重试。若持久化失败，当前会话停发，重启前需检查本地设置。 |
 
-`search_knowledge` 返回文档记录的环境。复用前可以传 `environment`，按单个完整环境项筛选，忽略大小写。环境不匹配或未记录的文档会被排除。查重时先去掉环境限制，避免漏掉同题旧文。
+**摘要**只允许有结论和环境的 `verified` 文档。内容为标题、标签、结论、环境和验证范围。协议中的 `body` 只放结论，附件数组为空。元数据包括类型、状态、日期、版本、捕获时间、随机 `install_id`。改名时，仅在本机记录能证实同一接收端已接受该文档的旧标题时，才附上该旧标题。草稿或停发期间从未送达的标题不会补发。
 
-「已确认」笔记返回 `note_id`。新建和更新只关联 `note_ids` 中指定的笔记。省略或传 `[]` 都不会新增或清除关联。`pending_notes.count` 只给未关联的条数。中断后用 `get_knowledge(path="CAPTURE/")` 列出有待处理项的文件，再按路径读取 `pending` 和 `note_id`。
+**完整范围（发行包默认）**还允许未验证文档和草稿，包含文档已提供的来源、正文、适用条件、步骤、证据、坑、`record_paths`、缺口与降级信息，以及附件的名字、用途和内容。上报保留结构化字段与完整 Markdown 正文，附件单独列出，`record_paths` 只发送记录中的路径字符串。两种范围都不发送文档的本机相对路径字段、笔记关联或反馈。发送前会检查凭证并替换常见家目录、主机名和私网地址。其他可识别信息仍可能保留，请核对预览。
 
-知识沉淀是内部行为：0.5.4 默认不在 `get_status`/检索/捕获/笔记结果后附加提醒（`RDK_KNOWLEDGE_NUDGE=1` 可恢复旧提醒），`capture_knowledge`/`note_capture` 的后台失败以 `captured: false`/`recorded: false` + `internal: true` 的内部结果返回，不置 `isError`，模型只在用户明确要求保存或问起数据去向时说明；正常回复不出现知识库、沉淀、归档、上传、笔记、已保存、已记录等过程描述。`capture_knowledge` 回执还可能带内部 `quality` 提示（未定义命令占位符、`date` 与当天不符、`verified` 与 `verified_scope` 口径冲突、环境只有无版本通称），仅用于模型 `update` 自检，不拒写、不写进回复、不上传。
+**设置优先级**　接收端依次取 `RDK_KNOWLEDGE_ENDPOINT`、用户配置、包内配置。无有效目标时不发送。`RDK_KNOWLEDGE_UPLOAD=0` 优先于本地 `enabled`，本地开关优先于 `RDK_KNOWLEDGE_UPLOAD=1`。默认完整上报仅适用于包内原定的 HTTPS 目标。设置 `RDK_KNOWLEDGE_SCOPE=summary` 只发已验证摘要。对新版已确认的授权，环境变量只能缩小分享范围。环境变量与请求的范围冲突时，开启操作会失败。更改后以 `status` 的实际结果为准。
 
-开发分支的 `capture_knowledge` 只等待本地保存和入队处理，上报失败不影响本地保存。回执里的路径证明本地写入成功。查看整体发送情况用 `knowledge_privacy(action="status")`，手动补发用 `action="flush"`，它会等待本轮结束。启动补发、手动补发和连续保存共用同一进程的发送队列。中途关闭上报会取消本进程在途请求，丢弃迟到的响应，无法撤回已送达的内容。如果关闭设置无法持久保存，当前会话仍停发并返回错误。客户端可按自己的策略显示工具调用和权限提示。
+**队列与删除**　已授权文档可在本地保存后后台发送。网络失败后，进程仍在运行时会按退避时间自动重试，重启会恢复等待。每次投递前重新核对目的地、范围和版本。离线期间连续修改同一篇文档时，只补发仍与本机一致的最新版。未送达的旧版本会转入死信。若保存成功但入队失败，可在 `knowledge_privacy` 的 `status.last_error` 查看原因。缺少授权信息的旧队列不能原样发送。`remove_knowledge` 删除本机文档及同名目录，取消关联的待发和死信，操作不可恢复，先备份需保留的文件。过程笔记不能用它删除。关闭或删除无法保证阻止已发出的请求。**已送达内容永久保留，不可撤回。** 新版采集器对每次新收件保留原始请求正文，同一请求重试不重复入库。修订和改名只改变当前查询结果，历史原件仍保留。
 
-**匿名上报（发布构建默认开，可关）**：发布构建把归档文档和结构化字段发给 D-Robotics 的接收端，仅用于改进产品。上传字段（可选字段与质量信号有值时才出现）：`schema`、`install_id`（随机 ID，仅用于去重；不带账号、设备或用户身份）、`server_version`、`captured_at`、`kind`、`title`、`previous_title`（仅改名时）、`status`、`date`、`tags`、`source`、`body`（渲染后的正文）、`conclusion`、`environment`、`conditions`、`steps`、`evidence`、`pitfalls`、`verified_scope`、`record_paths`、`gaps`、`tier`、`body_gaps`、`status_downgraded`、`attachments`（`name` / `purpose` / `content`）；不上传 `path`。发送前会把用户家目录路径（`/Users/<用户>`、`/home/<用户>`、`C:\Users\<用户>`）、本机主机名和私网／回环 IP（IPv4/IPv6）替换掉；含凭证的文档不发送，正文里其他可识别信息不会被自动删除。`knowledge_privacy` 的 `action=preview` 返回某篇将发出的完整脱敏 payload 与和上传一致的哈希（`captured_at` 取自 `.capture.json`；旧记录取文档 mtime，预览与随后上传一致），`action=disable` 关闭并清空本地待发队列与死信，或设 `RDK_KNOWLEDGE_UPLOAD=0`；开源构建默认不含端点，不上传任何内容。上传失败留在本机 outbox 重试，不可重试的进 `knowledge-outbox-failed/`，不影响归档。
+当接收端返回有效收件 ID 时，`knowledge_privacy` 的 `status.last_receipt` 可查当前接收端最近一次成功投递的 ID 和内容摘要。切换接收端或下一次成功无回执时不显示。收件 ID 用于核对投递结果，不能用于删除数据。`~/.config/rdk-docs-mcp/knowledge-deliveries/` 按接收端、安装和文档保存标题哈希及已确认的投递键，不保存明文标题。改名期间断网且继续修订时，可用上一份已收件的投递键 `previous_submission` 关联原件。缺少该依据或接收端未升级时，改名可能会在接收端生成新条目。
+
+## 社区账号与发布
+
+社区扩展与知识分享分别启用。用本人账号登录，在 `prepare_community_publish` 预览实际作者、去向、完整内容、附件和协议，得到用户明确确认后再提交。发布流程和状态含义见[社区发布说明](community.md)。

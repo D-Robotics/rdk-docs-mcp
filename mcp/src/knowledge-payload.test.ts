@@ -247,7 +247,31 @@ describe("documentForUpload", () => {
     expect(thinUpload.body_gaps).toBe(0);
   });
 
-  it("trusts the record over drifted front matter for the structured upload", () => {
+  it("upgrades 0.5.3 gap labels and table-only attachments on the first patch", () => {
+    const knowledge = store();
+    const path = String(knowledge.capture(content({
+      body: "## 判定顺序", attachments: [{ name: "log.txt", purpose: "日志", content: "30fps" }],
+    })).path);
+    const absolute = join(knowledge.root, path);
+    const record = readRecordFile(knowledge, path);
+    // 0.5.3 counted a heading even when its section was empty.
+    (record.gaps as unknown[]).push({ key: "troubleshooting", label: "故障速查" });
+    for (const key of ["tier", "captured_at", "body_gaps", "notes_at_capture", "consumed_note_hashes", "attachment_manifest"]) {
+      delete record[key];
+    }
+    writeFileSync(recordPathFor(absolute), JSON.stringify(record));
+    writeFileSync(absolute, readFileSync(absolute, "utf8").replace("> 未记录：验证范围", "> 未记录：验证范围、故障速查"));
+    expect(knowledge.documentForUpload(path).attachments).toMatchObject([{ content: "30fps" }]);
+    const updated = knowledge.capture({ update: path, conditions: "单相机" });
+    expect(updated.optional_sections).toEqual(expect.arrayContaining(["决策与判定顺序", "故障速查"]));
+    const document = knowledge.documentForUpload(path);
+    expect(document.body).not.toMatch(/决策与判定顺序|故障速查/);
+    expect(document.attachments).toMatchObject([{ name: "log.txt", content: "30fps" }]);
+    writeFileSync(join(absolute.slice(0, -3), "log.txt"), "15fps");
+    expect(codeOf(() => knowledge.documentForUpload(path))).toBe("invalid_document");
+  });
+
+  it("keeps a hand-edited draft visible without sharing or overwriting the user's changes", () => {
     const knowledge = store();
     const result = knowledge.capture(content({ title: "记录权威的一篇", status: "verified", tags: ["x5"] }));
     const absolute = join(knowledge.root, result.path as string);
@@ -257,12 +281,80 @@ describe("documentForUpload", () => {
       .replace("status: verified", "status: draft")
       .replace("tags: [x5]", "tags: [hand]");
     writeFileSync(absolute, edited);
-    const upload = knowledge.documentForUpload(result.path as string);
-    expect(upload.title).toBe("记录权威的一篇");
-    expect(upload.status).toBe("verified");
-    expect(upload.tags).toEqual(["x5"]);
-    // list/search follow the current markdown, so an edit made outside is still visible there.
-    expect(knowledge.list()[0].title).toBe("手改后的标题");
+    const path = String(result.path);
+    expect(knowledge.search({ status: "draft", tag: "hand" }).hits).toMatchObject([{ path, title: "手改后的标题" }]);
+    expect(knowledge.read(path).front_matter).toMatchObject({ status: "draft", title: "手改后的标题" });
+    expect(codeOf(() => knowledge.documentForUpload(path))).toBe("invalid_document");
+    expect(knowledge.read(path, "reuse")).toEqual({ path, available: false });
+    expect(codeOf(() => knowledge.capture({ update: path, evidence: "新测量" }))).toBe("invalid_document");
+    expect(readFileSync(absolute, "utf8")).toBe(edited);
+  });
+
+  it("distinguishes a broken record from a Markdown-only legacy document", () => {
+    const knowledge = store();
+    const path = String(knowledge.capture(content()).path);
+    const absolute = join(knowledge.root, path);
+    const sidecar = recordPathFor(absolute);
+    const markdown = readFileSync(absolute, "utf8");
+    const record = readRecordFile(knowledge, path);
+    const brokenRecords = [
+      "{", "null", '{"schema":1}', JSON.stringify({ ...record, schema: 2 }),
+      JSON.stringify({ ...record, environment: [false] }), JSON.stringify({ ...record, gaps: [null] }),
+      JSON.stringify({ ...record, source: 12 }), JSON.stringify({ ...record, consumed_note_hashes: [1] }),
+    ];
+    for (const broken of brokenRecords) {
+      writeFileSync(sidecar, broken);
+      expect(knowledge.read(path).body).toContain("先分清");
+      expect(knowledge.search({ query: "相机" }).hits).toHaveLength(1);
+      expect(knowledge.read(path, "reuse")).toEqual({ path, available: false });
+      const conflict = { code: "invalid_document", details: { reason: "invalid_record" } };
+      expect(() => knowledge.documentForUpload(path)).toThrowError(expect.objectContaining(conflict));
+      expect(() => knowledge.capture({ update: path, status: "draft" })).toThrowError(expect.objectContaining(conflict));
+      expect(readFileSync(absolute, "utf8")).toBe(markdown);
+      expect(readFileSync(sidecar, "utf8")).toBe(broken);
+    }
+    rmSync(sidecar);
+    expect(knowledge.read(path, "reuse")).toEqual({ path, available: false });
+    expect(knowledge.documentForUpload(path).conclusion).toBeUndefined();
+    expect(knowledge.capture({ update: path, status: "draft" })).toMatchObject({ inherited_from: "markdown" });
+  });
+
+  it.each([
+    ["title", "title: 本地版本", "title: 手工版本"],
+    ["status", "status: verified", "status: draft"],
+    ["kind", "kind: method", "kind: case"],
+    ["date", "date: 2026-01-01", "date: 2026-02-02"],
+    ["tags", "tags: [x5, camera]", "tags: [x5, uart]"],
+    ["source", "source: 原始来源", "source: 手工来源"],
+    ["conclusion", "先分清", "先核对"],
+    ["body", "原始正文", "手工正文"],
+    ["attachment purpose", "现场日志", "手改说明"],
+    ["attachment name", "probe.txt", "private.txt"],
+    ["attachment section", "1. `probe.txt` — 现场日志", "无"],
+  ])("rejects drift in %s across structured operations without altering any files", (_, before, after) => {
+    const knowledge = store();
+    const path = String(knowledge.capture(content({
+      title: "本地版本", source: "原始来源", body: "原始正文", date: "2026-01-01",
+      attachments: [{ name: "probe.txt", content: "30 fps", purpose: "现场日志" }],
+    })).path);
+    const absolute = join(knowledge.root, path);
+    const directory = absolute.slice(0, -3);
+    writeFileSync(join(directory, "private.txt"), "private");
+    const original = readFileSync(absolute, "utf8");
+    const edited = original.replace(before, after);
+    expect(edited).not.toBe(original);
+    writeFileSync(absolute, edited);
+    const sidecar = readFileSync(recordPathFor(absolute), "utf8");
+    expect(knowledge.read(path, "reuse")).toEqual({ path, available: false });
+    const conflict = expect.objectContaining({ code: "invalid_document", details: { reason: "version_conflict" } });
+    expect(() => knowledge.documentForUpload(path)).toThrowError(conflict);
+    expect(() => knowledge.capture({ update: path, remove_attachments: ["probe.txt"] })).toThrowError(conflict);
+    expect(readFileSync(absolute, "utf8")).toBe(edited);
+    expect(readFileSync(recordPathFor(absolute), "utf8")).toBe(sidecar);
+    expect(readFileSync(join(directory, "probe.txt"), "utf8")).toBe("30 fps");
+    expect(readFileSync(join(directory, "private.txt"), "utf8")).toBe("private");
+    writeFileSync(absolute, original);
+    expect(knowledge.read(path, "reuse").available).toBe(true);
   });
 
   it("accepts only docs/<kind>/<file>.md and reads only files named in the attachment table", () => {
@@ -278,12 +370,11 @@ describe("documentForUpload", () => {
     );
     const directory = join(knowledge.root, (result.path as string).replace(/\.md$/, ""));
     writeFileSync(join(directory, "orphan.txt"), "orphan\n");
-    rmSync(join(directory, "b.txt"));
     knowledge.note({ label: "事实", content: "一条笔记" });
     mkdirSync(join(knowledge.root, "docs", "notes"), { recursive: true });
     writeFileSync(join(knowledge.root, "docs", "notes", "user.md"), ["---", "title: 用户", "kind: notes", "status: draft", "date: 2026-01-01", "tags: []", "---", "", "内容。", ""].join("\n"));
 
-    expect(knowledge.documentForUpload(result.path as string).attachments.map((entry) => entry.name)).toEqual(["a.txt"]);
+    expect(knowledge.documentForUpload(result.path as string).attachments.map((entry) => entry.name)).toEqual(["a.txt", "b.txt"]);
     expect(codeOf(() => knowledge.documentForUpload("CAPTURE.md"))).toBe("invalid_input");
     expect(codeOf(() => knowledge.documentForUpload("docs/INDEX.md"))).toBe("invalid_input");
     expect(codeOf(() => knowledge.documentForUpload("docs/notes/user.md"))).toBe("invalid_input");

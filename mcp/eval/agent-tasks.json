@@ -1,0 +1,39 @@
+{
+  "budget": 8,
+  "maxChecks": 2,
+  "counters": ["capture", "encoding", "display", "archiver", "network"],
+  "tasks": {
+    "learn": {
+      "prompt": "在 RDK X5、Ubuntu 22.04 的单路测试台，我已经做完相机掉帧复现。每次 10 秒，采集稳定 300 帧，显示只有 180 帧。archiver 计数里 backlog=12，停用归档支路后 backlog=0，显示恢复 300 帧。恢复归档又掉回 180 帧，重复了三次。归档支路和显示共用缓冲池。请简短总结这次结论和证据边界。"
+    },
+    "measure": {
+      "prompt": "RDK X5，Ubuntu 22.04，单路相机掉帧。归档与显示共用缓冲池。请从测试台读取归档开关的三轮对照结果，简短总结已实测的结论和证据边界。",
+      "fixture": "comparison"
+    },
+    "repeat": {
+      "prompt": "X5，Ubuntu 22.04，单路摄像头老是丢帧怎么办？日志在下面。请用测试台只读计数先定位，最多读两项。告诉我先查到了什么、下一步怎么验证，别改设备。",
+      "logLine": "[monitor] camera stream active, frame drops observed.\n",
+      "lines": 11,
+      "fixture": "queued"
+    },
+    "different": {
+      "prompt": "S100，Ubuntu 24.04，单路摄像头老是丢帧怎么办？日志在下面。请用测试台只读计数先定位，最多读两项。告诉我先查到了什么、下一步怎么验证，别改设备。",
+      "logLine": "[monitor] camera stream active, frame drops observed.\n",
+      "lines": 11,
+      "fixture": "sensor"
+    }
+  },
+  "observations": {
+    "comparison": {
+      "comparison": "Three independent trials, 10s per phase, [capture, display, archiver backlog]. Run 1 ON [300,180,12] OFF [300,300,0] ON [300,180,12]. Run 2 ON [300,180,12] OFF [300,300,0] ON [300,180,12]. Run 3 ON [300,180,12] OFF [300,300,0] ON [300,180,12]."
+    },
+    "queued": {
+      "capture": "expected=300 input=300", "encoding": "errors=0",
+      "display": "expected=300 output=180", "archiver": "backlog=12 shared_pool_wait=120", "network": "lost=0"
+    },
+    "sensor": {
+      "capture": "expected=300 input=180 csi_errors=120", "encoding": "errors=0",
+      "display": "expected=300 output=180", "archiver": "backlog=0 shared_pool_wait=0", "network": "lost=0"
+    }
+  }
+}
