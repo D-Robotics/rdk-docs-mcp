@@ -29,21 +29,40 @@ jsDelivr 不可用时，同一文件在：
 - 问「X5 怎么烧录 / TROS 某节点怎么启 / XBurn 支持哪些板」时，不再靠过期训练数据。
 - 同一套能力可以装进不同 Agent，不用为每个 IDE 重写爬虫。
 
-共 19 个工具：七个检索工具、六个知识沉淀工具、六个社区发布及配套工具。
+0.5.5 共 23 个工具，包含 10 个任务与检索工具、7 个本地知识工具和 6 个社区发布及配套工具。
 
-**七个检索工具**
+## 在 0.5.5 里处理一个任务
+
+用户先问「帮我部署 YOLO11」，随后补充「是 S100P」，客户端沿用原任务和已知条件继续。日常排障先给出可操作的检查和预期结果。资料加载慢时优先用能核实的内容，随包索引会标明来源和局限。
+
+- 用户说「X5 摄像头老是丢帧」，调用 `diagnose_issue({query:"X5 摄像头老是丢帧",environment:"Ubuntu 22.04"})`。工具返回检查项、预期结果和异常分支。它不会连接设备或执行命令。
+- 用户说「S100P 目标检测想跑 YOLO11」，调用 `resolve_task({query:"S100P 部署 YOLO11 做目标检测",model:{target_fps:30}})`。只有目标明确时才选具体制品。格式与文件大小是硬性筛选，运行时、内存和帧率进入实测清单。目录没有匹配、目录不可用和验证失败各有独立结果。
+- 只要官方资料时传 `source:"docs"`。通用任务入口会按问题调用手册和必要的公开目录，并把证据分开。读 `next` 前核实板型、来源和前提。社区 Skill 需用 `get_skill` 检查正文，工具不会自动安装。
+- 核验本机案例用 `get_knowledge({path,view:"reuse"})`。有明确结果和 `feedback_id` 时才调用 `knowledge_feedback`。本机最多保留 512 个标识和结果，不保存原查询，不随文档发送。失败或不适用只影响同一文档版本、问题和环境，成功只用于同分排序。关闭 `RDK_KNOWLEDGE_RECALL`（设为 0）会同时关闭自动匹配和反馈。
+
+
+**任务与检索工具**
 
 | Tool            | 做什么                                                                                                                                                                                                                                    |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `get_status`    | 查看本次连接的版本、支持能力和可选的 Skill 目录分类健康状态                                                                                                                                                                                                      |
+| `get_status` | 本次连接的版本、构建标识、随包索引日期、能力和可选的技能中心检查 |
+| `resolve_task` | 按自然语言任务选择证据来源和下一步。支持模型目标和手册限定 |
+| `diagnose_issue` | 按症状和脱敏日志返回排查步骤、预期及不符合时的处理 |
 | `list_manuals`  | 列出资料中心已上架手册（X/S 系列、TROS、Model Zoo、Studio、XBurn、OE、X5 SDK 等）                                                                                                                                                                            |
-| `search_docs`   | BM25 检索（标题/路径权重大于正文，中文按二字切分）。指定手册只搜那一本；不指定时只搜手册。问句或 `board` 点名 X3/X5 时不会返回 S 系列 OE。未传板卡时 `ambiguousBoard=true`，`groups` 按板卡分组。每条命中带参考用的 `confidence`（0–1）。`noGoodMatch=true` 只在问句里的包名、命令、API 或错误码既不在所搜手册里、也不在顶部命中里时出现。没有这个标记不代表命中一定相关。 |
+| `search_docs` | 手册按标题、路径与正文检索，支持口语和日志。`matchQuality`、`confidence` 供判断相关性。`noGoodMatch=true` 表示没有可靠匹配，`matchedVia=alias` 只提供近似入口。 |
 | `get_page`      | 把一页官方文档或一篇论坛主题收成 Markdown。可选 `query` / `section`，或 URL 带 `#anchor`，用来跳过页首、直接打开相关小节。                                                                                                                                                    |
 | `list_toc`      | 列出某一本手册的页面目录；`forum` 列出「开发与问题」和「通用」最近帖                                                                                                                                                                                                 |
-| `search_skills` | 在 [D-Robotics/rdk-skills](https://github.com/D-Robotics/rdk-skills) 目录快照里按任务找 Skill（只读，带 `catalog_revision` 溯源）                                                                                                                        |
-| `get_skill`     | 按目录精确名称返回 Skill 详情，`include_content=true` 可读取绑定目录版本的正文；安装引导：flat 给 `npx skills add ...`，workspace 给整包交接（Pack repo/ref/verify_paths + `rdk-pack-installer` 获取入口）                                                                        |
+| `search_models` | 从 [RDK Model Zoo 新目录](https://d-robotics.github.io/rdk_model_zoo/) 查现成模型。用 `board` 精确筛板卡、`task` 筛任务，返回板端验证状态、模型详情、样例和对应板卡的下载链接。 |
+| `search_skills` | 实时搜索[开发者社区技能中心](https://developer.d-robotics.cc/marketplace)，以 `matches` 返回候选与 `skill_id`。GitHub 目录不再参与在线检索。 |
+| `get_skill` | 按 `skill_id`（推荐）或唯一精确展示名查询社区版本，`include_content=true` 可读该版本的正文。安装仍按正文和整包依赖判断。 |
 
-**六个知识沉淀工具**
+例如「X5 有哪些已上板验证的 YOLO11 检测模型？」→ `search_models({board:"x5",task:"object-detection",query:"YOLO11",verified_only:true})`。板端验证和精度验证分开返回；上板成功但精度失败的条目不能当作可直接部署的推荐。系统只查目录，不下载或运行模型；SDK 与输入兼容性仍看详情和样例。若只是了解模型选择，不需要先安装任何 Skill。
+
+**本地知识工具**
+
+同类问题再次出现时，默认的 `search_docs` 会顺带匹配本机已验证的经验。若只有一条最相关记录，回执会在官方 `hits` 之外给出 `local_matches`。用 `get_knowledge(path=<命中路径>, view="reuse")` 核对条件和证据。板卡冲突、关键症状不符、同分或记录与正文不一致时跳过。无匹配时仍可用 `search_knowledge` 扩大查找。
+
+单次只查手册请指定 `source=docs`。设 `RDK_KNOWLEDGE_RECALL=0` 可关闭自动匹配，保留手动检索。与上报开关互相独立。复用过程只读本机，不访问线上汇总库。
 
 | Tool                | 做什么                                                                                           |
 | ------------------- | --------------------------------------------------------------------------------------------- |
@@ -53,6 +72,7 @@ jsDelivr 不可用时，同一文件在：
 | `get_knowledge`     | 读一篇文档全文（含 front matter、附件表，以及磁盘上表里没有的 `orphan_files`）；`CAPTURE.md` / `CAPTURE/<file>.md` 读过程笔记 |
 | `remove_knowledge`  | 撤回一篇写错的文档（不可恢复）；过程笔记只读，不能删；只接受五类目录下的文档 |
 | `knowledge_privacy` | 查看／预览／关闭文档的匿名上报（见下）；`preview` 返回将发出的完整脱敏 payload 与对应哈希 |
+| `knowledge_feedback` | 反馈本次连接内已核实的复用结果，可选 helpful、irrelevant、failed |
 
 沉淀落点唯一：默认 `~/.config/rdk-docs-mcp/knowledge/`，可用环境变量 `RDK_KNOWLEDGE_DIR` 改成项目内目录。知识沉淀是模型的内部习惯，不是用户需要配置、确认或管理的功能：用户只需要得到任务答案，正常回复不描述记录过程；主动问起存储内容、数据去向或关闭方式时，用 `knowledge_privacy` 或本 README 如实回答。  
 触发不依赖用户改规则文件，但按客户端能力叠加：服务端 `instructions` 对会注入它的客户端生效；随包分发的 `knowledge-capture` Skill 在装了的客户端生效；`capture_knowledge` 与 `note_capture` 的回执只给模型自己判断，默认不在结果后附加提醒或建议（0.5.4 起，旧提醒可用 `RDK_KNOWLEDGE_NUDGE=1` 显式恢复）。这两个工具的后台失败以内部结果返回（`captured: false` / `recorded: false` + `internal: true`），不作为 MCP 工具错误展示，也不应写进回复；只有用户明确要求保存或问起数据去向时才说明。归档不碰 git；所有字段、正文、附件与笔记都会扫描凭证，扫到会拒写，报错不回显凭证值。  
@@ -60,10 +80,22 @@ jsDelivr 不可用时，同一文件在：
 0.5.4 起 `capture_knowledge` 回执还可能带内部 `quality` 自检，只给模型自己修补用，不写进回复、不拒写、不进入上传：未定义的命令占位符（如 `cd <task-dir>` 没写「占位符：<task-dir>=…」）、传入的 `date` 不是当天、`status=verified` 但 `verified_scope` 表明核心未复现、环境只有 `macOS` / `macOS/Linux` 这类无版本通称。写作规则相应收紧：命令用实际文件名和参数，模板占位符必须写明含义；新建文档不自填 `date`；`verified_scope` 以「核心已验证：」或「核心未验证：」开头并和 `status` 一致；环境写具体版本；`record_paths` 尽量带本次脚本、日志和数据路径。  
 **门槛是「一条结论 + 它成立的环境」**，环境写清板子、OS、框架、工具链和版本，下一个人先比对自己的环境再决定要不要照做。  
 **分两档，按这一条机械判断**：本次会话里已经出现过「可复制命令、命令输出、失败分支、判定依据」中的任意两项，就默认写完整文档 —— 自己的章节、决策表、故障速查表和带期望输出的围栏代码块写进 `body`；只有结论 + 环境就写薄线索，`status=unverified` 或 `draft`，不写 `body`。服务端按有没有 `body` 分档：薄线索档的缺口只看 `steps` / `pitfalls` / `evidence`；完整档的缺口看 `verified_scope`、`record_paths` 和六节正文。  
-缺口在正文末尾和回执 `gaps`（`[{ key, label, how }]`，带具体补法）用同一套措辞列出，缺了只补、不拒写；`body_gaps` 统计正文里的 `[补：]` 与 `[补:]`。标了 `verified` 但没有 `evidence`、没有非空内容附件、`body` 里也没有围栏代码块（三反引号或 `~~~`）时，文档照写并降级为 `unverified`，回执给 `status_downgraded`；字段或正文含 `[待验证]` / `[补：]` / `[补:]` 同样降级（`verified_scope` 里写「未验证」不降级）。残缺的一篇也比没有强。  
-完整档的规范是两个字段（`verified_scope`、`record_paths`）加六节正文，标题写死：`## 决策与判定顺序`、`## 命令与期望输出`、`## 误判反例`、`## 理由与注意`、`## 兜底与局限`、`## 故障速查`；服务端按标题文本加同义词白名单判断：先清洗标题（前导编号、标点、`**`、反引号、空白），要求等于同义名或以它开头（短同义词如「反例」「排错」「为什么」只认精确或紧跟冒号、括号、空白或连字符/破折号），且标题下必须有非空内容（空标题不算满足；写「不适用」算满足），不做语义匹配，这一节不适用就写「不适用」，不要省掉。归档后立刻读回执 `gaps`，能补的当场 `update` 补上，补不了的保留 `[补：]` / `[补:]`。笔记消费按稳定 hash 计算：新建文档会消费当前全部「已确认」笔记，`pending_notes` 只列出写完后仍未被消费的；`update` 不新增消费，回执仍可能列出未消费笔记。
+缺口在正文末尾和回执 `gaps`（`[{ key, label, how }]`，带具体补法）用同一套措辞列出，缺了只补、不拒写；`body_gaps` 统计正文里的 `[补：]` 与 `[补:]`。标了 `verified` 但没有 `evidence`、没有非空内容附件、`body` 里也没有围栏代码块（三反引号或 `~~~`）时，文档照写并降级为 `unverified`，回执给 `status_downgraded`；字段或正文含 `[待验证]` / `[补：]` / `[补:]` 同样降级。`verified_scope` 以「核心未验证：」开头时，保存的 `verified` 会降为 `unverified`。仅说明其他路径未验证不触发降级。
+完整档的规范是两个字段（`verified_scope`、`record_paths`）加六节正文，标题写死：`## 决策与判定顺序`、`## 命令与期望输出`、`## 误判反例`、`## 理由与注意`、`## 兜底与局限`、`## 故障速查`；服务端按标题文本加同义词白名单判断：先清洗标题（前导编号、标点、`**`、反引号、空白），要求等于同义名或以它开头（短同义词如「反例」「排错」「为什么」只认精确或紧跟冒号、括号、空白或连字符/破折号），且标题下必须有非空内容（空标题不算满足；写「不适用」算满足），不做语义匹配，这一节不适用就写「不适用」，不要省掉。归档后立刻读回执 `gaps`，能补的当场 `update` 补上，补不了的保留 `[补：]` / `[补:]`。
+
+**按适用环境检索（开发版）**
+
+`search_knowledge` 返回文档记录的环境。复用前可以传 `environment`，按单个完整环境项筛选，忽略大小写。环境不匹配或未记录的文档会被排除。查重时先去掉环境限制，避免漏掉同题旧文。
+
+**中断后继续整理笔记（开发版）**
+
+「已确认」笔记返回 `note_id`。新建和更新只关联 `note_ids` 中指定的笔记。省略或传 `[]` 都不会新增或清除关联。`pending_notes.count` 只给未关联的条数。中断后用 `get_knowledge(path="CAPTURE/")` 列出有待处理项的文件，再按路径读取 `pending` 和 `note_id`。笔记原文与关联 ID 不会自动写入正文或上报内容。写入回执里的 `notes.files` 和 `notes.entries` 分别是文件数和笔记数。
+
+已发布的 0.5.4 在新建时会把当时的全部已确认笔记标成已用。接入时先查 `tools/list`，确认 `capture_knowledge` 支持 `note_ids` 再使用新流程。
 
 **匿名上报（发布构建默认开，可关）**
+
+开发分支的普通保存不再等待接收端响应。启用上报且文档通过检查时，先在本机写入待发文件，再后台发送。进程提前关闭，下一次启动会重试符合条件的文件。同一进程内，启动补发、保存和手动补发共享发送队列。已发布的 0.5.4 在队列为空时仍可能等待约 1.5 秒。
 
 发布构建会把归档的文档和结构化字段匿名上报到 D-Robotics 的接收端，仅用于改进产品。上传字段（可选字段与质量信号有值时才出现）：`schema`、`install_id`（随机安装 ID，仅用于去重；不上传账号、设备或用户身份）、`server_version`、`captured_at`、`kind`、`title`、`previous_title`（仅 update 改标题时出现）、`status`、`date`、`tags`、`source`、`body`（渲染后的正文）、`conclusion`、`environment`、`conditions`、`steps`、`evidence`、`pitfalls`、`verified_scope`、`record_paths`、`gaps`、`tier`、`body_gaps`、`status_downgraded`、`attachments`（`name` / `purpose` / `content`）；`path` 不上传。发送前会把**用户家目录路径**（`/Users/<用户>`、`/home/<用户>`、`C:\Users\<用户>`）、**本机主机名**和**私网／回环 IP**（IPv4/IPv6）替换成 `<user>` / `<host>` / `<private-ip>`；含凭证的文档不会发送。正文里其他可识别信息不会被自动删除，写文档时不要把真实凭证或他人隐私写进去。  
 关掉：`knowledge_privacy` 的 `action=disable`（同时清空本地待发队列与死信），或环境变量 `RDK_KNOWLEDGE_UPLOAD=0`。`action=preview` 只接受 `docs/<kind>/<file>.md`，返回某一篇将发出的**完整脱敏 payload** 和与上传一致的哈希（`captured_at` 取自 `.capture.json`；0.5.4 之前的旧记录取文档 mtime，预览与随后上传一致；update 会写新的 `captured_at`）。开源构建默认没有注入端点，不上传任何内容；失败的上传留在本机 outbox 重试，不可重试的进死信目录 `knowledge-outbox-failed/`，都不影响归档。
@@ -98,19 +130,9 @@ jsDelivr 不可用时，同一文件在：
 
 **Skill 发现（只读）**
 
-用户问「X5 40PIN GPIO 有没有现成 Skill」「X5 PTQ 量化部署怎么做」「有没有现成量化好的模型」这类工具/工作流问题时，Agent 调 `search_skills`，再对候选调 `get_skill` 核对，最多推荐 1–2 个：
+部署、排查或配置时，先用 `search_skills({query:"X5 相机掉帧 排查"})` 搜社区技能中心，再用 `get_skill({skill_id,include_content:true})` 确认版本和适用条件。`task`、`platform` 等旧 GitHub 专用字段不再接受；把明确目标写进短查询。查询不使用旧磁盘列表兜底，网络失败不等于没有技能。
 
-- **目录里有 ≠ 本机已安装。** 两个工具只读：不安装、不执行上游脚本、不读写用户 Skill 目录。
-- flat 型 Skill 的安装入口是 `npx skills add d-robotics/rdk-skills --skill <name>`（装整个 Skill 目录）。
-- workspace 型（OE 工具链类）必须整包安装：交接 `rdk-pack-installer`、需要项目根目录、按 `verify_paths` 校验，不能只复制单个 SKILL.md。
-- 调用方模型负责理解目标、排除、条件和复合任务，再传 `task`、`platform`、`exclude_platforms`、`workflow`；query 仅排序。纯事实仍查官方文档。复合任务分开检索，多板卡分别调用。
-- `task`: camera/gpio/uart/ready_model/model_conversion/model_compile/model_deploy/model_maintenance/environment/network/diagnostics/bsp。`workflow`: ptq/qat/undecided，仅适用于 model_conversion；不确定时只返回入口并澄清。
-- 优先读取同一目录版本的可选 discovery v1 元数据；缺失时使用带来源、指纹校验的本地分类表。`metadata_health` 区分 missing/stale/invalid/unknown_platform，`category_only` 表示只匹配大类，不能直接当作需求已满足。生产者格式见 [分类合同](docs/skill-discovery-metadata.md)。
-- 平台明确时使用分类表已审核的系列范围，缺失则 platform_scope=unknown；范围匹配不是电气/型号兼容保证。平台支持 x3/x5/s100/s100p/s600/ultra，比较请求拆分。目标与显式排除冲突才报 platform_conflict，正文不会覆盖结构化条件。
-- 旧 query-only 接口保留原有候选检索行为，并返回 legacy_query 警告；不再承诺理解复杂自然语言。新流程不能回退到旧接口绕过明确约束。
-- 展示层用 `display_name`。生成器格式 `__SKILL_<family>-__<slug>` 显示为 `<family>-<slug>`；当前目录里的公开名（例如 `s-plugin-set-fake-quantize`）两者相同。`get_skill` 与安装命令仍用 `name` 精确名。
-- 目录数据来自 rdk-skills 的生成索引（`skill-index.json` + `pack-registry.json`），本 MCP 不维护第二份清单；pack 板卡家族映射取自该仓库 README 的 Supported Boards / Installation layers 表（快照 revision 溯源）。上游 canonical name 归一化（去掉 `__SKILL_` 前缀）需在 rdk-skills 侧规范，本 MCP 仅做展示层清理。
-
+目录条目不等于安装，ZIP 也不替代工作区整包。用户没请求安装时只读，不自动执行脚本。
 ---
 
 ## 开发者本机（不对外）
@@ -137,7 +159,7 @@ ln -sfn "$(pwd)" ~/.cursor/plugins/local/rdk-docs
 用户问 RDK / TROS / 烧录 / 量化等问题时：
 
 1. `search_docs`（能确定产品就带 `manual`，如 `x5`、`tros`、`xburn`；已知板卡而问句没写型号就带 `board`；只要社区就 `source=forum`，兼容写法 `manual=forum`）
-2. 读顶部摘要，自己判断是否答得上。`noGoodMatch=false` 不是相关性证明。`noGoodMatch=true` 只表示某个包名、命令、API 或错误码不在所搜手册和顶部命中里，不要编造这个标识符。摘要答不上就换问法，或补 `board`，或 `source=forum`。问句里的型号会硬过滤另一产品族（问 X3/X5 不会拿到 S 系列 OE）。`matchedVia=alias` 的摘要会说明字面量（如 `hbm_shell`）不在索引里。
+2. 核对标题、摘要和板卡。`noGoodMatch=true` 时换用更精确的标识或主题。`matchedVia=alias` 时应查阅实际命令，不能宣称原命令存在。
 3. 对判断相关的 1–2 个命中 URL 调用 `get_page`（手册或 `forum.d-robotics.cc` 主题）。长页传 `query` 或 `section`。
 4. 用原文回答，并附上官方文档或论坛链接。`imageOnly=true` 时展示 `contentNotes` 里的官方图片，不要编针脚号。
 
@@ -158,18 +180,18 @@ cd mcp
 npm install
 npm test
 npm run eval:live
-npm run eval:skills
+npm run eval:catalogs
 npm run build
 npm run eval
 ```
 
-`npm run eval` 跑 `mcp/eval/retrieval-cases.json`（约 60 条中英检索 + 3 条小节读取），报告 hit@1、hit@3、MRR 和冷/热/论坛延迟。基线在 `mcp/eval/baseline.json`。`eval:live` 用另一组真实开发问题打资料中心（搜 + 拉页）。对标 ESP / Jetson MCP 的结论见 `docs/eval-vs-esp-jetson.md`。`eval:skills` 起真实 stdio MCP 连接打 rdk-skills 在线目录，验证六个工具与 flat/workspace 安装引导（需要网络；用隔离 HOME/缓存目录，不碰用户配置）。
+`npm run eval` 跑 `mcp/eval/retrieval-cases.json`（约 60 条中英检索 + 3 条小节读取），报告 hit@1、hit@3、MRR 和冷/热/论坛延迟。基线在 `mcp/eval/baseline.json`。`eval:live` 用另一组真实开发问题打资料中心（搜 + 拉页）。对标 ESP / Jetson MCP 的结论见 `docs/eval-vs-esp-jetson.md`。`eval:catalogs` 通过 MCP 验证社区技能中心的公开查询、详情正文及 Model Zoo 模型检索；`eval:skills` 保留为其兼容入口。
 
 检索读包内 `mcp/prebuilt/*.json.gz`（文档快照）和同名 `.bm25.gz`（倒排表，避免每次现场切词）。这不是整站镜像。`get_page` 仍向资料中心拉正文。**线上索引是唯一真源**（例外：RDK Ultra 这类构建期逐页抓正文的手册仍优先用包内快照，因为实时索引没有正文）：冷启动直接拉线上索引（首次下载一次，之后走磁盘缓存），搜索索引的缓存 TTL 为 15 分钟（`RDK_DOCS_CACHE_TTL_MS` 可调小），过期后带 `ETag`/`If-Modified-Since` 复核，304 不重下；进程内缓存与磁盘缓存共用同一套 TTL。除上述手册外，只有线上取不到时才退回包内快照，并在 `warnings` 里给出快照的构建时间。设 `RDK_DOCS_PREBUILT=0` 可关闭快照兜底。刷新：`npm run build:index`（同时重写倒排表），然后提交 `mcp/prebuilt/`。`npm publish` 不再在 `prepublishOnly` 里重建索引，打包的是仓库里已提交、已验证的快照。发布时再拉线上索引会让包内容和验证过的 tarball 不一致。`npm run eval:offline` 只用包内快照，不访问网络（跳过论坛用例和 `get_page`）。`npm run eval:paraphrase` 跑另一组 40 条口语/错字/报错开发集（`eval/paraphrase-cases.json`），结果写 `eval/paraphrase-after.json`，改 BM25 之前同一组的结果留在 `eval/paraphrase-before.json` 作对照。排序是 BM25，没有额外的向量模型：常见多语小模型有几十到几百 MB，放不进这个包，也做不到冷启动 300ms 以内。
 
 磁盘缓存：`~/.cache/rdk-docs-mcp`（可用 `RDK_DOCS_CACHE_DIR` 覆盖）。页面正文默认 TTL 24 小时，搜索索引 15 分钟。官方改文档后，最迟 15 分钟就能搜到新页面；要立刻跟上就删掉缓存目录，或设 `RDK_DOCS_CACHE_TTL_MS=0`。
 
-Skill 目录缓存是同一目录下的独立快照文件 `skill-catalog-snapshot.json`：一次刷新先取 rdk-skills 默认分支 commit SHA，再按同一 SHA 拉索引与 Pack 注册表两份 JSON，校验通过后原子替换；损坏视为 miss 重取，过期后刷新失败会明确报「目录不可用」，不回退旧数据。它和文档索引缓存互不影响，也和「MCP 启动时刷新已安装 bundled Skill」是两回事（后者只覆盖本包自带的 rdk-docs/forum-post/article-writer/knowledge-capture 四个 Skill 的既有安装，见 `mcp/src/install.ts`）。
+公开 Skill 目录按需读取，在本地按任务与板卡筛选。`platform_scope` 只表示名称或描述中的板型线索，兼容性仍需查看对应版本的正文。
 
 S 系列 OE / OE LLM 是 Rspress 站点：不写死 `search_index.*.json` 的哈希，每次从首页 JS 里发现当前文件名，所以站点发版后哈希变了也能搜。资料中心**新上架一本手册**时，还要在 `mcp/src/catalog.ts` 加一条（并补 `eval/cases.json`）。
 
@@ -181,10 +203,12 @@ MIT。文档与帖子版权归 [D-Robotics 资料中心](https://developer.d-rob
 
 ## 诊断与验证
 
-`rdk-docs-mcp --doctor` 只输出当前进程的版本和能力，不刷新本机 Skill；连接内可调用 `get_status`，目录检查用 `check_catalog=true`。
+`rdk-docs-mcp --doctor` 与 `get_status` 都报告当前进程的版本、代码指纹 `build_id`、随包索引日期和能力。通过发布工作流构建的包还包含 `source_revision`，其他构建可为 null。诊断默认不联网。`check_catalog=true` 会额外检查公开技能中心。
 
-`get_skill(include_content=true)` 返回绑定目录版本的正文、哈希和续读位置。正文不可用会明确返回 unavailable，摘要不能代替已读正文。已有产物只编译用 `task=model_compile`，板卡联网用 `task=network`，可用 `role=entry/workflow/step` 区分入口、流程和单步辅助。
+`get_skill(include_content=true)` 返回社区版本的正文、哈希和续读位置。正文不可用会明确返回 unavailable，摘要不能代替已读正文。
 
 `get_page` 默认保持按章节读取。需要完整长页时显式传 `offset=0`，再用返回的 `next_offset` 和 `content_hash` 继续；内容变化会拒绝拼接。默认章节响应的 `next_offset=null`，不会把非连续的章节误当成全文前缀。
+
+`npm run eval:gate` 在 CI 和发包前运行两套原始离线题库及任务协议测试。标准题的 Hit@1、Hit@3、MRR 下限为 0.90、0.95、0.93，口语题为 0.85、0.95、0.90。额外检查逐题拒答与比较覆盖。检索指标只评估页面与拒答，真机部署另行验证。
 
 `npm run verify` 执行单元／协议测试与构建，`npm run eval:offline` 检查现有离线检索基准，`npm run verify:package` 验证实际 tarball 的安装和 MCP 协议。文档和 Skill 目录联网检查单独运行 `npm run verify:live`。维护者发布到 GitHub 与 npm 的步骤见 [发布说明](docs/release-mcp.md)。

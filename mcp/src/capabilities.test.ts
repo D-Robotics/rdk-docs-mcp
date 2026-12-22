@@ -19,7 +19,8 @@ describe("compatible capability contract", () => {
       expect(client.getServerVersion()).toMatchObject({name:"rdk-docs",title:"RDK Docs",version:JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version});
       const {tools} = await client.listTools();
       const properties = (name:string) => tools.find(t=>t.name===name)?.inputSchema.properties;
-      expect(properties("search_skills")).toHaveProperty("role");
+      expect(properties("search_skills")).toHaveProperty("query");
+      expect(properties("search_skills")).not.toHaveProperty("role");
       expect(properties("get_skill")).toHaveProperty("include_content");
       expect(properties("get_page")).toHaveProperty("expected_content_hash");
       const status = await client.callTool({name:"get_status",arguments:{}});
@@ -31,7 +32,7 @@ describe("compatible capability contract", () => {
   it("rejects misspelled constraints instead of silently discarding them", async () => {
     const client = await connect();
     try {
-      const search = await client.callTool({name:"search_skills",arguments:{query:"camera",task:"camera",exclude_platform:["x5"]}});
+      const search = await client.callTool({name:"search_skills",arguments:{query:"camera",exclude_platform:["x5"]}});
       expect(search.isError).toBe(true);
       expect(JSON.stringify(search)).toMatch(/exclude_platform|unrecognized/i);
       const detail = await client.callTool({name:"get_skill",arguments:{name:"camera",include_contents:true}});

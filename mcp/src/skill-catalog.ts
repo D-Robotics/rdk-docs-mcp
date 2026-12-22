@@ -40,6 +40,7 @@ export type SkillErrorCode =
   | "invalid_input"
   | "catalog_unavailable"
   | "invalid_catalog"
+  | "marketplace_unavailable"
   | "unsupported_schema"
   | "unknown_skill"
   | "missing_installer";

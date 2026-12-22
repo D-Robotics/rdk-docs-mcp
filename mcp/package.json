@@ -1,6 +1,6 @@
 {
   "name": "rdk-docs-mcp",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "type": "module",
   "description": "Search RDK documentation and Skills, and publish cases, Skills and forum posts as the signed-in user.",
   "bin": {
@@ -26,14 +26,16 @@
     "test:scripts": "node --test scripts/check-index-health.test.mjs scripts/knowledge-reader.test.mjs",
     "eval": "npm run build && node dist/eval-retrieval.js",
     "eval:offline": "npm run build && node dist/eval-retrieval.js --offline",
+    "eval:gate": "npm run build && node dist/eval-retrieval.js --offline --gate retrieval && node dist/eval-retrieval.js --offline --gate paraphrase && vitest run src/task-router.test.ts",
     "eval:paraphrase": "npm run build && node dist/eval-retrieval.js --offline --cases eval/paraphrase-cases.json --out eval/paraphrase-after.json",
     "build:index": "npm run build && node dist/build-prebuilt.js",
     "eval:live": "npm run build && node dist/eval-live.js",
-    "eval:skills": "npm run build && node dist/eval-skills-live.js",
+    "eval:skills": "npm run eval:catalogs",
+    "eval:catalogs": "npm run build && node dist/eval-catalogs-live.js",
     "verify": "npm test && npm run build",
     "prepack": "node scripts/prepack.mjs",
     "prepublishOnly": "npm test && npm run build && npm run prepack",
-    "verify:live": "npm run eval:live && npm run eval:skills",
+    "verify:live": "npm run eval:live && npm run eval:catalogs",
     "verify:package": "node scripts/verify-package.mjs"
   },
   "engines": {

@@ -1,12 +1,25 @@
 import { mkdtemp, readFile, stat, rm, writeFile, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { SessionStore, sessionFromCookies } from "./community-auth.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CommunityBrowserLogin, SessionStore, sessionFromCookies } from "./community-auth.js";
 
 const dirs: string[] = [];
 afterEach(async () => { await Promise.all(dirs.splice(0).map(d => rm(d, { recursive: true, force: true }))); });
 describe("personal community sessions", () => {
+  it("keeps the verified community session when forum sign-in fails", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rdk-auth-")); dirs.push(dir);
+    const store = new SessionStore(join(dir, "session.json"), {});
+    const login = new CommunityBrowserLogin(store);
+    const run = vi.spyOn(login as unknown as { run: (args: string[]) => Promise<unknown> }, "run");
+    run.mockResolvedValueOnce({ cookies: [{ name: "token", value: "fixture", domain: "developer.d-robotics.cc" }] })
+      .mockRejectedValueOnce(new Error("forum HTTP 502"));
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ success: true, data: { communityUserId: "42", username: "example" } })));
+    try {
+      await expect(login.complete()).resolves.toMatchObject({ author: { username: "example" }, forum_session_captured: false });
+      await expect(store.load()).resolves.toEqual({ community_token: "Bearer fixture" });
+    } finally { vi.unstubAllGlobals(); run.mockRestore(); }
+  });
   it("stores credentials privately outside the tool response and supports local logout", async () => {
     const dir = await mkdtemp(join(tmpdir(), "rdk-auth-")); dirs.push(dir);
     const file = join(dir, "config", "session.json"); const store = new SessionStore(file, {});

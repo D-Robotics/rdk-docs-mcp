@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { resolveManual } from "./catalog.js";
+import * as indexStore from "./index-store.js";
 import { getPage, listToc, loadIndexFromOrigin, searchDocs } from "./service.js";
 import { fetchText, type HttpGet } from "./http.js";
 
@@ -115,7 +116,210 @@ const http: HttpGet = async (url: string) => {
   throw new Error(`unexpected url ${url}`);
 };
 
+describe("page fallback", () => {
+  it("ignores indexed error pages including their headings and navigation snippets", async () => {
+    vi.stubEnv("RDK_DOCS_OFFLINE", "1");
+    try {
+      const url = "/tros_doc/apps/hobot_llamacpp";
+      const indexed = await listToc({ manual: "tros" }, fetchText);
+      expect(indexed.pages.some(p => p.title === "找不到页面")).toBe(false);
+      expect((await getPage({ url }, fetchText)).content_source).toBe("unavailable");
+      const result = await searchDocs({ query: "找不到页面", manual: "tros" }, fetchText);
+      expect(result.hits.some(h => h.title.includes("我们找不到您要找的页面"))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it.each([
+    "/oe_x5_doc/cn/oe_mapper/source/appendix/dataset_link.html",
+    "/oe_x3_doc/cn/oe_mapper/source/advanced_content/efficient_model_advice.html",
+    "/sdk_doc/versions/latest/",
+    "/tros_doc/",
+  ])("does not present identifier lists or title-only entries as page evidence for %s", async url => {
+    vi.stubEnv("RDK_DOCS_OFFLINE", "1");
+    vi.stubEnv("RDK_DOCS_PREBUILT", "1");
+    try {
+      const page = await getPage({ url }, fetchText);
+      expect(page.content_source).toBe("unavailable");
+      expect(page.markdown).not.toMatch(/eval_object|align_shap|src_over|TROS 用户手册/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("stops waiting on a slow interactive page only when it has matching evidence", async () => {
+    const allow = vi.spyOn(indexStore, "prebuiltEnabled").mockReturnValue(true);
+    vi.stubEnv("RDK_DOCS_FAIL_ON_STALE", "0");
+    vi.useFakeTimers();
+    try {
+      const slow = vi.fn(() => new Promise<string>(resolve =>
+        setTimeout(() => resolve("<article><p>online page</p></article>"), 6000)));
+      const url = "/rdk_x_doc/Advanced_development/hardware_development/rdk_x5/POE";
+      const fast = getPage({ url }, slow);
+      const linear = getPage({ url, offset: 0 }, slow);
+      const unknown = getPage({ url: "/rdk_x_doc/no-bundled-page" }, slow);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(await Promise.race([fast.then(r => r.content_source), Promise.resolve().then(() => "pending")])).toBe("search_index");
+      await vi.advanceTimersByTimeAsync(4000);
+      expect((await linear).content_source).toBe("html");
+      expect((await unknown).content_source).toBe("html");
+      expect(slow).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      allow.mockRestore();
+    }
+  });
+  it("supports transient failures but preserves strict reads and client errors", async () => {
+    const input = { url: "/rdk_x_doc/Advanced_development/hardware_development/rdk_x5/POE" };
+    const allow = vi.spyOn(indexStore, "prebuiltEnabled").mockReturnValue(true);
+    const failed = async () => { throw new Error("HTTP 503 for page"); };
+    try {
+      vi.stubEnv("RDK_DOCS_FAIL_ON_STALE", "0");
+      const recovered = await getPage(input, failed);
+      expect(recovered.content_source).toBe("search_index");
+      expect(recovered.markdown).toContain("PoE Hat");
+      await expect(getPage(input, async () => { throw new Error("HTTP 404 for page"); })).rejects.toThrow(/404/);
+      vi.stubEnv("RDK_DOCS_FAIL_ON_STALE", "1");
+      await expect(getPage(input, failed)).rejects.toThrow(/503/);
+    } finally {
+      allow.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
 describe("searchDocs", () => {
+  it("uses packaged evidence on a task timeout without caching it over a live read", async () => {
+    const allow = vi.spyOn(indexStore, "prebuiltEnabled").mockReturnValue(true);
+    let release!: (value: string) => void;
+    const blocked = new Promise<string>(resolve => { release = resolve; });
+    const read = vi.fn(async () => blocked);
+    try {
+      const task = await searchDocs({ query: "PoE", manual: "x5", indexTimeoutMs: 10 }, read);
+      expect(task.hits[0]?.title).toMatch(/PoE/i);
+      expect(task.warnings.join(" ")).toMatch(/rdk-x.*packaged snapshot.*timed out/);
+      const ordinary = searchDocs({ query: "live", manual: "x5" }, read);
+      release(JSON.stringify([{ documents: [{ t: "Live guide", u: "/rdk_x_doc/live" }] }]));
+      expect((await ordinary).hits[0]?.title).toBe("Live guide");
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      allow.mockRestore();
+      release("[]");
+    }
+  });
+
+  it("keeps responsive manuals while a slow one misses its task budget", async () => {
+    let release!: (value:string) => void;
+    const blocked = new Promise<string>(resolve => { release = resolve; });
+    let loads = 0;
+    const mock: HttpGet = async url => {
+      if (url.endsWith("/tros_doc/search-index.json")) { loads++; return blocked; }
+      if (url.endsWith("/rdk_x_doc/search-index.json")) return docusaurusIndex;
+      throw new Error("no fixture");
+    };
+    const safety = setTimeout(() => release("[]"), 200);
+    try {
+      const first = await searchDocs({ query: "X5 PoE", indexTimeoutMs: 10 }, mock);
+      expect(first.hits[0]?.title).toContain("PoE");
+      expect(first.warnings.join(" ")).toMatch(/tros.*timed out/);
+      const ordinary = searchDocs({ query:"tros", manual:"tros" }, mock);
+      release(JSON.stringify([{ documents: [{ t: "TROS guide", u: "/tros_doc/guide" }] }]));
+      expect((await ordinary).hits[0]?.title).toBe("TROS guide");
+      expect(loads).toBe(1);
+    } finally {
+      clearTimeout(safety);
+      release("[]");
+    }
+  });
+
+  it("does not let a fragment hide a documented error code in an FAQ answer", async () => {
+    vi.stubEnv("RDK_DOCS_OFFLINE", "1");
+    vi.stubEnv("RDK_DOCS_PREBUILT", "1");
+    try {
+      expect((await searchDocs({query:"NO_PUBKEY"}, fetchText)).hits[0]?.title).toMatch(/GPG/i);
+      expect((await searchDocs({query:"X5 相机掉帧"}, fetchText)).hits[0]?.title).toMatch(/摄像头|相机|帧率/i);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("accepts command names that are ordinary JavaScript object properties", async () => {
+    await expect(searchDocs({query:"constructor", manual:"rdk-x"}, http)).resolves.toHaveProperty("hits");
+  });
+
+  it("applies the board parameter before limiting results even when omitted from the query", async () => {
+    const mock: HttpGet = async () => JSON.stringify([{documents: [
+      { t: "HDMI", u: "/rdk_x_doc/rdk_x5/hdmi" },
+      { t: "RDK X3 硬件接口 HDMI 使用", u: "/rdk_x_doc/rdk_x3/intro" },
+    ]}]);
+    const first = await searchDocs({query:"HDMI", board:"x3", limit:1, manual:"rdk-x"}, mock);
+    expect(first.hits[0]?.board).toBe("x3");
+    const otherOnly = await searchDocs({query:"网线供电", board:"x3", manual:"rdk-x"}, http);
+    expect(otherOnly.hits.some(hit => hit.board === "x5")).toBe(false);
+  });
+
+  it("does not let a related overview or an alternate validate an unknown command", async () => {
+    const result = await searchDocs({ query: "X5 PoE fake_shell", manual: "x5", altQueries: ["PoE"] }, http);
+    expect(result.noGoodMatch).toBe(true);
+    expect(result.matchQuality).toBe("weak");
+  });
+
+  it("shares one in-flight load and retries after a failed read", async () => {
+    let loads = 0;
+    const read: HttpGet = async () => {
+      loads++;
+      if (loads === 1) throw new Error("index unavailable");
+      return docusaurusIndex;
+    };
+    const first = () => searchDocs({ query: "PoE", manual: "x5" }, read);
+    const [left, right] = await Promise.all([first(), first()]);
+    expect(loads).toBe(1);
+    expect(left.warnings).toEqual(right.warnings);
+    expect(left.warnings.join(" ")).toContain("index unavailable");
+    expect((await first()).hits[0]?.title).toContain("PoE");
+    expect(loads).toBe(2);
+  });
+
+  it("opens an indexed hardware page per board only on a general comparison", async () => {
+    const demo = { t: "RDK X3 与 X5 的摄像头", u: "/rdk_x_doc/FAQ/camera" };
+    const mock: HttpGet = async () => JSON.stringify([{ documents: [demo,
+      { t: "硬件简介", u: "/rdk_x_doc/Quick_start/hardware_introduction/rdk_x3" },
+      { t: "硬件简介", u: "/rdk_x_doc/Quick_start/hardware_introduction/rdk_x5" },
+    ] }]);
+    for (const query of ["X3 和 X5 的区别", "RDK X3 vs X5", "X3 跟 X5 硬件差很多吗"]) {
+      const result = await searchDocs({ query, limit: 2, manual: "rdk-x" }, mock);
+      expect(result.hits.map(h => h.board).sort()).toEqual(["x3", "x5"]);
+      expect(result.hits.every(h => h.role === "official-start")).toBe(true);
+    }
+    const camera = await searchDocs({ query: "X3 与 X5 的摄像头有何区别", manual: "rdk-x" }, mock);
+    expect(camera.hits[0]?.url).toContain("FAQ/camera");
+    const partial = await searchDocs({ query: "X3 vs X5", limit: 1, manual: "rdk-x" }, mock);
+    expect(partial.warnings.join(" ")).toContain("incomplete");
+  });
+
+  it("recognizes Ethernet power only when power is part of the request", async () => {
+    for (const query of ["X5 能不能直接用网线供电", "可以通过网口取电吗", "power over ethernet"]) {
+      const result = await searchDocs({ query, manual: "x5" }, http);
+      expect(result.hits[0]?.role).toBe("official-start");
+      expect(result.hits[0]?.title).toContain("PoE");
+    }
+    expect((await searchDocs({ query: "网线连接", manual: "x5" }, http)).hits[0]?.role).toBeUndefined();
+  });
+
+  it("reports one offline snapshot summary, including on subsequent cache hits", async () => {
+    vi.stubEnv("RDK_DOCS_OFFLINE", "1");
+    vi.stubEnv("RDK_DOCS_PREBUILT", "1");
+    try {
+      for (let i = 0; i < 2; i++) {
+        const result = await searchDocs({ query: "x5 gpio" }, fetchText);
+        expect(result.warnings.filter(w => w.includes("packaged snapshot"))).toHaveLength(1);
+        expect(result.warnings.join(" ")).not.toContain("refused network fetch");
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("returns the current S600 Whisper page from the packaged offline index", async () => {
     vi.stubEnv("RDK_DOCS_OFFLINE", "1");
     vi.stubEnv("RDK_DOCS_PREBUILT", "1");

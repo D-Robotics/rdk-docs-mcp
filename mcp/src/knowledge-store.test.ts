@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1106,7 +1107,7 @@ describe("legacy documents without a .capture.json", () => {
     const record = JSON.parse(readFileSync(recordPathFor(join(knowledge.root, legacyPath)), "utf8"));
     expect(record.consumed_note_hashes).toBeUndefined();
     expect(updated.pending_notes).toMatchObject({ count: 1 });
-    expect(updated.pending_notes.entries[0]).toContain("旧文档更新前的一条已确认笔记");
+    expect(JSON.stringify(updated)).not.toContain("旧文档更新前的一条已确认笔记");
   });
 });
 
@@ -1305,29 +1306,29 @@ describe("notes: stable files and hash consumption", () => {
       knowledge.note({ label: "已确认", content: `会话文件 ${index} 的已确认笔记`, session: `s-${index}`, topic: `topic${index}` });
     }
     const doc = knowledge.capture(content({ title: "全量笔记扫描", steps: [], pitfalls: [], evidence: "证据日志。" }));
-    expect(doc.notes.paths).toHaveLength(8);
-    expect(doc.notes.entries).toBe(8);
-    expect(doc.notes.paths).toContain("CAPTURE.md");
-    expect(doc.notes.paths.some((path: string) => path.startsWith("CAPTURE/topic7-"))).toBe(true);
-    // The new capture consumed all eight confirmed notes.
-    expect(doc.pending_notes).toBeUndefined();
+    expect(doc.notes).toEqual({ files: 8, entries: 8 });
+    expect(doc.pending_notes).toEqual({ count: 8 });
+    const pending = knowledge.read("CAPTURE/").files as Array<{ path: string }>;
+    expect(pending).toHaveLength(8);
+    expect(pending.some(({ path }) => path === "CAPTURE.md")).toBe(true);
+    expect(pending.some(({ path }) => path.startsWith("CAPTURE/topic7-"))).toBe(true);
     const record = JSON.parse(readFileSync(recordPathFor(join(knowledge.root, doc.path as string)), "utf8"));
-    expect(record.consumed_note_hashes).toHaveLength(8);
+    expect(record.consumed_note_hashes).toEqual([]);
     expect(record.notes_at_capture).toBe(8);
   });
 
-  it("consumes confirmed notes on a new capture and reports none of them pending", () => {
+  it("links confirmed notes explicitly, including a subset from a single file", () => {
     const knowledge = store();
-    knowledge.note({ label: "已确认", content: "A 路径实测通过，命令 probe --run，日志 /var/log/probe.log" });
-    knowledge.note({ label: "已确认", content: "B 路径实测通过，命令 probe --json，日志 /var/log/probe2.log" });
-    const captured = knowledge.capture(content({ title: "笔记消费的一篇" }));
-    expect(captured.pending_notes).toBeUndefined();
+    const a = knowledge.note({ label: "已确认", content: "A 路径实测通过，命令 probe --run，日志 /var/log/probe.log" });
+    const b = knowledge.note({ label: "已确认", content: "B 路径实测通过，命令 probe --json，日志 /var/log/probe2.log" });
+    const captured = knowledge.capture(createInput({ title: "笔记消费的一篇", note_ids: [a.note_id as string] }));
+    expect(captured.pending_notes).toEqual({ count: 1 });
     const record = JSON.parse(readFileSync(recordPathFor(join(knowledge.root, captured.path as string)), "utf8"));
     expect(record.notes_at_capture).toBe(2);
-    expect(record.consumed_note_hashes).toHaveLength(2);
+    expect(record.consumed_note_hashes).toEqual([a.note_id]);
     expect(record.confirmed_notes_at_capture).toBe(2);
-    // A second new document has nothing new to consume and still reports nothing pending.
-    const second = knowledge.capture(content({ title: "笔记消费的第二篇" }));
+    expect(knowledge.read("CAPTURE.md").entries).toMatchObject([{ pending: false }, { pending: true }]);
+    const second = knowledge.capture(createInput({ title: "笔记消费的第二篇", note_ids: [b.note_id as string] }));
     expect(second.pending_notes).toBeUndefined();
   });
 
@@ -1339,10 +1340,10 @@ describe("notes: stable files and hash consumption", () => {
     expect(before.consumed_note_hashes).toEqual([]);
     expect(before.notes_at_capture).toBe(0);
 
-    knowledge.note({ label: "已确认", content: "C 路径实测通过，命令 probe --c，日志 /var/log/c.log" });
+    const c = knowledge.note({ label: "已确认", content: "C 路径实测通过，命令 probe --c，日志 /var/log/c.log" });
     const updated = knowledge.capture(captureSchema.parse({ update: doc.path, conclusion: "更新后的结论足够长，不吞笔记。" }));
     expect(updated.pending_notes).toMatchObject({ count: 1 });
-    expect(updated.pending_notes.entries[0]).toContain("C 路径实测通过");
+    expect(knowledge.read("CAPTURE.md").entries).toMatchObject([{ pending: true, content: expect.stringContaining("C 路径实测通过") }]);
     // The update record kept the previous consumption (empty), not a new one.
     const after = JSON.parse(readFileSync(recordPathFor(join(knowledge.root, doc.path as string)), "utf8"));
     expect(after.consumed_note_hashes).toEqual([]);
@@ -1351,7 +1352,7 @@ describe("notes: stable files and hash consumption", () => {
     const again = knowledge.capture(captureSchema.parse({ update: doc.path, status: "unverified" }));
     expect(again.pending_notes).toMatchObject({ count: 1 });
     // A new document consumes it; the next update has nothing pending.
-    knowledge.capture(content({ title: "新文档来消费", steps: [], pitfalls: [], evidence: "证据日志。" }));
+    knowledge.capture(createInput({ title: "新文档来消费", note_ids: [c.note_id as string] }));
     const afterConsume = knowledge.capture(captureSchema.parse({ update: doc.path, status: "unverified" }));
     expect(afterConsume.pending_notes).toBeUndefined();
   });
@@ -1367,32 +1368,85 @@ describe("notes: stable files and hash consumption", () => {
     record.notes_at_capture = undefined;
     writeFileSync(recordFile, `${JSON.stringify(record, null, 2)}\n`);
 
-    knowledge.note({ label: "已确认", content: "第一条已确认（旧前缀已消费）" });
-    knowledge.note({ label: "已确认", content: "第二条已确认（尚未消费）" });
+    mkdirSync(join(knowledge.root, "CAPTURE"), { recursive: true });
+    writeFileSync(join(knowledge.root, "CAPTURE", "z.md"), "- 2026-12-12 [已确认] 第一条已确认（旧前缀已消费）\n");
+    // The new root file sorts before the legacy session file.
+    const second = knowledge.note({ label: "已确认", content: "第二条已确认（尚未消费）" });
     const updated = knowledge.capture(captureSchema.parse({ update: doc.path, conclusion: "更新旧记录后仍然只消费前缀的第一条。" }));
     expect(updated.pending_notes).toMatchObject({ count: 1 });
-    expect(updated.pending_notes.entries).toEqual(["第二条已确认（尚未消费）"]);
+    expect(knowledge.read("CAPTURE/z.md").entries).toMatchObject([{ pending: false }]);
+    expect(knowledge.read("CAPTURE.md").entries).toMatchObject([{ pending: true }]);
     const after = JSON.parse(readFileSync(recordFile, "utf8"));
     expect(after.consumed_note_hashes).toBeUndefined();
     expect(after.confirmed_notes_at_capture).toBe(1);
 
-    // A new document consumes both by hash from now on.
-    const consumed = knowledge.capture(content({ title: "新文档消费旧前缀", steps: [], pitfalls: [], evidence: "证据日志。" }));
+    // The first explicit link preserves the legacy prefix, even after reopening.
+    const consumed = knowledge.capture({ update: doc.path as string, note_ids: [second.note_id as string] });
     expect(consumed.pending_notes).toBeUndefined();
+    expect(new KnowledgeStore(knowledge.root).read("CAPTURE/")).toMatchObject({ count: 0 });
     const afterConsume = knowledge.capture(captureSchema.parse({ update: doc.path, status: "unverified" }));
     expect(afterConsume.pending_notes).toBeUndefined();
   });
 
-  it("truncates pending entries to three and each to 120 characters, while count stays real", () => {
+  it("preserves 0.5.4 hashes alongside new IDs without consuming unselected notes", () => {
+    const knowledge = store();
+    writeFileSync(join(knowledge.root, "CAPTURE.md"), "- 2026-12-16 [已确认] old\n");
+    const doc = knowledge.capture(content());
+    const file = recordPathFor(join(knowledge.root, doc.path as string));
+    const legacyHash = createHash("sha256").update("2026-12-16\0已确认\0old").digest("hex");
+    const record = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...record, consumed_note_hashes: [legacyHash] }));
+    const next = knowledge.note({ label: "已确认", content: "new" });
+    knowledge.note({ label: "已确认", content: "unrelated" });
+    knowledge.capture({ update: doc.path as string, note_ids: [next.note_id as string] });
+    expect(JSON.parse(readFileSync(file, "utf8")).consumed_note_hashes).toEqual([legacyHash, next.note_id]);
+    expect(knowledge.read("CAPTURE.md").entries).toMatchObject([{ pending: false }, { pending: false }, { pending: true }]);
+  });
+
+  it("does not let a 0.5.4 hash swallow new identical notes from the same day", () => {
+    const knowledge = store();
+    const a = knowledge.note({ label: "已确认", content: "same", session: "a" });
+    const [{ date }] = knowledge.read(a.path as string).entries as Array<{ date: string }>;
+    // A plain line and an unscoped hash are the exact pre-upgrade representation.
+    writeFileSync(join(knowledge.root, "CAPTURE.md"), `- ${date} [已确认] same\n`);
+    const file = recordPathFor(join(knowledge.root, knowledge.capture(content()).path as string));
+    const legacyHash = createHash("sha256").update(`${date}\0已确认\0same`).digest("hex");
+    const record = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...record, consumed_note_hashes: [legacyHash] }));
+    knowledge.note({ label: "已确认", content: "same" });
+    expect(knowledge.read("CAPTURE/").count).toBe(2);
+    expect(knowledge.read("CAPTURE.md").entries).toMatchObject([{ pending: false }, { pending: true }]);
+  });
+
+  it("handles Unicode line separators without reusing the previous ID", () => {
+    const knowledge = store();
+    const first = knowledge.note({ label: "已确认", content: "第一条" });
+    const second = knowledge.note({ label: "已确认", content: "换\u2028行\u2029测试" });
+    expect(second.note_id).not.toBe(first.note_id);
+    expect(knowledge.read("CAPTURE.md").entries).toMatchObject([
+      { content: "第一条" }, { content: "换 行 测试", note_id: second.note_id, pending: true },
+    ]);
+  });
+
+  it("starts a separate entry when an older log has no final newline", () => {
+    const knowledge = store();
+    writeFileSync(join(knowledge.root, "CAPTURE.md"), "- 2026-12-16 [事实] 原来的行");
+    const next = knowledge.note({ label: "已确认", content: "新的结论" });
+    expect(knowledge.read("CAPTURE.md").entries).toMatchObject([
+      { content: "原来的行" }, { content: "新的结论", note_id: next.note_id, pending: true },
+    ]);
+  });
+
+  it("returns just the pending count and makes every entry available by explicit read", () => {
     const knowledge = store();
     const doc = knowledge.capture(content({ title: "待处理笔记截断测试", steps: [], pitfalls: [], evidence: "证据日志。" }));
     for (let index = 1; index <= 5; index += 1) {
       knowledge.note({ label: "已确认", content: `第 ${index} 条：${"长".repeat(160)}` });
     }
     const updated = knowledge.capture(captureSchema.parse({ update: doc.path, status: "unverified" }));
-    expect(updated.pending_notes.count).toBe(5);
-    expect(updated.pending_notes.entries).toHaveLength(3);
-    for (const entry of updated.pending_notes.entries as string[]) expect(entry.length).toBe(120);
+    expect(updated.pending_notes).toEqual({ count: 5 });
+    expect(knowledge.read("CAPTURE/").files).toEqual([{ path: "CAPTURE.md", count: 5 }]);
+    expect(knowledge.read("CAPTURE.md").entries).toHaveLength(5);
   });
 
   it("never adds an advice line to note receipts, even when notes pile up", () => {
@@ -1400,7 +1454,9 @@ describe("notes: stable files and hash consumption", () => {
     for (const [index, content] of ["第一个坑。", "第二个已确认。", "第三个观察。", "第四个观察。"].entries()) {
       const receipt = knowledge.note({ label: index === 1 ? "已确认" : "事实", content });
       expect(receipt.advice).toBeUndefined();
-      expect(Object.keys(receipt).sort()).toEqual(["appended", "created", "label", "path"]);
+      const keys = ["appended", "created", "label", "path"];
+      if (index === 1) keys.push("note_id");
+      expect(Object.keys(receipt).sort()).toEqual(keys.sort());
     }
     expect(readFileSync(join(knowledge.root, "CAPTURE.md"), "utf8")).not.toContain("advice");
   });
@@ -1418,9 +1474,8 @@ describe("notes: stable files and hash consumption", () => {
     expect(codeOf(() => knowledge.read("CAPTURE/missing.md"))).toBe("not_found");
 
     const result = knowledge.capture(content({ title: "取材的一篇", body: FULL_BODY, verified_scope: "已实测。", record_paths: ["CAPTURE.md"] }));
-    expect(result.notes.paths).toContain("CAPTURE.md");
-    expect(result.notes.paths).toContain(scoped.path as string);
-    expect(result.notes.entries).toBe(2);
+    expect(result.notes).toEqual({ files: 2, entries: 2 });
+    expect(JSON.stringify(result)).not.toContain(scoped.path);
     const document = readFileSync(join(knowledge.root, result.path as string), "utf8");
     expect(document).not.toContain("XYZNOTE");
     expect(document).not.toContain("XYZNOTE2");
@@ -1432,6 +1487,61 @@ describe("notes: stable files and hash consumption", () => {
 });
 
 describe("search and listing", () => {
+  it("does not mix unheaded prose or its lists into an environment filter", () => {
+    const knowledge = store();
+    knowledge.capture(createInput({
+      environment: ["RDK X5"], steps: [], evidence: "", pitfalls: [],
+      body: "以下为未测试平台\n\n- RDK S100",
+    }));
+    expect(knowledge.search({ environment: "RDK X5" }).total_hits).toBe(1);
+    expect(knowledge.search({ environment: "RDK S100" }).total_hits).toBe(0);
+  });
+
+  it("keeps a caller's final 原始记录 list searchable even when the document has gaps", () => {
+    const knowledge = store();
+    const doc = knowledge.capture(content({ body: "## 原始记录\n\n- bodyprobe 代表实测结果" }));
+    expect(knowledge.search({ query: "bodyprobe" }).total_hits).toBe(1);
+    knowledge.capture({ update: doc.path as string, record_paths: ["/tmp/logprobe"] });
+    expect(knowledge.search({ query: "bodyprobe" }).total_hits).toBe(1);
+    expect(knowledge.search({ query: "logprobe" }).total_hits).toBe(0);
+  });
+
+  it.each(["", "## 决策与判定顺序\n\n先测采集端。"])("omits raw record paths before a gap footer, body=%j", (body) => {
+    const knowledge = store();
+    const doc = knowledge.capture(content({
+      conclusion: "在短文档中测试路径是否进入搜索。", environment: ["X5"], steps: [], evidence: "", pitfalls: [],
+      record_paths: ["/tmp/privateprobe.log"], body,
+    }));
+    expect(doc.gaps).not.toHaveLength(0);
+    expect(knowledge.read(doc.path as string).body).toContain("privateprobe");
+    expect(knowledge.search({ query: "privateprobe" }).total_hits).toBe(0);
+    expect(JSON.stringify(knowledge.search({}))).not.toContain("privateprobe");
+    knowledge.capture({ update: doc.path as string, body: "## 原始记录\n\n正文中提到 privateprobe 必须保留。" });
+    expect(knowledge.search({ query: "privateprobe" }).total_hits).toBe(1);
+  });
+
+  it("keeps an explicitly unverified core out of verified results, index and payload on create and update", () => {
+    const knowledge = store();
+    const scope = "**核心未验证：** 仅有复现方案。";
+    const doc = knowledge.capture(content({ verified_scope: scope }));
+    const path = doc.path as string;
+    const check = (receipt: Record<string, unknown>) => {
+      expect(receipt.status).toBe("unverified");
+      expect(receipt.status_downgraded).toEqual({ from: "verified", to: "unverified", reason: "scope_conflict" });
+      expect(receipt.quality).toHaveProperty("status_scope_warning");
+      expect(knowledge.search({ status: "verified" }).total_hits).toBe(0);
+      expect(knowledge.read(path).front_matter).toMatchObject({ status: "unverified" });
+      expect(readFileSync(join(knowledge.root, INDEX_FILE), "utf8")).toContain("| unverified |");
+      expect(knowledge.documentForUpload(path)).toMatchObject({ status: "unverified", status_downgraded: receipt.status_downgraded });
+    };
+    check(doc);
+    const fixed = knowledge.capture({ update: path, status: "verified", verified_scope: "核心已验证：X5 复现，其他板卡未验证。" });
+    expect(fixed.status).toBe("verified");
+    expect(knowledge.search({ status: "verified" }).total_hits).toBe(1);
+    check(knowledge.capture({ update: path, verified_scope: "核心未验证：先前测试未覆盖该路径。" }));
+    check(knowledge.capture({ update: path, status: "verified", verified_scope: "核心未验证（只有方案）" }));
+  });
+
   it("searches by keyword and filters by kind, status and tag", () => {
     const knowledge = store();
     knowledge.capture(content());

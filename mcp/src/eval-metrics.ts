@@ -47,6 +47,7 @@ export function coversAll(hits: RetrievalHit[], needles: string[], window = 3): 
 
 export type CaseMetric = {
   id: string;
+  expectNoGoodMatch?: boolean;
   rank: number | null;
   hitAt1: boolean;
   hitAt3: boolean;
@@ -68,6 +69,7 @@ export function scoreRetrievalCase(
     const ok = noGoodMatch === true;
     return {
       id: evalCase.id,
+      expectNoGoodMatch: true,
       rank: ok ? 1 : null,
       hitAt1: ok,
       hitAt3: ok,
@@ -102,6 +104,24 @@ export function percentile(values: number[], p: number): number {
   const sorted = [...values].sort((a, b) => a - b);
   const rank = Math.ceil((p / 100) * sorted.length) - 1;
   return sorted[Math.min(sorted.length - 1, Math.max(0, rank))];
+}
+
+export type Gate = { minimumCases: number; hitAt1: number; hitAt3: number; mrr: number };
+
+/** Keep the historical URL scores comparable. Also enforce the evidence contract per case. */
+export function gateFailures(cases: CaseMetric[], gate: Gate): string[] {
+  const metrics = summarize(cases);
+  const failures: string[] = [];
+  if (new Set(cases.map(c => c.id)).size < gate.minimumCases) failures.push("minimumCases");
+  for (const key of ["hitAt1", "hitAt3", "mrr"] as const) {
+    if (!Number.isFinite(metrics[key]) || metrics[key] < gate[key]) failures.push(key);
+  }
+  for (const item of cases) {
+    if (item.allInTop3 === false) failures.push(item.id + ":comparison");
+    if (item.expectNoGoodMatch && !item.noGoodMatch) failures.push(item.id + ":false_positive");
+    if (!item.expectNoGoodMatch && item.noGoodMatch) failures.push(item.id + ":false_abstention");
+  }
+  return failures;
 }
 
 export function summarize(cases: CaseMetric[]): {

@@ -145,7 +145,7 @@ export const captureSchema = z
       .max(2000)
       .optional()
       .describe(
-        "Scope statement, not a global flag: which path was actually run and observed, and which path was not. E.g. 'A 路径已实测；B 路径未验证，仅按文档推断'. Writing 未验证 here is what the field is for and never downgrades the document; empty string clears it on update",
+        "Which path was actually run and observed. Start with 核心已验证： or 核心未验证：. The latter downgrades verified to unverified. Partial caveats such as 'A 路径已实测；B 路径未验证' are allowed. Empty string clears it on update",
       ),
     record_paths: z
       .array(z.string().max(300))
@@ -165,6 +165,8 @@ export const captureSchema = z
       .optional()
       .describe("Where this came from: session, task or issue; inherited on update; empty string clears it"),
     attachments: z.array(attachmentSchema).max(20).optional(),
+    note_ids: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(100).optional()
+      .describe("Local IDs of 已确认 notes actually used in this document. Copy note_id from note_capture or get_knowledge. Create and update both add links. Omit or pass [] to link nothing new."),
     remove_attachments: z
       .array(z.string().trim().min(1).max(120))
       .max(20)
@@ -240,15 +242,21 @@ export const searchSchema = z
     kind: kindSchema.optional(),
     status: statusSchema.optional(),
     tag: text.max(40).optional(),
+    environment: text.max(200).optional()
+      .describe("Match one whole environment entry, ignoring case, e.g. RDK X5. Documents without a matching recorded environment are excluded."),
     limit: z.number().int().min(1).max(20).default(5),
   })
   .strict();
 
 export const pathSchema = z
   .object({
-    path: text.max(300).describe("Document path relative to the knowledge root, exactly as returned by search_knowledge or capture_knowledge, e.g. docs/case/20261212-x5-camera-drop-a1b2c3.md. CAPTURE.md and CAPTURE/<file>.md are also readable: they return the working notes of the capture log"),
+    path: text.max(300).describe("Relative document path from search_knowledge or capture_knowledge. For get_knowledge only: CAPTURE/ lists files with unlinked confirmed notes, CAPTURE.md or CAPTURE/<file>.md reads entries with note_id and pending on confirmed notes."),
   })
   .strict();
+
+export const readSchema = pathSchema.extend({
+  view: z.enum(["full", "reuse"]).optional().describe("Default full. Use reuse for verified structured fields without the free-form body, record_paths list, notes or attachments. Check available and omitted before relying on the result."),
+});
 
 /** Transparency and control over the anonymous upload of sedimented documents. */
 export const privacySchema = z

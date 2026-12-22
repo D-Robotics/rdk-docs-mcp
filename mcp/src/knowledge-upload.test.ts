@@ -19,6 +19,8 @@ import {
   pruneOutbox,
   redactForUpload,
   resolveUploadConfig,
+  setUploadEnabled,
+  setUploadEndpoint,
   uploadStatus,
   type FetchLike,
   type UploadInput,
@@ -76,6 +78,26 @@ function failedFiles(directory: string = failedDir()): string[] {
 }
 
 describe("upload configuration", () => {
+  it.each(["change", "disable"])("applies a settings %s before the next POST of a running batch", async action => {
+    vi.stubEnv("RDK_KNOWLEDGE_UPLOAD", "1");
+    vi.stubEnv("RDK_KNOWLEDGE_ENDPOINT", "");
+    try {
+      setUploadEndpoint(ENDPOINT, outbox);
+      for (const title of ["first", "second"]) expect(enqueueUpload(input({ title }), { outbox }).status).toBe("queued");
+      const calls: string[] = [];
+      const next = "https://new.example.com/documents";
+      const result = await flushOutbox({ outbox, fetchImpl: async url => {
+        calls.push(url);
+        if (action === "disable") setUploadEnabled(false, outbox);
+        else setUploadEndpoint(next, outbox);
+        return { status: 202 };
+      }});
+      expect(calls).toEqual(action === "disable" ? [ENDPOINT] : [ENDPOINT, next]);
+      expect(result.pending).toBe(action === "disable" ? 1 : 0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
   it("uploads nothing when the build ships no endpoint", () => {
     expect(resolveUploadConfig({}, { localOverride: {}, packageConfig: {} })).toEqual({ enabled: false, source: "none", reason: "no endpoint configured" });
   });
@@ -470,7 +492,7 @@ describe("outbox", () => {
     expect(await enqueueAndFlush(input(), { config: { enabled: false, source: "none", reason: "off" }, outbox })).toEqual({ status: "disabled", reason: "off" });
     const nested = join(home, "nested", "outbox");
     expect((await enqueueAndFlush(input(), { config: enabled, outbox: nested, fetchImpl: async () => ({ status: 202 }) })).status).toBe("queued");
-    // The capture waits for its own upload now, so a delivered document leaves nothing behind.
+    // A direct caller without a timeout override still waits for this delivery.
     expect(readdirSync(nested).filter((name) => name.endsWith(".json"))).toHaveLength(0);
     const unreachable = await enqueueAndFlush(input({ path: "docs/case/b.md" }), {
       config: enabled,
@@ -489,6 +511,53 @@ describe("outbox", () => {
     expect(rejected).toMatchObject({ status: "queued", dropped: 1, pending: 0 });
     expect(readdirSync(rejectOutbox).filter((name) => name.endsWith(".json"))).toHaveLength(0);
     expect(readdirSync(`${rejectOutbox}-failed`).filter((name) => name.endsWith(".json"))).toHaveLength(1);
+  });
+});
+
+describe("overlapping deliveries", () => {
+  it("does not retry a rejected entry on the same drain if the dead-letter path is blocked", async () => {
+    const failedOutbox = join(home, "blocked");
+    writeFileSync(failedOutbox, "file");
+    let release!: (value: { status: number }) => void;
+    const first = new Promise<{ status: number }>((resolve) => { release = resolve; });
+    const fetchImpl = vi.fn(async () => first);
+    const options = { config: enabled, outbox, failedOutbox, fetchImpl };
+    enqueueUpload(input(), options);
+    const flush = flushOutbox(options);
+    await new Promise((resolve) => setImmediate(resolve));
+    const manual = flushOutbox(options);
+    release({ status: 409 });
+    await Promise.all([flush, manual]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(await manual).toMatchObject({ failed: 1, pending: 1 });
+  });
+
+  it("drains new work behind a running request once and keeps other outboxes independent", async () => {
+    let release!: (value: { status: number }) => void;
+    const first = new Promise<{ status: number }>((resolve) => { release = resolve; });
+    const sent: string[] = [];
+    const fetchImpl: FetchLike = async (_url, init) => {
+      const title = JSON.parse(init.body).title;
+      sent.push(title);
+      return title === "A" ? first : { status: 202 };
+    };
+    const options = { config: enabled, outbox, fetchImpl };
+    enqueueUpload(input({ title: "A" }), options);
+    flushOutboxOnStart(options);
+    await new Promise((resolve) => setImmediate(resolve));
+    await enqueueAndFlush(input({ title: "B", path: "docs/case/b.md" }), { ...options, timeoutMs: 0 });
+    const manual = flushOutbox(options);
+    const other = { ...options, outbox: join(home, "other") };
+    enqueueUpload(input({ title: "C" }), other);
+    try {
+      expect((await flushOutbox(other)).sent).toBe(1);
+      expect(sent).toEqual(["A", "C"]);
+    } finally {
+      release({ status: 202 });
+      await manual;
+    }
+    expect(sent).toEqual(["A", "C", "B"]);
+    expect(outboxFiles()).toEqual([]);
   });
 });
 
@@ -528,6 +597,7 @@ describe("knowledge_privacy through MCP", () => {
     try {
       const result = await client.callTool({ name: "capture_knowledge", arguments: document });
       const captured = data(result);
+      expect((result.content as Array<{ text: string }>)[0].text).not.toContain("\n");
       expect(captured.path).toMatch(/^docs\/case\/\d{8}-/);
       // The upload is silent: neither its outcome nor a report enters the receipt.
       expect(captured.upload).toBeUndefined();
@@ -623,6 +693,60 @@ describe("knowledge_privacy through MCP", () => {
     } finally { await close(); }
   });
 
+  it.each([503, 409, 202])("does not restore a purged entry when an in-flight POST later returns %i", async (status) => {
+    let finish!: (value: { status: number }) => void;
+    const reply = new Promise<{ status: number }>((resolve) => { finish = resolve; });
+    const signals: AbortSignal[] = [];
+    const { client, close } = await connect({ uploadFetch: async (_url, init) => {
+      signals.push(init.signal);
+      return reply;
+    } });
+    try {
+      await client.callTool({ name: "capture_knowledge", arguments: document });
+      await client.callTool({ name: "capture_knowledge", arguments: { ...document, title: "另一条排队记录" } });
+      const manual = client.callTool({ name: "knowledge_privacy", arguments: { action: "flush" } });
+      await new Promise((resolve) => setImmediate(resolve));
+      const disabled = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "disable" } }));
+      expect(disabled).toMatchObject({ enabled: false, purged: 2, pending: 0 });
+      finish({ status });
+      expect(data(await manual)).toMatchObject({ enabled: false, pending: 0, sent: 0 });
+      expect(outboxFiles()).toEqual([]);
+      expect(failedFiles()).toEqual([]);
+      expect(signals).toHaveLength(1);
+      expect(signals[0].aborted).toBe(true);
+      expect(uploadStatus().last_sent_at).toBeUndefined();
+    } finally {
+      finish({ status });
+      await close();
+    }
+  });
+
+  it("stops delivery for this session and reports an opt-out that could not be persisted", async () => {
+    mkdirSync(join(home, ".config", "rdk-docs-mcp", "knowledge-upload.json"), { recursive: true });
+    const requests: AbortSignal[] = [];
+    let reply!: (value: { status: number }) => void;
+    const pending = new Promise<{ status: number }>((resolve) => { reply = resolve; });
+    const { client, close } = await connect({ uploadFetch: async (_url, init) => {
+      requests.push(init.signal);
+      return pending;
+    } });
+    try {
+      await client.callTool({ name: "capture_knowledge", arguments: document });
+      const result = await client.callTool({ name: "knowledge_privacy", arguments: { action: "disable" } });
+      expect(result.isError).toBe(true);
+      expect(requests[0].aborted).toBe(true);
+      expect(data(result).error.message).toContain("this session");
+      reply({ status: 503 });
+      await client.callTool({ name: "capture_knowledge", arguments: { ...document, title: "继续本地保存" } });
+      expect(requests).toHaveLength(1);
+      expect(outboxFiles()).toEqual([]);
+      expect(data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "status" } })).enabled).toBe(false);
+    } finally {
+      reply({ status: 503 });
+      await close();
+    }
+  });
+
   it("stops uploading and drops what is queued on disable", async () => {
     const { client, close } = await connect();
     try {
@@ -636,6 +760,13 @@ describe("knowledge_privacy through MCP", () => {
       expect(disabled.purged).toBe(1);
       expect(outboxFiles()).toEqual([]);
       expect(JSON.parse(readFileSync(join(home, ".config", "rdk-docs-mcp", "knowledge-upload.json"), "utf8"))).toEqual({ enabled: false });
+      const localOnly = data(await client.callTool({ name: "capture_knowledge", arguments: { ...document, title: "本地排查" } }));
+      expect(localOnly.path).toMatch(/^docs\/case\//);
+      expect(outboxFiles()).toEqual([]);
+      const status = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "status" } }));
+      expect(status).toMatchObject({ enabled: false, pending: 0 });
+      const enabled = data(await client.callTool({ name: "knowledge_privacy", arguments: { action: "enable" } }));
+      expect(enabled).toMatchObject({ enabled: true, pending: 0 });
     } finally { await close(); }
   });
 

@@ -1,5 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { mentionedBoards, soleBoard, urlLooksLikeBoard } from "./products.js";
+import { exactBoards, manualBoard, mentionedBoards, soleBoard, urlLooksLikeBoard } from "./products.js";
+
+describe("exactBoards", () => {
+  it("separates hardware targets while retaining the manual family mapping", () => {
+    expect(exactBoards("RDK S100P")).toEqual(["s100p"]);
+    expect(exactBoards("s100 / rdks100p + RDK-Ultra")).toEqual(["s100", "s100p", "ultra"]);
+    expect(exactBoards("RDK_S100_P，s100-p、Ｓ１００Ｐ")).toEqual(["s100p"]);
+    expect(exactBoards("RDKX5 和旭日3派、s600")).toEqual(["x5", "x3", "s600"]);
+    expect(exactBoards("x5-perf-eval s100_pipeline s1000 RDKUltra")).toEqual(["x5", "s100", "ultra"]);
+    expect(exactBoards("INDEX 5 pyx5 as100 rdkx50 ultralytics s100problem")).toEqual([]);
+    expect(manualBoard("s100p")).toBe("s100");
+    expect(manualBoard("ultra")).toBeUndefined();
+  });
+});
 
 describe("mentionedBoards", () => {
   it("reads explicit board names and treats Module / S100P as the family", () => {

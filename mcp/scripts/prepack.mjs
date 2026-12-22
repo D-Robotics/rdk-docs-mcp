@@ -3,6 +3,12 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const revision = join(root, "dist", "source-revision.txt");
+if (process.env.GITHUB_ACTIONS === "true" && /^[a-f0-9]{40}$/.test(process.env.GITHUB_SHA ?? "")) {
+  await writeFile(revision, process.env.GITHUB_SHA + "\n");
+} else {
+  await rm(revision, { force: true });
+}
 // Run from any cwd. The package directory is the only generated destination.
 await rm(join(root, "skills"), { recursive: true, force: true });
 await mkdir(join(root, "skills"), { recursive: true });

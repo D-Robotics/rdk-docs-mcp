@@ -103,8 +103,14 @@ function snapshotWith(skills: SkillRecord[]): SkillCatalogSnapshot {
   return { schema: 1, revision: SHA, fetched_at: FETCHED_AT, skills, packs: PACKS };
 }
 
+const EMPTY_MARKETPLACE = JSON.stringify({ success: true, data: { items: [], total: 0, page: 1, pageSize: 100, totalPages: 0 } });
+
 function depsWith(snapshot: SkillCatalogSnapshot, warnings: string[] = []): SkillServiceDeps {
-  return { loadCatalog: async () => ({ snapshot, warnings, from_cache: false }) };
+  return {
+    loadCatalog: async () => ({ snapshot, warnings, from_cache: false }),
+    marketplaceHttp: async () => EMPTY_MARKETPLACE,
+    now: () => Date.parse(FETCHED_AT),
+  };
 }
 
 const deps = depsWith(snapshotWith(SKILLS));

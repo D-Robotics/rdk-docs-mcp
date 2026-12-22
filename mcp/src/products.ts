@@ -1,17 +1,12 @@
-export type BoardId = "x3" | "x5" | "s100" | "s600";
+export const EXACT_BOARDS = ["x3", "x5", "s100", "s100p", "s600", "ultra"] as const;
+export type ExactBoard = typeof EXACT_BOARDS[number];
+export type BoardId = Exclude<ExactBoard, "s100p" | "ultra">;
 
-const RULES: Array<{ id: BoardId; re: RegExp }> = [
-  { id: "x5", re: /rdk[\s_-]*x[\s_-]*5|\bx5\b/i },
-  { id: "x3", re: /rdk\s*x\s*3|\bx3\b|旭日\s*x3/i },
-  { id: "s600", re: /\bs600\b/i },
-  { id: "s100", re: /\bs100p?\b|\bs100\s*p\b/i },
-];
-
-/**
- * Board tokens already recognized above, longest first.
- * Glued names are split with this list instead of a separate regex per board.
- */
-const BOARD_TOKENS = ["s100p", "s100", "s600", "x5", "x3"];
+/** Only official manual routing groups variants. Never use family scope for artifacts or measured cases. */
+export function manualBoard(board: ExactBoard): BoardId | undefined {
+  if (board === "ultra") return undefined;
+  return board === "s100p" ? "s100" : board;
+}
 
 function rollback(part: string): boolean {
   return (process.env.RDK_ABLATE ?? "")
@@ -25,39 +20,39 @@ function loose(value: string): string {
   return value.replace(/[_./#+-]+/g, " ");
 }
 
-/** List punctuation separates names: `x5、s100` is two boards. */
-function separateLists(value: string): string {
-  return value.replace(/[\u3001\uFF0C,;；]+/g, " ");
+// Match discrete identifiers in names, paths and prose. Keep S100P whole when
+// the suffix is separated by space, dash or underscore.
+const BOARD_PATTERN = /(?<![a-z0-9])(?:rdk[\s_-]*)?(x3m?|x5|s100(?:[\s_-]*p)?|s600|ultra)(?![a-z0-9])/gi;
+const SPACED_PATTERN = /(?<![a-z0-9])(?:rdk[\s_-]+)?(x3|x5|s100(?:[\s_-]*p)?|s600|ultra)(?![a-z0-9])/gi;
+
+function parseBoards(text: string, found?: Set<ExactBoard>): string {
+  const spaced = rollback("board_glued");
+  let value = text.normalize("NFKC").replace(/\brdk[\s_-]+x[\s_-]+([35])\b/gi, "RDK X$1");
+  if (!spaced) value = value.replace(/旭日\s*x?\s*3(?!\d)/gi, " x3");
+  return value.replace(spaced ? SPACED_PATTERN : BOARD_PATTERN, (_, token: string) => {
+    const id = token.toLowerCase().replace(/[\s_-]/g, "").replace(/^x3m$/, "x3");
+    found?.add(id as ExactBoard);
+    return " ";
+  });
 }
 
-/**
- * Insert the boundaries the existing rules already understand.
- * `RDKS100` / `RDKX5` / `x3m` become spaced forms. No extra per-board pattern.
- * `RDK_ABLATE=board_glued` restores recognition of spaced names only.
- */
-function unglue(value: string): string {
-  let text = value.replace(/旭日\s*x?\s*(?=\d)/gi, "旭日 x");
-  for (const token of BOARD_TOKENS) {
-    const id = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    text = text.replace(new RegExp(`rdk(?=${id}(?![0-9a-z]))`, "gi"), "rdk ");
-    text = text.replace(new RegExp(`\\b${id}(?=[a-z]{1,2}\\b)`, "gi"), `${token} `);
-  }
-  return text;
+export function exactBoards(text: string): ExactBoard[] {
+  const found = new Set<ExactBoard>();
+  parseBoards(text, found);
+  return [...found];
 }
 
-function boardText(value: string): string {
-  const separated = separateLists(value);
-  return rollback("board_glued") ? loose(separated) : unglue(loose(separated));
+export function withoutBoards(text: string): string {
+  return parseBoards(text).replace(/(?:^|\s)[_-]+|[_-]+(?=\s|$)/g, " ").trim();
+}
+
+/** The LLM manual's legacy ID is shared across variants. It cannot identify a target machine. */
+export function exactManualScope(manual?: string): string | undefined {
+  return /^(?:oe-llm-s100|s100-llm)$/i.test(manual?.trim() ?? "") ? undefined : manual;
 }
 
 export function mentionedBoards(query: string): BoardId[] {
-  const found = new Set<BoardId>();
-  const hay = boardText(query);
-  const raw = rollback("board_glued") ? separateLists(query) : unglue(separateLists(query));
-  for (const rule of RULES) {
-    if (rule.re.test(raw) || rule.re.test(hay)) found.add(rule.id);
-  }
-  return [...found];
+  return [...new Set(exactBoards(query).map(manualBoard).filter(board => board !== undefined))];
 }
 
 export function soleBoard(query: string): BoardId | undefined {

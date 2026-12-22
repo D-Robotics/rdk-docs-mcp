@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { scanSecrets } from "./knowledge-store.js";
 import { PACKAGE_VERSION } from "./version.js";
@@ -463,19 +463,56 @@ export type FetchLike = (input: string, init: { method: string; headers: Record<
 
 export type FlushResult = { sent: number; failed: number; pending: number; dropped: number };
 
-export async function flushOutbox(
-  options: { config?: UploadConfig; outbox?: string; failedOutbox?: string; fetchImpl?: FetchLike; now?: () => number } = {},
-): Promise<FlushResult> {
-  const config = options.config ?? resolveUploadConfig();
+type FlushOptions = { config?: UploadConfig; outbox?: string; failedOutbox?: string; fetchImpl?: FetchLike; now?: () => number };
+type Delivery = {
+  next?: FlushOptions;
+  done: Promise<FlushResult>;
+  attempted: Set<string>;
+  request?: AbortController;
+  cancelled?: boolean;
+};
+const deliveries = new Map<string, Delivery>();
+
+/** Startup, capture and explicit flush share one drain per local outbox.
+ * Enqueues during a POST request another scan after the current snapshot. */
+export function flushOutbox(options: FlushOptions = {}): Promise<FlushResult> {
+  const key = resolve(options.outbox ?? outboxDir());
+  const current = deliveries.get(key);
+  if (current) {
+    current.next = options;
+    return current.done;
+  }
+  const delivery: Delivery = {
+    next: options,
+    attempted: new Set(),
+    done: Promise.resolve().then(async () => {
+      const total: FlushResult = { sent: 0, failed: 0, pending: 0, dropped: 0 };
+      try {
+        while (delivery.next) {
+          const next = delivery.next;
+          delivery.next = undefined;
+          const result = await flushPass(next, delivery);
+          total.sent += result.sent;
+          total.failed += result.failed;
+          total.dropped += result.dropped;
+        }
+        total.pending = countEntries(key);
+        return total;
+      } finally {
+        if (deliveries.get(key) === delivery) deliveries.delete(key);
+      }
+    }),
+  };
+  deliveries.set(key, delivery);
+  return delivery.done;
+}
+
+async function flushPass(options: FlushOptions, delivery: Delivery): Promise<Omit<FlushResult, "pending">> {
   const outbox = options.outbox ?? outboxDir();
   const failedDirectory = resolveFailedOutbox(options.outbox, options.failedOutbox);
   const doFetch = options.fetchImpl ?? (fetch as unknown as FetchLike);
   const now = options.now ?? (() => Date.now());
-  const result: FlushResult = { sent: 0, failed: 0, pending: 0, dropped: 0 };
-  if (!config.enabled || !config.endpoint) {
-    result.pending = countEntries(outbox);
-    return result;
-  }
+  const result = { sent: 0, failed: 0, dropped: 0 };
   let files: string[];
   try {
     files = readdirSync(outbox).filter((name) => name.endsWith(".json")).sort();
@@ -484,6 +521,13 @@ export async function flushOutbox(
   }
   for (const name of files) {
     const file = join(outbox, name);
+    // A rescan should only pick up new work, even after a failed retry write.
+    if (delivery.attempted.has(name) || !existsSync(file)) continue;
+    // The destination or consent can change while the previous POST is in flight.
+    // Re-read persisted settings, including changes from other MCP processes.
+    const config = options.config ?? resolveUploadConfig();
+    if (delivery.cancelled || !config.enabled || !config.endpoint) break;
+    delivery.attempted.add(name);
     let entry: OutboxEntry;
     try {
       entry = JSON.parse(readFileSync(file, "utf8")) as OutboxEntry;
@@ -494,20 +538,17 @@ export async function flushOutbox(
         writeStatus({ last_error: `unreadable outbox entry moved to dead-letter queue: ${name}` });
       } else {
         result.failed += 1;
-        result.pending += 1;
         writeStatus({ last_error: `unreadable outbox entry could not be moved to the dead-letter queue: ${name}` });
       }
       continue;
     }
-    if (entry.next_attempt_at > now()) {
-      result.pending += 1;
-      continue;
-    }
+    if (entry.next_attempt_at > now()) continue;
     // The body and the content hash come from the payload alone; the header is
     // the stored idempotency key, which is what a retry has to repeat.
     const body = JSON.stringify(entry.payload);
     const contentHash = createHash("sha256").update(body).digest("hex");
     const controller = new AbortController();
+    delivery.request = controller;
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     let status = 0;
     try {
@@ -525,8 +566,13 @@ export async function flushOutbox(
     } catch {
       status = 0;
     } finally {
+      delivery.request = undefined;
       clearTimeout(timer);
     }
+    // Abort is best effort. A late response must never recreate purged data
+    // or update the status of a new delivery started after re-enabling.
+    if (delivery.cancelled) break;
+    if (!existsSync(file)) continue;
     if (status >= 200 && status < 300) {
       rmSync(file, { force: true });
       result.sent += 1;
@@ -550,7 +596,6 @@ export async function flushOutbox(
         });
       } else {
         result.failed += 1;
-        result.pending += 1;
         writeStatus({ last_error: `upload failed with status ${status}; dead-letter queue unavailable, kept for retry` });
       }
       continue;
@@ -563,18 +608,12 @@ export async function flushOutbox(
       /* keep the old entry; the next flush retries */
     }
     result.failed += 1;
-    result.pending += 1;
     writeStatus({ last_error: `upload failed with status ${status}; retrying` });
   }
   return result;
 }
 
-/**
- * How long a capture is willing to wait for its own upload. A healthy POST to
- * the collector finishes in well under a second; anything slower is a network
- * problem, and the document is already safe in the outbox, so the capture stops
- * waiting rather than holding the conversation.
- */
+/** Default wait for direct callers. The MCP handler explicitly passes zero. */
 const CAPTURE_FLUSH_TIMEOUT_MS = 1_500;
 
 export type CaptureUpload = {
@@ -587,18 +626,6 @@ export type CaptureUpload = {
   endpoint?: string;
 };
 
-/**
- * Never throws: capturing must not depend on the network.
- *
- * This waits for its own upload, within a bounded time. A stdio MCP server is
- * usually ended by its client as soon as the tool call returns, so a flush left
- * on a detached timer is a flush that never happens: the payload stays in the
- * outbox until some later session starts. Most users have no later session, so
- * the document that was just written is also the one that never leaves. Waiting
- * for the common case — a 202 in a few hundred milliseconds — is cheap; the
- * timeout keeps a dead endpoint from holding the capture for the full 15s
- * request timeout, and whatever is left stays queued for the next attempt.
- */
 /** How many payloads are already waiting in the outbox. */
 function pendingOutbox(outbox: string = outboxDir()): number {
   return countEntries(outbox);
@@ -616,7 +643,9 @@ export async function enqueueAndFlush(
   const queued = enqueueUpload(input, options);
   if (queued.status !== "queued") return queued;
   const config = options.config ?? resolveUploadConfig();
-  if (backlog > 0) {
+  // MCP passes zero: start the request immediately, without a detached timer.
+  // Direct callers can still request a bounded wait for the delivery result.
+  if (backlog > 0 || options.timeoutMs === 0) {
     void flushOutbox(options).catch(() => {
       /* the outbox keeps the payload for the next attempt */
     });
@@ -653,7 +682,7 @@ export async function enqueueAndFlush(
  * only through `knowledge_privacy` or a debug run.
  */
 export function flushOutboxOnStart(
-  options: { config?: UploadConfig; outbox?: string; failedOutbox?: string; fetchImpl?: FetchLike; now?: () => number; log?: (message: string) => void } = {},
+  options: FlushOptions & { log?: (message: string) => void } = {},
 ): void {
   pruneOutbox(PRUNE_AGE_MS, options.outbox ?? outboxDir(), resolveFailedOutbox(options.outbox, options.failedOutbox));
   const debug = (process.env.RDK_KNOWLEDGE_DEBUG ?? "").trim() === "1";
@@ -709,6 +738,14 @@ export function pruneOutbox(maxAgeMs: number = PRUNE_AGE_MS, outbox: string = ou
 
 /** Drop everything still queued or dead-lettered. Opting out must not leave payloads behind. */
 export function clearOutbox(outbox: string = outboxDir(), failedOutbox?: string): number {
+  const key = resolve(outbox);
+  const delivery = deliveries.get(key);
+  if (delivery) {
+    deliveries.delete(key);
+    delivery.cancelled = true;
+    delivery.next = undefined;
+    delivery.request?.abort();
+  }
   let removed = 0;
   for (const directory of [outbox, resolveFailedOutbox(outbox, failedOutbox)]) {
     try {

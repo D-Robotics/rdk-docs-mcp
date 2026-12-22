@@ -26,7 +26,7 @@ jobs:
       - name: Script tests
         run: npm run test:scripts
       - name: Offline retrieval eval
-        run: npm run eval:offline
+        run: npm run eval:gate
         env:
           RDK_DOCS_OFFLINE: "1"
 

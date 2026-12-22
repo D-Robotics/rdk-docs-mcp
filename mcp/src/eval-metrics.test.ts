@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { rankOf, scoreRetrievalCase, summarize } from "./eval-metrics.js";
+import { rankOf, scoreRetrievalCase, summarize, gateFailures } from "./eval-metrics.js";
 
 describe("retrieval metrics", () => {
   const hits = [
@@ -11,6 +11,17 @@ describe("retrieval metrics", () => {
   it("ranks the first URL that contains any expected fragment", () => {
     expect(rankOf(hits, ["rdk_x5"])).toBe(2);
     expect(rankOf(hits, ["missing"])).toBeNull();
+  });
+
+  it("blocks incomplete, misleading or regressed suites", () => {
+    const good = scoreRetrievalCase({ id:"both",query:"X5 X3",expectUrlIncludes:["rdk_x5"],expectAllInTop3:["rdk_x3","rdk_x5"] }, hits.slice(1), false, 1);
+    const gate = { minimumCases:1, hitAt1:1, hitAt3:1, mrr:1 };
+    expect(gateFailures([good],gate)).toEqual([]);
+    expect(gateFailures([],gate)).toContain("minimumCases");
+    expect(gateFailures([{...good,allInTop3:false}],gate)).toContain("both:comparison");
+    expect(gateFailures([{...good,hitAt1:false}],gate)).toContain("hitAt1");
+    expect(gateFailures([{...good,noGoodMatch:true}],gate)).toContain("both:false_abstention");
+    expect(gateFailures([{...good,expectNoGoodMatch:true}],gate)).toContain("both:false_positive");
   });
 
   it("counts a no-good-match signal as a hit and a silent miss as a failure", () => {

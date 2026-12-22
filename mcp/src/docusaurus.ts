@@ -26,6 +26,13 @@ function dehashedUrl(url: string): string {
   return hash === -1 ? url : url.slice(0, hash);
 }
 
+/** Some crawled TROS entries contain only the site's 404 and its navigation. */
+export function withoutMissingPages(docs: IndexedDoc[]): IndexedDoc[] {
+  const absent = new Set(docs.filter(doc => doc.kind === "page" && doc.title === "找不到页面")
+    .map(doc => dehashedUrl(doc.url)));
+  return absent.size ? docs.filter(doc => !absent.has(dehashedUrl(doc.url))) : docs;
+}
+
 export function titleFromDoc(item: { t?: string; s?: string; b?: string[]; u: string }): string {
   const titled = (item.s || item.t || "").trim();
   if (titled) return titled;
@@ -119,7 +126,7 @@ export function compactDocusaurusIndex(raw: unknown, manualId: string): IndexedD
     if (filled) doc.snippet = filled;
   }
 
-  return docs;
+  return withoutMissingPages(docs);
 }
 
 export function pagesFromDocusaurusIndex(raw: unknown, manualId: string): IndexedDoc[] {

@@ -6,12 +6,14 @@ export const COMPACT_SNIPPET_CHARS = 200;
 export const COMPACT_RESULT_CHARS = 2_000;
 
 const COMPACT_GUIDANCE =
-  "Open at most 1–2 pages with get_page, using each hit's url and anchor. If the snippets do not answer, reformulate the query.";
+  "Check 1–2 pages with get_page(url, anchor as section). Reformulate if needed.";
 
 export type CompactSearchInput = {
   hits: SearchHit[];
   ambiguousBoard: boolean;
   noGoodMatch: boolean;
+  matchQuality?: "good" | "weak" | "none";
+  confidence?: number;
   warnings: string[];
 };
 
@@ -20,13 +22,11 @@ export type CompactHit = {
   url: string;
   anchor?: string;
   snippet: string;
+  matchedVia?: "alias";
 };
 
-export type CompactSearch = {
+export type CompactSearch = Omit<CompactSearchInput, "hits"> & {
   hits: CompactHit[];
-  ambiguousBoard: boolean;
-  noGoodMatch: boolean;
-  warnings: string[];
   guidance: string;
 };
 
@@ -46,6 +46,14 @@ function clipSnippet(snippet: string, max: number): string {
   return `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
+/** Keep actionable scope warnings. Per-manual diagnostics remain available in verbose search. */
+export function compactWarnings(warnings: string[]): string[] {
+  const other = warnings.filter(w => !/^Live index for .+ failed; used the packaged snapshot/.test(w));
+  const count = warnings.length - other.length;
+  if (count < 2) return warnings;
+  return [...other, `${count} manuals used a packaged snapshot. Use verbose=true in search_docs for details.`];
+}
+
 function build(result: CompactSearchInput, snippetChars: number): CompactSearch {
   return {
     hits: result.hits.map((hit) => {
@@ -54,13 +62,19 @@ function build(result: CompactSearchInput, snippetChars: number): CompactSearch 
         title: hit.title,
         url: hit.url.split("#")[0] ?? hit.url,
         ...(anchor ? { anchor } : {}),
+        ...(hit.matchedVia ? { matchedVia: hit.matchedVia } : {}),
         snippet: clipSnippet(hit.snippet, snippetChars),
       };
     }),
     ambiguousBoard: result.ambiguousBoard,
     noGoodMatch: result.noGoodMatch,
-    warnings: result.warnings,
-    guidance: COMPACT_GUIDANCE,
+    matchQuality: result.matchQuality,
+    // A curated starting page lacks a lexical score. Don't show a spurious zero.
+    ...(result.hits[0]?.confidence !== undefined ? { confidence: result.confidence } : {}),
+    warnings: compactWarnings(result.warnings),
+    guidance: result.noGoodMatch ? "No reliable match. Reformulate and verify the exact identifier."
+      : result.matchQuality === "weak" ? "Weak match. Verify details in get_page or narrow the query."
+        : COMPACT_GUIDANCE,
   };
 }
 

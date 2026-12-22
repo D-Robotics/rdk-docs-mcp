@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { fetchText } from "./http.js";
 import { getPage, searchDocs } from "./service.js";
 import {
+  gateFailures,
   scoreRetrievalCase,
   summarize,
   type CaseMetric,
@@ -13,6 +14,11 @@ import {
 } from "./eval-metrics.js";
 
 type Suite = { search: RetrievalCase[]; pages: PageCheck[] };
+
+const gates = {
+  retrieval: { minimumCases: 60, hitAt1: 0.9, hitAt3: 0.95, mrr: 0.93 },
+  paraphrase: { minimumCases: 40, hitAt1: 0.85, hitAt3: 0.95, mrr: 0.9 },
+};
 
 type PageMetric = {
   id: string;
@@ -54,8 +60,13 @@ async function main() {
   if (offline) process.env.RDK_DOCS_OFFLINE = "1";
 
   const here = dirname(fileURLToPath(import.meta.url));
-  const suitePath = arg("--cases") ?? join(here, "..", "eval", "retrieval-cases.json");
-  const outPath = arg("--out") ?? join(here, "..", "eval", "retrieval-report.json");
+  const gate = arg("--gate");
+  if (process.argv.includes("--gate") && (!offline || (gate !== "retrieval" && gate !== "paraphrase") || arg("--cases"))) {
+    throw new Error("Use --offline --gate retrieval|paraphrase with the original suite.");
+  }
+  const suiteName = gate === "paraphrase" ? "paraphrase" : "retrieval";
+  const suitePath = arg("--cases") ?? join(here, "..", "eval", suiteName + "-cases.json");
+  const outPath = arg("--out") ?? join(here, "..", "eval", suiteName + "-report.json");
   const suite = JSON.parse(readFileSync(suitePath, "utf8")) as Suite;
   const searchCases = offline
     ? suite.search.filter((item) => item.source !== "forum" && item.manual !== "forum")
@@ -150,6 +161,10 @@ async function main() {
 
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`);
+  if (gate) {
+    const failures = gateFailures(searchMetrics, gates[suiteName]);
+    if (failures.length) throw new Error(`${gate} gate failed: ${failures.join(", ")}. See ${outPath}`);
+  }
   process.stdout.write(
     `hit@1 ${report.search.hitAt1}  hit@3 ${report.search.hitAt3}  MRR ${report.search.mrr}  ` +
       `pages ${pagePasses}/${pageMetrics.length}  cold ${cold.ms}ms warm ${warm.ms}ms scoped ${scoped.ms}ms p95 ${Math.round(search.p95Ms)}ms forum ${forum.ms}ms\n` +

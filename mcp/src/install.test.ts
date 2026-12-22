@@ -307,6 +307,24 @@ it.each([
 });
 
 describe("refreshInstalledSkills", () => {
+  it("limits a Codex-only local rollout to installed Codex and shared copies", () => {
+    const root = home();
+    const installed = [".agents", ".codex", ".cursor", ".claude"].map(client =>
+      join(root, client, "skills", "rdk-docs", "SKILL.md"));
+    for (const file of installed) {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, "original");
+    }
+    vi.stubEnv("RDK_DOCS_SKILL_REFRESH", "codex");
+    try {
+      expect(refreshInstalledSkills({ home: root, skillSource: "local" })).toEqual(installed.slice(0, 2));
+      expect(installed.map(file => readFileSync(file, "utf8"))).toEqual(["local", "local", "original", "original"]);
+      expect(installed.map(file => existsSync(file + ".bak"))).toEqual([true, true, false, false]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("overwrites an already installed Skill and leaves clients without one alone", () => {
     const root = home();
     mkdirSync(join(root, ".cursor", "skills", "rdk-docs"), { recursive: true });

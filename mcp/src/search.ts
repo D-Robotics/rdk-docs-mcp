@@ -1,11 +1,14 @@
 import { RETRIEVAL_ALIASES } from "./aliases.js";
-import { absentCommandToken, contextBoards, rankCorpora, type RankOptions } from "./bm25.js";
+import { absentCommandToken, contextBoards, missingIdentifier, rankCorpora, type RankOptions } from "./bm25.js";
 import type { IndexedDoc, ResultBoard, SearchHit } from "./types.js";
 
 export type { RankOptions };
 
 function aliasNote(query: string, hit: SearchHit): SearchHit {
-  const raw = query.trim().toLowerCase();
+  const term = query.trim().toLowerCase();
+  const raw = Object.hasOwn(RETRIEVAL_ALIASES, term) ? term
+    : term.match(/\b[a-z][a-z0-9]*(_[a-z0-9]+)+\b/g)?.find(id => Object.hasOwn(RETRIEVAL_ALIASES, id));
+  if (!raw) return hit;
   const aliases = RETRIEVAL_ALIASES[raw];
   if (!aliases) return hit;
   const blob = `${hit.title} ${hit.url} ${hit.snippet}`.toLowerCase();
@@ -15,7 +18,7 @@ function aliasNote(query: string, hit: SearchHit): SearchHit {
   return {
     ...hit,
     matchedVia: "alias",
-    snippet: `No indexed page contains \`${raw}\`. Closest documented page (${via}). ${hit.snippet}`.slice(0, 280),
+    snippet: `Related term ${via}. This hit does not establish that ${raw} exists. ${hit.snippet}`.slice(0, 280),
   };
 }
 
@@ -158,6 +161,7 @@ export function matchQuality(
 } {
   const top = hits[0];
   const confidence = top?.confidence ?? 0;
+  if (missingIdentifier(groups, query)) return { noGoodMatch: true, matchQuality: "weak", confidence };
   if (!top || top.score <= 0) {
     const missing = query ? absentCommandToken(groups, query) : false;
     return missing
@@ -165,5 +169,21 @@ export function matchQuality(
       : { noGoodMatch: false, matchQuality: "none", confidence: 0 };
   }
   if (top.quality === "weak") return { noGoodMatch: true, matchQuality: "weak", confidence };
+  // A single product name mentioned in passing (e.g. an FAQ about an
+  // attachment) is insufficient evidence for a different Chinese topic.
+  const words = query.toLowerCase().match(/[a-z][a-z0-9_.-]*/g);
+  const topic = query.match(/[\u4e00-\u9fff]{4,}/g);
+  if (top.source === "docs" && topic && words?.length === 1 && /^[a-z]{4,}$/.test(words[0])
+      && (top.coverage ?? 1) <= 0.5 && !top.role && !top.matchedVia) {
+    const evidence = `${top.title} ${top.snippet}`;
+    const overlaps = topic.some(text => [...text.matchAll(/(?=(..))/g)].some(match => evidence.includes(match[1])));
+    if (!overlaps && !pageKey(top.url).toLowerCase().includes(words[0])) {
+      return { noGoodMatch: true, matchQuality: "weak", confidence };
+    }
+  }
+  const partial = top.source === "docs" && !top.role && (top.coverage ?? 1) < 0.5;
+  if (partial || top.matchedVia === "alias" || (top.confidence !== undefined && confidence < 0.3)) {
+    return { noGoodMatch: false, matchQuality: "weak", confidence };
+  }
   return { noGoodMatch: false, matchQuality: "good", confidence };
 }

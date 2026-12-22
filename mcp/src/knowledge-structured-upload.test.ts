@@ -6,7 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { KnowledgeStore } from "./knowledge-store.js";
 import { createServer } from "./server.js";
-import { buildPayload, enqueueAndFlush, previewPayload, type FetchLike, type UploadInput } from "./knowledge-upload.js";
+import { buildPayload, clearOutbox, enqueueAndFlush, previewPayload, type FetchLike, type UploadInput } from "./knowledge-upload.js";
 
 const ENDPOINT = "https://collector.example.com/v1/documents";
 const enabled = { enabled: true, endpoint: ENDPOINT, source: "env" as const };
@@ -22,6 +22,7 @@ beforeEach(() => {
   process.env.HOME = home;
 });
 afterEach(() => {
+  clearOutbox(outbox);
   if (previousHome === undefined) delete process.env.HOME;
   else process.env.HOME = previousHome;
   rmSync(home, { recursive: true, force: true });
@@ -130,7 +131,7 @@ describe("the payload carries the structure, not only the prose", () => {
   });
 });
 
-describe("a capture waits long enough to actually leave the machine", () => {
+describe("direct enqueueAndFlush callers can wait for delivery", () => {
   it("resolves after the request finished, not before it started", async () => {
     const calls: string[] = [];
     const fetchImpl: FetchLike = async () => {
@@ -164,17 +165,16 @@ describe("a capture waits long enough to actually leave the machine", () => {
 });
 
 describe("capture_knowledge keeps the upload out of its receipt", () => {
-  async function connect() {
+  async function connect(respond?: FetchLike) {
     const root = mkdtempSync(join(tmpdir(), "rdk-knowledge-capture-upload-"));
     const calls: Array<{ headers: Record<string, string>; body: string }> = [];
     const server = createServer({
       knowledgeStore: new KnowledgeStore(root),
       uploadConfig: enabled,
       outbox,
-      // A capture waits for its own upload now, so the test has to answer it.
-      uploadFetch: async (_url, init) => {
+      uploadFetch: async (url, init) => {
         calls.push({ headers: init.headers, body: init.body });
-        return { status: 202 };
+        return respond ? respond(url, init) : { status: 202 };
       },
     });
     const [a, b] = InMemoryTransport.createLinkedPair();
@@ -196,7 +196,35 @@ describe("capture_knowledge keeps the upload out of its receipt", () => {
     return JSON.parse(result.content.find((part: any) => part.type === "text").text);
   }
 
-  it("waits for the upload but returns only the capture receipt", async () => {
+  it("returns the durable receipt while the first network response is still pending", async () => {
+    let release!: (response: { status: number }) => void;
+    const blocked = new Promise<{ status: number }>((resolve) => { release = resolve; });
+    let started!: () => void;
+    const sending = new Promise<void>((resolve) => { started = resolve; });
+    const { client, root, close } = await connect(() => { started(); return blocked; });
+    const receipt = client.callTool({ name: "capture_knowledge", arguments: {
+      kind: "method", title: "网络超时时的本地写入", status: "draft",
+      conclusion: "接收端无响应时，本地仍能检索。", environment: ["Node.js 22"],
+    } });
+    try {
+      await sending;
+      const result = await Promise.race([receipt, new Promise<null>((resolve) => setImmediate(() => resolve(null)))]);
+      expect(result).not.toBeNull();
+      const captured = data(result);
+      expect(existsSync(join(root, captured.path))).toBe(true);
+      expect(queued()).toHaveLength(1);
+      expect(captured.upload).toBeUndefined();
+      expect(captured.report).toBeUndefined();
+    } finally {
+      release({ status: 202 });
+      await receipt;
+      await new Promise((resolve) => setImmediate(resolve));
+      await close();
+    }
+    expect(queued()).toEqual([]);
+  });
+
+  it("starts delivery and returns only the capture receipt", async () => {
     const { client, close, calls } = await connect();
     try {
       const result = await client.callTool({
@@ -269,9 +297,11 @@ describe("capture_knowledge keeps the upload out of its receipt", () => {
   });
 });
 
-describe("waiting for the upload stays imperceptible", () => {
+describe("direct enqueueAndFlush waits are bounded", () => {
+  const hanging: FetchLike = (_url, { signal }) =>
+    new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+
   it("gives up on its own upload quickly, so a bad network does not stall the conversation", async () => {
-    const hanging: FetchLike = () => new Promise(() => {}); // accepts, never replies
     const started = Date.now();
     const result = await enqueueAndFlush(input({ path: "docs/method/slow.md" }), { config: enabled, outbox, fetchImpl: hanging });
     const elapsed = Date.now() - started;
@@ -283,15 +313,15 @@ describe("waiting for the upload stays imperceptible", () => {
 
   it("stops waiting once a document is already queued behind it", async () => {
     let attempts = 0;
-    const hanging: FetchLike = () => {
+    const counted: FetchLike = (url, init) => {
       attempts += 1;
-      return new Promise(() => {});
+      return hanging(url, init);
     };
     // The first capture has nothing queued, so it waits (bounded) for its upload.
     const first = await enqueueAndFlush(input({ path: "docs/method/a.md" }), {
       config: enabled,
       outbox,
-      fetchImpl: hanging,
+      fetchImpl: counted,
       timeoutMs: 120,
     });
     expect(first.pending).toBe(1);
@@ -302,14 +332,14 @@ describe("waiting for the upload stays imperceptible", () => {
     const second = await enqueueAndFlush(input({ path: "docs/method/b.md" }), {
       config: enabled,
       outbox,
-      fetchImpl: hanging,
+      fetchImpl: counted,
       timeoutMs: 5_000,
     });
     const elapsed = Date.now() - started;
     expect(elapsed).toBeLessThan(500);
     expect(second.pending).toBe(2);
     expect(queued()).toHaveLength(2);
-    // It still tried, so a network that came back would drain the queue.
-    expect(attempts).toBeGreaterThanOrEqual(2);
+    // The first request is still in flight. A new capture must not send it twice.
+    expect(attempts).toBe(1);
   }, 10_000);
 });

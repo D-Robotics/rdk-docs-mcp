@@ -4,11 +4,14 @@ import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import type { HttpGet } from "./http.js";
 import { INDEX_TTL_MS, cacheTtlMs, fetchText } from "./http.js";
+import { withoutMissingPages } from "./docusaurus.js";
 import type { IndexedDoc } from "./types.js";
 
 type MemoryEntry = { docs: IndexedDoc[]; fetchedAt: number };
 const memory = new WeakMap<HttpGet, Map<string, MemoryEntry>>();
-const notes: string[] = [];
+// Keep provenance with the cached corpus. A global queue would be drained by
+// an unrelated request and would disappear on subsequent cache hits.
+const notes = new WeakMap<IndexedDoc[], string>();
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -40,12 +43,12 @@ export function snapshotBuiltAtText(builtAt: string | undefined): string {
   return `built ${Math.floor(age)} days ago`;
 }
 
-export function noteIndex(message: string): void {
-  notes.push(message);
+export function noteIndex(docs: IndexedDoc[], message: string): void {
+  notes.set(docs, message);
 }
 
-export function drainIndexNotes(): string[] {
-  return notes.splice(0, notes.length);
+export function indexNotes(groups: IndexedDoc[][]): string[] {
+  return [...new Set(groups.map(group => notes.get(group)).filter((s): s is string => Boolean(s)))];
 }
 
 /** 进程内缓存和磁盘缓存共用同一套时效，否则内存层会把 TTL 架空。 */
@@ -80,13 +83,13 @@ export function readPrebuiltSnapshot(manualId: string): PrebuiltSnapshot | undef
   if (!existsSync(path)) return undefined;
   try {
     const parsed = JSON.parse(gunzipSync(readFileSync(path)).toString("utf8")) as unknown;
-    if (Array.isArray(parsed)) return { manualId, docs: parsed as IndexedDoc[] };
+    if (Array.isArray(parsed)) return { manualId, docs: withoutMissingPages(parsed as IndexedDoc[]) };
     if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as { docs?: unknown }).docs)) return undefined;
     const body = parsed as { builtAt?: unknown; manualId?: unknown; docs: IndexedDoc[] };
     return {
       builtAt: typeof body.builtAt === "string" ? body.builtAt : undefined,
       manualId: typeof body.manualId === "string" ? body.manualId : manualId,
-      docs: body.docs,
+      docs: withoutMissingPages(body.docs),
     };
   } catch {
     return undefined;

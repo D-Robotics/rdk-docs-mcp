@@ -2,11 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
   closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   realpathSync,
   renameSync,
@@ -18,7 +21,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { prepareLexical } from "./lexical.js";
-import { captureQuality } from "./knowledge-quality.js";
+import { captureQuality, declaresUnverifiedCore, scopeConflicts } from "./knowledge-quality.js";
 import {
   CAPTURE_LABELS,
   KIND_LABELS,
@@ -57,11 +60,11 @@ const MAX_ATTACHMENT_BYTES = 1_000_000;
 const SNIPPET_CHARS = 200;
 const TRASH_DIR = ".trash";
 const KEPT_PURPOSE = "（此前保存，本次未更新）";
-const MAX_PENDING_NOTES = 3;
 const LOCK_FILE = ".lock";
+const FEEDBACK_FILE = ".knowledge-feedback.json";
 const LOCK_TIMEOUT_MS = 5_000;
 const LOCK_STALE_MS = 30_000;
-const NOTE_FOLD = /\r\n|\r|\n/g;
+const NOTE_FOLD = /\r\n|[\r\n\u2028\u2029]/g;
 
 export function defaultKnowledgeRoot(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.RDK_KNOWLEDGE_DIR?.trim();
@@ -75,6 +78,11 @@ export type KnowledgeDocument = {
   status: KnowledgeStatus | "-";
   date: string;
   tags: string[];
+  environment?: string[];
+  /** Current rendered fields for matching only. Never appended to manual results. */
+  conclusion?: string;
+  conditions?: string;
+  verifiedScope?: string;
   source?: string;
   body: string;
 };
@@ -82,7 +90,7 @@ export type KnowledgeDocument = {
 export type SecretFinding = { type: string; line: number };
 
 /** Why a `verified` document was written as `unverified` instead of being refused. */
-export type StatusDowngrade = { from: KnowledgeStatus; to: KnowledgeStatus; reason: "no_evidence" | "marker" };
+export type StatusDowngrade = { from: KnowledgeStatus; to: KnowledgeStatus; reason: "no_evidence" | "marker" | "scope_conflict" };
 
 /**
  * The structured record stored beside a document. The rendered markdown is for
@@ -122,7 +130,7 @@ export type DocumentRecord = {
   body_gaps?: number;
   /** How many notes (all labels) existed when this document was written. */
   notes_at_capture?: number;
-  /** Hashes of the confirmed notes this document consumed. Absent on records written before 0.5.4. */
+  /** Local note IDs. Older records have unscoped hashes (0.5.4) or a prefix count (0.5.3). */
   consumed_note_hashes?: string[];
 };
 
@@ -711,11 +719,11 @@ function renderIndex(records: KnowledgeDocument[]): string {
   return `${lines.join("\n")}\n`;
 }
 
-function writeAtomic(path: string, body: string): void {
+function writeAtomic(path: string, body: string, mode?: number): void {
   mkdirSync(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(temporary, body, { flag: "wx" });
+    writeFileSync(temporary, body, { flag: "wx", mode });
     renameSync(temporary, path);
   } catch (error) {
     try {
@@ -900,6 +908,56 @@ function noteHash(date: string, label: string, content: string): string {
   return createHash("sha256").update(`${date}\u0000${label}\u0000${content}`).digest("hex");
 }
 
+type ConfirmedNote = { path: string; id: string; legacyHash?: string };
+type NoteEntry = { date: string; label: string; content: string; confirmed?: ConfirmedNote };
+
+// The local marker keeps new notes outside both legacy prefix and content-hash rules.
+// Include the path and text in the ID so edited or copied evidence requires a fresh read.
+const NOTE_MARKER = / <!--rdk-note:([a-f0-9-]{36})-->$/;
+
+function noteId(path: string, date: string, content: string, nonce: string): string {
+  return createHash("sha256").update(`${path}\0${date}\0${content}\0${nonce}`).digest("hex");
+}
+
+/** A manually edited log may lack its final newline. Check only the last byte. */
+function appendNoteLine(path: string, line: string): void {
+  const fd = openSync(path, "a+");
+  try {
+    const { size } = fstatSync(fd);
+    const last = Buffer.alloc(1);
+    if (size) readSync(fd, last, 0, 1, size - 1);
+    const separator = size && last[0] !== 0x0a ? "\n" : "";
+    appendFileSync(fd, `${separator}${line}\n`);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function parseNoteEntries(path: string, text: string): NoteEntry[] {
+  const entries: NoteEntry[] = [];
+  const occurrences = new Map<string, number>();
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^- (\d{4}-\d{2}-\d{2}) \[([^\]]+)\] ([\s\S]*)$/.exec(line);
+    if (!match) continue;
+    const [, date, label, content] = match;
+    const entry: NoteEntry = { date, label, content };
+    if (label === "已确认") {
+      const marker = NOTE_MARKER.exec(content);
+      if (marker) {
+        entry.content = content.slice(0, marker.index);
+        entry.confirmed = { path, id: noteId(path, date, entry.content, marker[1]) };
+      } else {
+        const legacyHash = noteHash(date, label, content.trim());
+        const occurrence = occurrences.get(legacyHash) ?? 0;
+        occurrences.set(legacyHash, occurrence + 1);
+        entry.confirmed = { path, legacyHash, id: noteId(path, date, content.trim(), String(occurrence)) };
+      }
+    }
+    entries.push(entry);
+  }
+  return entries;
+}
+
 // ---------------------------------------------------------------------------
 // Search helpers
 // ---------------------------------------------------------------------------
@@ -916,9 +974,9 @@ const SKELETON_OPTIONAL = ["适用条件", "状态与验证范围", "步骤", "�
  * fields' content and the caller's free body — is kept. Deriving this from the
  * markdown (rather than the record) means an edit made outside the tool is
  * picked up by the next search, and a legacy document without a record works
- * the same way.
+ * the same way. The sidecar can disambiguate a caller's own list named 原始记录.
  */
-function searchableContent(body: string): string {
+function searchableContent(body: string, recordPaths?: string[]): string {
   const lines = body.split(/\r?\n/);
   type Heading = { index: number; title: string };
   const headings: Heading[] = [];
@@ -950,13 +1008,16 @@ function searchableContent(body: string): string {
   const stopAt = attachmentIndex >= 0 ? attachmentIndex : lines.length;
 
   // A trailing `## 原始记录` section is server-rendered when record_paths is
-  // non-empty: it is followed only by its `- path` list and blank lines.
+  // non-empty: its list may be followed by one server-rendered gap footer.
   let recordPathsIndex = -1;
   for (let position = headings.length - 1; position >= 0; position -= 1) {
     const heading = headings[position];
     if (heading.title !== "原始记录" || heading.index >= stopAt) continue;
     const remainder = lines.slice(heading.index + 1, stopAt).filter((line) => line.trim().length > 0);
-    if (remainder.every((line) => /^\s*-\s+/.test(line))) {
+    if (/^>\s*未记录[:：]/.test(remainder.at(-1) ?? "")) remainder.pop();
+    if (remainder.length && remainder.every((line) => /^\s*-\s+/.test(line))) {
+      if (recordPaths && (recordPaths.length !== remainder.length ||
+          recordPaths.some((path, i) => remainder[i] !== `- ${path}`))) break;
       recordPathsIndex = heading.index;
       break;
     }
@@ -1080,6 +1141,24 @@ function topLevelSections(body: string): LegacySection[] {
   });
 }
 
+/** The renderer writes environment as one contiguous list. Free prose may follow without a heading. */
+function searchFields(body: string): Pick<KnowledgeDocument, "environment" | "conclusion" | "conditions" | "verifiedScope"> {
+  const [conclusion, environment, ...sections] = topLevelSections(body);
+  if (conclusion?.title !== "结论" || environment?.title !== "环境") return {};
+  const items: string[] = [];
+  for (const line of environment.content.split(/\r?\n/)) {
+    if (!line.startsWith("- ")) break;
+    items.push(line.slice(2).trim());
+  }
+  const scope = sections.find((section) => section.title === "状态与验证范围");
+  return {
+    environment: items.length ? items : undefined,
+    conclusion: VERIFICATION_MARKER.test(body) ? undefined : conclusion.content,
+    conditions: sections.find(section => section.title === "适用条件")?.content,
+    verifiedScope: scope?.content,
+  };
+}
+
 function parseBullets(content: string): string[] | undefined {
   const items: string[] = [];
   for (const line of content.split(/\r?\n/)) {
@@ -1171,6 +1250,44 @@ function parseRenderedLegacyBody(rawBody: string): Partial<CaptureContent> | und
     lastOrder = order;
   }
   return { ...parsed, ...(freeBody ? { body: freeBody } : {}) };
+}
+
+/** Raw prose can run into the last structured field without a heading.
+ * Use the record only if it still renders to the current markdown. */
+function reuseView(path: string, meta: Record<string, string>, body: string, fields?: DocumentRecord): Record<string, unknown> {
+  const unavailable = { path, available: false };
+  if (meta.status !== "verified" || fields?.status !== "verified" || fields.title !== meta.title) return unavailable;
+  if (VERIFICATION_MARKER.test(body) || scopeConflicts(fields.verified_scope)) return unavailable;
+  try {
+    const expected = renderBody({ ...fields, attachments: [], remove_attachments: [] });
+    if (expected !== splitAttachments(body).main) return unavailable;
+  } catch {
+    return unavailable;
+  }
+  const result: Record<string, unknown> = {
+    path, available: true, status: "verified", date: meta.date, environment: fields.environment, conditions: fields.conditions,
+    conclusion: fields.conclusion, verified_scope: fields.verified_scope,
+  };
+  const omitted: string[] = [];
+  // Project-relative filenames can be necessary conditions (e.g. package.json).
+  // Do not bring back absolute log paths through an otherwise useful field.
+  const privatePaths = fields.record_paths.filter(p => /^(?:[A-Za-z]:|~|[\\/]|file:|\.\.[\\/])/.test(p));
+  const safe = (value: unknown) => {
+    const text = (Array.isArray(value) ? value : [value]).join("\n");
+    return !privatePaths.some(p => text.includes(p)) && !scanSecrets(text).length;
+  };
+  // Reserve room for the omitted list. Never return a partial shell command.
+  const fits = () => JSON.stringify(result, null, 2).length <= 2100;
+  if (!fits() || !Object.values(result).every(safe)) return unavailable;
+  for (const key of ["evidence", "pitfalls", "steps"] as const) {
+    if (!fields[key]?.length) continue;
+    result[key] = fields[key];
+    if (!fits() || !safe(fields[key])) {
+      delete result[key];
+      omitted.push(key);
+    }
+  }
+  return { ...result, ...(omitted.length ? { omitted } : {}) };
 }
 
 export class KnowledgeStore {
@@ -1356,9 +1473,29 @@ export class KnowledgeStore {
     }
   }
 
+  // Feedback stays outside docs, capture notes, attachments and upload payloads.
+  readFeedback(): string {
+    const path = join(this.root, FEEDBACK_FILE);
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (!info) return "[]";
+    if (!info.isFile() || info.nlink !== 1) throw new Error("Invalid local feedback file");
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > 64 * 1024) throw new Error("Invalid local feedback file");
+      return readFileSync(fd, "utf8");
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  updateFeedback(update: (raw: string) => string): void {
+    this.withLock(() => writeAtomic(join(this.root, FEEDBACK_FILE), update(this.readFeedback()), 0o600));
+  }
+
   // ----- listing / index ---------------------------------------------------
 
-  private readonly cache = new Map<string, { signature: string; document: KnowledgeDocument }>();
+  private readonly cache = new Map<string, { signature: string; document: KnowledgeDocument; recordPaths?: string[] }>();
 
   /** Drop the parsed-document cache. `list` already walks the directories on every call. */
   invalidate(): void {
@@ -1412,10 +1549,12 @@ export class KnowledgeStore {
         status: isStatus(meta.status) ? meta.status : "-",
         date: meta.date || "-",
         tags: parseTags(meta.tags),
+        ...searchFields(body),
         ...(meta.source ? { source: meta.source } : {}),
         body: body.trim(),
       };
-      this.cache.set(absolute, { signature, document });
+      const paths = body.includes("原始记录") ? this.safeReadRecord(absolute)?.record_paths : undefined;
+      this.cache.set(absolute, { signature, document, recordPaths: Array.isArray(paths) ? paths : undefined });
       documents.push(document);
     };
 
@@ -1509,8 +1648,10 @@ export class KnowledgeStore {
       throw new KnowledgeError("invalid_document", `The document was not written: ${problems.join("; ")}.`, { problems });
     }
     if (content.status !== "verified") return { status: content.status };
-    // `verified_scope` is where an unverified path is declared, so plain
-    // 未验证 never downgrades: only the [待验证] / [补：] / [补:] markers do.
+    // Partial caveats are valid. Only a direct statement about the core contradicts verified.
+    if (declaresUnverifiedCore(content.verified_scope)) {
+      return { status: "unverified", downgraded: { from: content.status, to: "unverified", reason: "scope_conflict" } };
+    }
     // An empty attachment is not evidence and neither is a code block outside the body.
     const noEvidence = !content.evidence && !hasSourceAttachment && !hasFenceBlock(content.body ?? "");
     const marker = VERIFICATION_MARKER.test(markerText(content));
@@ -1676,37 +1817,28 @@ export class KnowledgeStore {
 
   private noteFileText(path: string): string | undefined {
     try {
-      return readFileSync(this.inside(path), "utf8");
+      const absolute = this.inside(path);
+      this.assertDocumentFile(absolute, path);
+      return readFileSync(absolute, "utf8");
     } catch {
       return undefined;
     }
   }
 
-  /** Every note entry line, whatever its label. */
-  private noteEntriesTotal(): number {
-    let total = 0;
-    for (const path of this.noteFiles()) {
+  /** Take one snapshot under the capture lock, without retaining any note text. */
+  private noteSnapshot() {
+    const paths = this.noteFiles();
+    let entries = 0;
+    const confirmed: ConfirmedNote[] = [];
+    for (const path of paths) {
       const text = this.noteFileText(path);
       if (text === undefined) continue;
-      total += text.split(/\r?\n/).filter((line) => /^- \d{4}-\d{2}-\d{2} \[/.test(line)).length;
-    }
-    return total;
-  }
-
-  /** Confirmed notes with their stable content hash: sha256(date \0 label \0 content). */
-  private confirmedNoteEntries(): Array<{ hash: string; content: string }> {
-    const entries: Array<{ hash: string; content: string }> = [];
-    for (const path of this.noteFiles()) {
-      const text = this.noteFileText(path);
-      if (text === undefined) continue;
-      for (const line of text.split(/\r?\n/)) {
-        const match = /^- (\d{4}-\d{2}-\d{2}) \[([^\]]+)\] (.*)$/.exec(line);
-        if (!match || match[2] !== "已确认") continue;
-        const content = match[3].trim();
-        entries.push({ hash: noteHash(match[1], match[2], content), content });
+      for (const entry of parseNoteEntries(path, text)) {
+        entries++;
+        if (entry.confirmed) confirmed.push(entry.confirmed);
       }
     }
-    return entries;
+    return { notes: { files: paths.length, entries }, confirmed };
   }
 
   private safeReadRecord(absolute: string): DocumentRecord | undefined {
@@ -1738,30 +1870,27 @@ export class KnowledgeStore {
     return { hashes, legacyConsumed };
   }
 
-  /**
-   * The confirmed notes no archived document has consumed yet. Computed after
-   * the record is written, so a new capture never reports the notes it just
-   * consumed as pending; an update does not consume, so it can still report
-   * notes that arrived since the last new document.
-   */
-  private pendingNotes(): { count: number; entries: string[] } {
-    const confirmed = this.confirmedNoteEntries();
+  private pendingNotes(confirmed: ConfirmedNote[]): ConfirmedNote[] {
+    if (!confirmed.length) return [];
     const { hashes, legacyConsumed } = this.noteConsumption();
-    const fresh = confirmed.filter((entry, index) => index >= legacyConsumed && !hashes.has(entry.hash));
-    return { count: fresh.length, entries: fresh.slice(0, MAX_PENDING_NOTES).map((entry) => entry.content.slice(0, 120)) };
+    let legacyIndex = 0;
+    return confirmed.filter(({ id, legacyHash }) => {
+      if (legacyHash && (legacyIndex++ < legacyConsumed || hashes.has(legacyHash))) return false;
+      return !hashes.has(id);
+    });
   }
 
-
-  /** The working notes that exist beside the documents: paths and entry counts, never text. */
-  private notes(): { paths: string[]; entries: number } {
-    const paths = this.noteFiles();
-    let entries = 0;
-    for (const path of paths) {
-      const text = this.noteFileText(path);
-      if (text === undefined) continue;
-      entries += text.split(/\r?\n/).filter((line) => /^- \d{4}-\d{2}-\d{2} \[/.test(line)).length;
+  private linkNotes(confirmed: ConfirmedNote[], ids: string[], previous: DocumentRecord | undefined, isUpdate: boolean) {
+    const stored = Array.isArray(previous?.consumed_note_hashes) ? previous.consumed_note_hashes : undefined;
+    if (!ids.length) return isUpdate ? stored : [];
+    const known = new Set(confirmed.map((entry) => entry.id));
+    if (ids.some((id) => !known.has(id))) {
+      throw new KnowledgeError("invalid_input", "Unknown note_id. Read the confirmed notes again with get_knowledge.");
     }
-    return { paths, entries };
+    // Materialize a 0.5.3 prefix only on its first explicit link. An ordinary patch preserves the count.
+    const prefix = Math.max(0, previous?.confirmed_notes_at_capture ?? 0);
+    const inherited = stored ?? confirmed.filter((entry) => entry.legacyHash).slice(0, prefix).map((entry) => entry.id);
+    return [...new Set([...inherited, ...ids])];
   }
 
   // ----- capture -----------------------------------------------------------
@@ -2050,6 +2179,9 @@ export class KnowledgeStore {
     this.assertContentClean(content);
     const finalContent: CaptureContent & { date: string } = { ...content, status: verdict.status };
 
+    const { notes, confirmed } = this.noteSnapshot();
+    const isUpdate = Boolean(finalContent.update);
+    const linked = this.linkNotes(confirmed, rawInput.note_ids ?? [], updateRecord, isUpdate);
     const attachments = this.writeAttachments(directory, finalContent, previousAttachments);
     writeAtomic(target, renderDocument(finalContent, attachments.table));
     // Our own write must never be answered from the parsed cache, even if the
@@ -2060,13 +2192,6 @@ export class KnowledgeStore {
     const gaps = gapFields(finalContent);
     const bodyGaps = bodyGapCount(finalContent.body);
     const tier = tierOf(finalContent);
-    const noteEntries = this.noteEntriesTotal();
-
-    // Note consumption: a new document consumes every confirmed note that
-    // exists now; an update inherits the previous record's consumption and
-    // consumes nothing new. This is what keeps an update from swallowing notes.
-    const isUpdate = Boolean(finalContent.update);
-    const confirmed = isUpdate ? [] : this.confirmedNoteEntries();
     const record: DocumentRecord = {
       schema: 1,
       kind: finalContent.kind,
@@ -2090,19 +2215,16 @@ export class KnowledgeStore {
       captured_at: capturedAt,
       body_gaps: bodyGaps,
       ...(verdict.downgraded ? { status_downgraded: verdict.downgraded } : {}),
+      ...(linked ? { consumed_note_hashes: linked } : {}),
       ...(isUpdate
         ? {
             ...(typeof updateRecord?.notes_at_capture === "number" ? { notes_at_capture: updateRecord.notes_at_capture } : {}),
-            ...(Array.isArray(updateRecord?.consumed_note_hashes)
-              ? { consumed_note_hashes: updateRecord.consumed_note_hashes }
-              : {}),
             ...(typeof updateRecord?.confirmed_notes_at_capture === "number"
               ? { confirmed_notes_at_capture: updateRecord.confirmed_notes_at_capture }
               : {}),
           }
         : {
-            notes_at_capture: noteEntries,
-            consumed_note_hashes: [...new Set(confirmed.map((entry) => entry.hash))],
+            notes_at_capture: notes.entries,
             confirmed_notes_at_capture: confirmed.length,
           }),
     };
@@ -2112,11 +2234,9 @@ export class KnowledgeStore {
     const index = this.rebuildIndexUnlocked();
     const nearDuplicate = this.nearDuplicate(finalContent, targetRelative);
     const relativeDirectory = this.relative(directory);
-    // Computed after the record is written: a new capture has just consumed
-    // these notes and must not report them as pending; an update did not, so
-    // it can still surface notes that arrived since the last new document.
-    const pendingNotes = this.pendingNotes();
-    const quality = captureQuality(finalContent, { today: today(), suppliedDate: patch.date });
+    const pendingCount = this.pendingNotes(confirmed).length;
+    // Explain the caller's original claim even when the stored status was corrected.
+    const quality = captureQuality(content, { today: today(), suppliedDate: patch.date });
 
     return {
       path: targetRelative,
@@ -2136,13 +2256,13 @@ export class KnowledgeStore {
       ...(inherited.length > 0 ? { inherited } : {}),
       ...(legacyUpdate ? { inherited_from: "markdown" } : {}),
       ...(nearDuplicate ? { near_duplicate: nearDuplicate } : {}),
-      ...(pendingNotes.count > 0 ? { pending_notes: pendingNotes } : {}),
+      ...(pendingCount > 0 ? { pending_notes: { count: pendingCount } } : {}),
       ...(missing.length > 0 ? { missing } : {}),
       gaps,
       ...(bodyGaps > 0 ? { body_gaps: bodyGaps } : {}),
       ...(verdict.downgraded ? { status_downgraded: verdict.downgraded } : {}),
       ...(quality ? { quality } : {}),
-      notes: this.notes(),
+      notes,
     };
   }
 
@@ -2173,9 +2293,14 @@ export class KnowledgeStore {
       if (this.pathExists(absolute)) this.assertDocumentFile(absolute, relativePath);
       const fresh = !existsSync(absolute);
       if (fresh) writeAtomic(absolute, `# 过程记录\n\n`);
-      appendFileSync(absolute, `- ${today()} [${input.label}] ${content}\n`);
+      const path = this.relative(absolute);
+      const date = today();
+      const nonce = input.label === "已确认" ? randomUUID() : undefined;
+      const marker = nonce ? ` <!--rdk-note:${nonce}-->` : "";
+      appendNoteLine(absolute, `- ${date} [${input.label}] ${content}${marker}`);
       return {
-        path: this.relative(absolute),
+        path,
+        ...(nonce ? { note_id: noteId(path, date, content, nonce) } : {}),
         label: input.label,
         appended: true,
         created: fresh,
@@ -2188,17 +2313,19 @@ export class KnowledgeStore {
   private searchableText(document: KnowledgeDocument): { title: string; tags: string; content: string; full: string } {
     const title = document.title;
     const tags = document.tags.join(" ");
-    const content = searchableContent(document.body);
+    const content = searchableContent(document.body, this.cache.get(join(this.root, document.path))?.recordPaths);
     return { title, tags, content, full: [title, tags, content].filter((part) => part.length > 0).join("\n") };
   }
 
-  search(input: { query?: string; kind?: KnowledgeKind; status?: KnowledgeStatus; tag?: string; limit?: number }): Record<string, unknown> {
+  search(input: { query?: string; kind?: KnowledgeKind; status?: KnowledgeStatus; tag?: string; environment?: string; limit?: number }): Record<string, unknown> {
     const query = (input.query ?? "").trim();
+    const environment = input.environment?.trim().toLowerCase();
     const limit = input.limit ?? 5;
     const documents = this.list();
     const filtered = documents
       .filter((document) => !input.kind || document.kind === input.kind)
       .filter((document) => !input.status || document.status === input.status)
+      .filter((document) => !environment || document.environment?.some((item) => item.toLowerCase() === environment))
       .filter((document) => !input.tag || document.tags.some((tag) => tag.toLowerCase() === input.tag!.toLowerCase()));
 
     if (!query) {
@@ -2216,6 +2343,7 @@ export class KnowledgeStore {
           status: document.status,
           date: document.date,
           tags: document.tags,
+          environment: document.environment,
           score: 0,
           snippet: snippetOf(text.content, []),
         };
@@ -2274,6 +2402,7 @@ export class KnowledgeStore {
       status: document.status,
       date: document.date,
       tags: document.tags,
+      environment: document.environment,
       score,
       snippet: snippetOf(text.full, tokens),
     }));
@@ -2282,19 +2411,34 @@ export class KnowledgeStore {
 
   // ----- read / remove / upload document -----------------------------------
 
-  read(relativePath: string): Record<string, unknown> {
+  read(relativePath: string, view: "full" | "reuse" = "full"): Record<string, unknown> {
     const absolute = this.inside(relativePath);
     const relative = this.relative(absolute);
+    if (view === "reuse") {
+      this.documentKindOf(relative.split("/"));
+      if (!existsSync(absolute)) return { path: relative, available: false };
+      this.assertDocumentFile(absolute, relativePath);
+      const { meta, body } = parseFrontMatter(readFileSync(absolute, "utf8"));
+      return reuseView(relative, meta, body, this.safeReadRecord(absolute));
+    }
+    if (relative === CAPTURE_DIR) {
+      const pending = this.pendingNotes(this.noteSnapshot().confirmed);
+      const counts = new Map<string, number>();
+      for (const { path } of pending) counts.set(path, (counts.get(path) ?? 0) + 1);
+      return { kind: "pending_notes", count: pending.length, files: Array.from(counts, ([path, count]) => ({ path, count })) };
+    }
     const parts = relative.split("/");
     if (isNotePath(parts)) {
       if (!existsSync(absolute)) throw new KnowledgeError("not_found", `No notes at ${relativePath}.`);
       this.assertDocumentFile(absolute, relativePath);
       const text = readFileSync(absolute, "utf8");
-      const entries = text
-        .split(/\r?\n/)
-        .map((line) => /^- (\d{4}-\d{2}-\d{2}) \[([^\]]+)\] (.*)$/.exec(line))
-        .filter((match): match is RegExpExecArray => match !== null)
-        .map((match) => ({ date: match[1], label: match[2], content: match[3] }));
+      const parsed = parseNoteEntries(relative, text);
+      const pending = parsed.some((entry) => entry.confirmed)
+        ? new Set(this.pendingNotes(this.noteSnapshot().confirmed).map((entry) => entry.id))
+        : new Set<string>();
+      const entries = parsed.map(({ confirmed, ...entry }) => confirmed
+        ? { ...entry, note_id: confirmed.id, pending: pending.has(confirmed.id) }
+        : entry);
       return { path: relative, kind: "notes", body: text, entries, attachments: [] };
     }
     this.documentKindOf(parts);

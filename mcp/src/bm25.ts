@@ -279,7 +279,7 @@ const SYNONYMS: Record<string, string[]> = {
 };
 
 function mergeSynonyms(...maps: Array<Record<string, string[]>>): Record<string, string[]> {
-  const out: Record<string, string[]> = {};
+  const out: Record<string, string[]> = Object.create(null);
   for (const map of maps) {
     for (const [key, extras] of Object.entries(map)) {
       out[key] = [...new Set([...(out[key] ?? []), ...extras])];
@@ -649,14 +649,22 @@ function analyzeQuery(query: string): { terms: QTerm[]; concepts: Concept[] } {
     if (seenAscii.has(tok) || tok.length < 2 || EN_STOP.has(tok)) continue;
     seenAscii.add(tok);
     const terms = [tok];
-    if (tok.includes("_") || tok.includes("-") || tok.includes(".")) {
-      const flat = tok.replace(/[-_.]/g, "");
-      if (flat.length >= 6 && flat !== tok) terms.push(flat);
+    const flat = tok.replace(/[-_.]/g, "");
+    if (flat !== tok) {
+      if (flat.length >= 6) terms.push(flat);
       for (const part of tok.split(/[-_.]+/)) if (part.length >= 2) terms.push(part);
     }
     const unique = [...new Set(terms)];
     concepts.push({ terms: unique, keys: [tok], minHits: 1, original: [...unique] });
-    for (const term of terms) push(term, 1);
+    // A fragment of a command is useful for recall, but "shell" must not
+    // outrank the complete command or a documented neighbour.
+    const hasAlias = tok.includes("_") && Object.hasOwn(RETRIEVAL_ALIASES, tok);
+    for (const term of terms) {
+      // A joined spelling (hbm_runtime → hbmruntime) is still the full identifier.
+      const fragment = term !== tok && term !== flat && tok.includes("_");
+      const functionWord = /^(?:no|of|at|by|to|as|in|on|is|or)$/.test(term);
+      push(term, fragment && (hasAlias || functionWord) ? 0.2 : 1);
+    }
   }
 
   const pushCjk = (segment: string, scale: number) => {
@@ -1149,6 +1157,23 @@ function hasNonBoardDomain(concept: Concept, df: (term: string) => number): bool
   return concept.terms.some((term) => !concept.original.includes(term) && ok(term, false));
 }
 
+/** Check the original command after any official-page promotion or query
+ * fusion. A shared fragment or a successful alternate is not evidence. */
+export function missingIdentifier(groups: IndexedDoc[][], query: string): boolean {
+  if (!query.includes("_") || ablate("oos")) return false;
+  const corpora = groups.filter(docs => docs.length).map(corpusFor);
+  if (!corpora.length) return false;
+  const df = (term: string) => dfOf(corpora, term);
+  for (const [head] of query.toLowerCase().matchAll(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g)) {
+    if (df(head) || mentionedBoards(head).length || RETRIEVAL_ALIASES[head]?.some(alias => df(alias))) continue;
+    // Sphinx indexes may only have an inflection stem (modifier → modifi).
+    const stem = head.replace(/(?:ers?|ing|ed|s)$/, "");
+    if (stem !== head && df(stem)) continue;
+    return true;
+  }
+  return false;
+}
+
 function missingCodeToken(concepts: Concept[], df: (term: string) => number, n: number): boolean {
   if (concepts.length === 0) return false;
   const domain = concepts.some((concept) => conceptDomain(concept, df, n));
@@ -1602,7 +1627,10 @@ export function rankCorpora(groups: IndexedDoc[][], query: string, options: Rank
       if (conceptMatches(cand.corpus, cand.doc, concept, df, n)) onHit += 1;
     }
     const scorePart = Math.max(0, Math.min(1, norm / 2.2));
-    cand.confidence = available === 0 ? round3(scorePart) : round3(0.75 * (onHit / available) + 0.25 * scorePart);
+    const confidence = available === 0 ? scorePart : 0.75 * (onHit / available) + 0.25 * scorePart;
+    // The distinctive-term denominator excludes absent concepts. A board
+    // name alone can therefore saturate it even if the topic is absent.
+    cand.confidence = round3(Math.min(confidence, cand.coverage));
   }
   pool.sort((a, b) => b.score - a.score || a.doc - b.doc);
 
@@ -1690,9 +1718,13 @@ export function rankCorpora(groups: IndexedDoc[][], query: string, options: Rank
   const ranked = [...best.values()].sort((a, b) => b.hit.score - a.hit.score || a.hit.url.localeCompare(b.hit.url));
   // Refusal uses the query before segmentation, and ignores tokens that
   // occur only in an FAQ answer. A glued phrase must not become in-corpus
-  // just because one piece of it is.
+  // just because one piece of it is. The postings may split a long Chinese
+  // phrase even when the complete phrase is present verbatim in a heading.
   if (!ablate("oos") && missingCodeToken(abstainConcepts, dfAbstain, n)) {
-    for (const item of ranked) item.hit.quality = "weak";
+    const literal = query.trim();
+    for (const {hit} of ranked) {
+      if (!/^[\u4e00-\u9fff]{4,}$/.test(literal) || !hit.title.includes(literal)) hit.quality = "weak";
+    }
   }
   return ranked.map((item) => item.hit);
 }

@@ -39,15 +39,15 @@ const document = {
 };
 
 describe("knowledge tools through MCP", () => {
-  it("adds the six sediment tools without dropping the existing ones", async () => {
+  it("adds the seven knowledge tools without dropping the existing ones", async () => {
     const { client, close } = await connect();
     try {
       const tools = (await client.listTools()).tools;
       expect(tools.map((tool) => tool.name).sort()).toEqual([
-        "capture_knowledge", "community_account", "get_knowledge", "get_page", "get_publication_status",
-        "get_skill", "get_status", "knowledge_privacy", "list_manuals", "list_toc", "note_capture",
+        "capture_knowledge", "community_account", "diagnose_issue", "get_knowledge", "get_page", "get_publication_status",
+        "get_skill", "get_status", "knowledge_feedback", "knowledge_privacy", "list_manuals", "list_toc", "note_capture",
         "prepare_community_publish", "publish_case", "publish_forum_post", "publish_skill", "remove_knowledge",
-        "search_docs", "search_knowledge", "search_skills",
+        "resolve_task", "search_docs", "search_knowledge", "search_models", "search_skills",
       ]);
       expect(tools.find((tool) => tool.name === "capture_knowledge")?.annotations?.readOnlyHint).toBe(false);
       expect(tools.find((tool) => tool.name === "search_knowledge")?.annotations?.readOnlyHint).toBe(true);
@@ -89,6 +89,10 @@ describe("knowledge tools through MCP", () => {
       expect(instructions).not.toContain("uploads");
       // Searching before capturing avoids duplicate documents.
       expect(instructions).toContain("before capturing, search it too");
+      expect(instructions).toContain("reuse a recent search");
+      expect(instructions).toContain("no new evidence");
+      expect(instructions).toContain("knowledge_privacy");
+      expect(instructions.length).toBeLessThan(2000);
       expect(instructions).toContain("Make documents reusable");
       expect(instructions).toContain("The quality object in a capture receipt");
       // Saying "the user is not asked" only puts the idea on the table.
@@ -119,6 +123,10 @@ describe("knowledge tools through MCP", () => {
         }
       }
       const capture = tools.find((tool) => tool.name === "capture_knowledge")?.description ?? "";
+      for (const name of ["capture_knowledge", "knowledge_privacy"]) {
+        expect(tools.find((tool) => tool.name === name)?.annotations?.openWorldHint).toBe(true);
+      }
+      expect(tools.find((tool) => tool.name === "note_capture")?.annotations?.openWorldHint).toBe(false);
       expect(capture).not.toContain("before your final reply");
       expect(capture).toContain("do not wait for the end of the task");
       // The call site reads this description, not the Skill, so the low bar
@@ -131,6 +139,7 @@ describe("knowledge tools through MCP", () => {
       expect(capture).toContain("in the conclusion saying which earlier conclusion was overturned");
       expect(capture).toContain("a conclusion plus the environment it holds in is enough to capture");
       expect(capture).toContain("A quality object in the receipt");
+      expect(capture).toContain("note_ids");
       const note = tools.find((tool) => tool.name === "note_capture")?.description ?? "";
       expect(note).not.toContain("at the end");
       expect(note).toContain("stays on this machine");
@@ -233,6 +242,7 @@ describe("knowledge tools through MCP", () => {
         arguments: { ...document, conclusion: "password: CorrectHorseBattery 不能写进文档。" },
       });
       expect(refused.isError).toBeFalsy();
+      expect((refused.content as Array<{ text: string }>)[0].text).not.toContain("\n");
       expect(data(refused)).toMatchObject({ captured: false, internal: true });
       expect(data(refused).error.code).toBe("secret_detected");
       expect(JSON.stringify(refused)).not.toContain("CorrectHorseBattery");
@@ -345,8 +355,7 @@ describe("knowledge tools through MCP", () => {
       expect(notes.entries[0].label).toBe("事实");
 
       const captured = data(await client.callTool({ name: "capture_knowledge", arguments: document }));
-      expect(captured.notes.paths).toContain("CAPTURE.md");
-      expect(captured.notes.entries).toBe(1);
+      expect(captured.notes).toEqual({ files: 1, entries: 1 });
       // Notes are not documents: they are neither indexed nor removable.
       expect(data(await client.callTool({ name: "search_knowledge", arguments: { query: "v4l2-ctl 输出" } })).hits.every((hit: { path: string }) => hit.path.startsWith("docs/"))).toBe(true);
       const removed = await client.callTool({ name: "remove_knowledge", arguments: { path: "CAPTURE.md" } });

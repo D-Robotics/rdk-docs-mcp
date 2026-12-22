@@ -1,5 +1,5 @@
 import { docInManual, listManuals, origin, resolveManual, type Manual } from "./catalog.js";
-import { mentionedBoards, urlLooksLikeBoard, type BoardId } from "./products.js";
+import { exactBoards, mentionedBoards, urlLooksLikeBoard, withoutBoards, type BoardId } from "./products.js";
 import { compactDocusaurusIndex } from "./docusaurus.js";
 import { dedupeMirrorPages, fillPageBodies } from "./mirror-pages.js";
 import { canonicalizeDocUrl } from "./doc-urls.js";
@@ -10,6 +10,7 @@ import { pageUrl } from "./link-check.js";
 import { findRspressPage, isRspressShell, loadRspressDocs, normalizeDocPath } from "./rspress.js";
 import { contextBoards, manualMatchesBoards, markPackagedIndex, primeIndex } from "./bm25.js";
 import { applyOfficialPath, matchOfficialPath, searchGuidance } from "./routes.js";
+import { focusQuery } from "./query-focus.js";
 import { fusePageHits, groupHits, matchQuality, normalizeAltQueries, searchManuals } from "./search.js";
 import { formatOmittedSections, imageNotes, packRelevantSections, RELEVANT_SECTION_CAP, selectSection } from "./sections.js";
 
@@ -17,7 +18,7 @@ import { formatOmittedSections, imageNotes, packRelevantSections, RELEVANT_SECTI
 const FOCUSED_SECTION_CAP = 2_000;
 import { compactSphinxIndex } from "./sphinx.js";
 import {
-  drainIndexNotes,
+  indexNotes,
   noteIndex,
   prebuiltEnabled,
   readPrebuiltSnapshot,
@@ -42,6 +43,8 @@ export type SearchInput = {
    * Ignored when empty, so a caller that omits them gets the single-query result.
    */
   altQueries?: string[];
+  /** Optional interactive budget per manual. Background refresh continues independently. */
+  indexTimeoutMs?: number;
 };
 
 export type TocInput = {
@@ -147,19 +150,19 @@ const NAMED_BOARDS = ["x3", "x5", "s100", "s600"] as const satisfies readonly Bo
 
 /**
  * When the question names one board, pages that name a different board go
- * behind pages for this board and pages that name no board. The other board
- * stays in the list; it just does not open the answer.
+ * behind pages for this board and pages that name no board. An explicit
+ * board parameter is a constraint, so remove those other-board pages.
  */
-function preferQueryBoard(hits: SearchHit[], query: string): SearchHit[] {
+function preferQueryBoard(hits: SearchHit[], query: string, constraint?: BoardId): SearchHit[] {
   const named = mentionedBoards(query);
-  if (named.length !== 1) return hits;
-  const board = named[0]!;
+  const board = constraint ?? (named.length === 1 ? named[0] : undefined);
+  if (!board) return hits;
   const fits = (hit: SearchHit) => {
     const on = NAMED_BOARDS.filter((id) => urlLooksLikeBoard(hit.url, id) || urlLooksLikeBoard(hit.title, id));
     return on.length === 0 || on.includes(board);
   };
   const compatible = hits.filter(fits);
-  if (compatible.length === 0 || compatible.length === hits.length) return hits;
+  if (constraint || compatible.length === 0 || compatible.length === hits.length) return compatible;
   return [...compatible, ...hits.filter((hit) => !fits(hit))];
 }
 
@@ -176,6 +179,20 @@ function indexedOfficialPath(query: string, manual: string | undefined, corpora:
   if (!path) return undefined;
   const wanted = pageUrl(path.url);
   return corpora.some((docs) => docs.some((doc) => pageUrl(doc.url) === wanted)) ? path : undefined;
+}
+
+/** Hardware comparisons need an independent source for each board. Leave
+ * topic-specific comparisons to ranking (e.g. X3 vs X5 camera drivers). */
+function comparisonStarts(query: string, boards: BoardId[], manual: string | undefined, corpora: IndexedDoc[][]): SearchHit[] {
+  if (boards.length < 2) return [];
+  const topic = withoutBoards(query)
+    .replace(/\b(?:compare|versus|vs|with|and|difference[s]?|between|hardware|specs?)\b/gi, "")
+    .replace(/请问|帮我|一下|对比|比较|区别|不同|差异|差很多|差多少|怎么选|选哪个|硬件|参数|规格|算力|性能|什么|哪些|这两款|[和跟与的有何吗呢]/g, "");
+  if (/[a-z0-9\u4e00-\u9fff]/i.test(topic)) return [];
+  return boards.flatMap(board => {
+    const path = indexedOfficialPath(`${board} 硬件简介`, manual, corpora);
+    return path ? applyOfficialPath([], path, 1).map(hit => ({ ...hit, board })) : [];
+  });
 }
 
 function extraManualsForQuery(manual: Manual, query: string): Manual[] {
@@ -212,19 +229,34 @@ function manualsForSearch(manual?: string, query = ""): { targets: Manual[]; war
   return { targets: [target, ...extras], warnings: [] };
 }
 
+const inFlight = new WeakMap<HttpGet, Map<string, Promise<IndexedDoc[]>>>();
+
 async function loadIndex(manual: Manual, http: HttpGet): Promise<IndexedDoc[]> {
   const cached = recallIndex(http, manual.id);
   if (cached) return cached;
+  // Share each pending load with warm-up, without waiting for other manuals.
+  const pending = inFlight.get(http) ?? new Map<string, Promise<IndexedDoc[]>>();
+  inFlight.set(http, pending);
+  const current = pending.get(manual.id);
+  if (current) return current;
+  const read = readIndex(manual, http).finally(() => pending.delete(manual.id));
+  pending.set(manual.id, read);
+  return read;
+}
 
+async function readIndex(manual: Manual, http: HttpGet): Promise<IndexedDoc[]> {
   // 线上索引是唯一真源：包内快照只在线上取不到时兜底，否则站点更新要等下一次发包才看得到。
   // 例外是 expandBodies 的手册——正文是构建期逐页抓的，实时索引里没有，只能继续用快照。
-  if (prebuiltEnabled(http) && manual.expandBodies) {
+  const offline = http === fetchText && process.env.RDK_DOCS_OFFLINE === "1";
+  if (prebuiltEnabled(http) && (offline || manual.expandBodies)) {
     const snapshot = readPrebuiltSnapshot(manual.id);
     if (snapshot) {
+      if (offline) noteIndex(snapshot.docs, `Offline: using packaged snapshot (${snapshotBuiltAtText(snapshot.builtAt)}).`);
       markPackagedIndex(snapshot.docs);
       rememberIndex(http, manual.id, snapshot.docs);
       return snapshot.docs;
     }
+    if (offline) throw new Error("Offline: missing or invalid packaged snapshot");
   }
 
   try {
@@ -238,10 +270,40 @@ async function loadIndex(manual: Manual, http: HttpGet): Promise<IndexedDoc[]> {
     rememberIndex(http, manual.id, snapshot.docs);
     const message = error instanceof Error ? error.message : String(error);
     noteIndex(
+      snapshot.docs,
       `Live index for ${manual.id} failed; used the packaged snapshot (${snapshotBuiltAtText(snapshot.builtAt)}): ${message}`,
     );
     return snapshot.docs;
   }
+}
+
+export function interactiveTimeoutMs(http: HttpGet = fetchText): number | undefined {
+  return prebuiltEnabled(http) && process.env.RDK_DOCS_FAIL_ON_STALE !== "1" ? 1800 : undefined;
+}
+
+async function withinBudget<T>(pending: Promise<T>, budgetMs?: number): Promise<T | undefined> {
+  if (budgetMs === undefined) return pending;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), budgetMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function searchIndex(manual: Manual, http: HttpGet, budgetMs?: number): Promise<IndexedDoc[]> {
+  const docs = await withinBudget(loadIndex(manual, http), budgetMs);
+  if (docs) return docs;
+  // Never cache a deadline fallback over a current or upcoming live result.
+  const snapshot = prebuiltEnabled(http) ? readPrebuiltSnapshot(manual.id) : undefined;
+  const reason = `timed out after ${budgetMs}ms`;
+  if (!snapshot) throw new Error(reason);
+  markPackagedIndex(snapshot.docs);
+  noteIndex(snapshot.docs, `Live index for ${manual.id} failed; used the packaged snapshot (${snapshotBuiltAtText(snapshot.builtAt)}): ${reason}`);
+  return snapshot.docs;
 }
 
 export async function loadIndexFromOrigin(
@@ -285,7 +347,7 @@ async function warmSearchIndexNow(http: HttpGet): Promise<void> {
         primeIndex(docs);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        noteIndex(`Warm index for ${manual.id} failed: ${message}`);
+        console.error(`Warm index for ${manual.id} failed: ${message}`);
       }
     }),
   );
@@ -304,20 +366,24 @@ export async function searchDocs(
   matchQuality: "good" | "weak" | "none";
   confidence: number;
 }> {
-  const query = input.query.trim();
+  const rawQuery = input.query.trim();
+  const query = focusQuery(rawQuery);
   const boardConstraint = resolveBoardConstraint(query, input.manual, input.board);
   if (!query) {
     throw new Error("query is required");
   }
   const normalizedAlts = normalizeAltQueries(query, input.altQueries);
   const altQueries = normalizedAlts.queries;
-  if (indexWarm) await indexWarm;
   const limit = Math.min(Math.max(input.limit ?? 8, 1), 20);
   const source = resolveSource(input.manual, input.source);
   const includeDocs = source === "docs" || source === "all";
   const includeForum = source === "forum" || source === "all";
   const warnings: string[] = [...normalizedAlts.warnings];
   const mentioned = mentionedBoards(query);
+  const exact = exactBoards(query);
+  if (includeDocs && exact.length > 1 && exact.length !== mentioned.length) {
+    warnings.push("Comparison incomplete. Shared family pages cannot establish exact variant support. Check each board separately.");
+  }
   const needsBoard = /升级|烧录|镜像|驱动|安装|系统|GPIO|PoE|WiFi|摄像头/i.test(query);
   if (needsBoard && mentioned.length === 0 && !input.manual && !boardConstraint)
     warnings.push("Board model is missing; version- or hardware-specific instructions require clarification before execution.");
@@ -334,7 +400,7 @@ export async function searchDocs(
     const loaded = await Promise.all(
       filtered.map(async (manual) => {
         try {
-          return { docs: await loadIndex(manual, http), warning: undefined };
+          return { docs: await searchIndex(manual, http, input.indexTimeoutMs), warning: undefined };
         } catch (error) {
           return {
             docs: [] as IndexedDoc[],
@@ -344,53 +410,67 @@ export async function searchDocs(
       }),
     );
     warnings.push(...loaded.map((item) => item.warning).filter((item): item is string => Boolean(item)));
-    warnings.push(...drainIndexNotes());
     searched = loaded.map((item) => item.docs);
+    warnings.push(...indexNotes(searched));
     const tagDocs = (hits: SearchHit[]): SearchHit[] => hits.map((hit) => ({ ...hit, source: "docs" as const }));
+    const candidates = boards.length === 1 ? Math.max(limit, 20) : limit;
+    // S100P already constrains the manual family. Its rare spelling would
+    // otherwise outrank the actual subject on generic S100/S100P landing pages.
+    const rankQuery = exact.length === 1 && exact[0] === "s100p" ? withoutBoards(query) || query : query;
+    const rankBoard = boardConstraint ?? (boards.length === 1 ? boards[0] : undefined);
     if (altQueries.length === 0) {
-      docHits = tagDocs(searchManuals(searched, query, limit, { board: boardConstraint }));
+      docHits = tagDocs(searchManuals(searched, rankQuery, candidates, { board: rankBoard }));
     } else {
       // Each query is ranked on its own, then fused by page (weight 1, k=10).
       const pool = Math.max(limit, 20);
-      const lists = [query, ...altQueries].map((text) =>
-        tagDocs(searchManuals(searched, text, pool, { board: boardConstraint })),
+      const lists = [rankQuery, ...altQueries].map((text) =>
+        tagDocs(searchManuals(searched, text, pool, { board: rankBoard })),
       );
-      docHits = fusePageHits(lists, limit);
+      docHits = fusePageHits(lists, candidates);
     }
-    docHits = preferQueryBoard(docHits, query);
+    docHits = preferQueryBoard(docHits, query, boardConstraint).slice(0, limit);
+    const starts = comparisonStarts(query, mentioned, input.manual, searched);
+    if (starts.length) {
+      const promoted = new Set(starts.map(hit => pageUrl(hit.url)));
+      docHits = [...starts, ...docHits.filter(hit => !promoted.has(pageUrl(hit.url)))].slice(0, limit);
+    }
   }
 
   let forumHits: SearchHit[] = [];
   if (includeForum) {
     try {
-      forumHits = await searchForum(query, http, limit);
+      forumHits = await searchForum(rawQuery, http, limit);
     } catch (error) {
       warnings.push(`Failed to search forum: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
-  if (mentioned.length > 1 && docHits.length > 0) {
-    const missing = mentioned.filter((board) => !docHits.some((hit) => urlLooksLikeBoard(hit.url, board) || urlLooksLikeBoard(hit.title, board)));
-    if (missing.length > 0)
-      warnings.push(`No retrieved hit is explicitly scoped to: ${missing.join(", ")}. Treat the comparison as incomplete.`);
-  }
   const merged = mergeHits(docHits, forumHits, limit).map((hit) =>
     hit.source === "forum" ? { ...hit, role: "forum-supplement" as const } : hit,
   );
-  const official = includeDocs ? indexedOfficialPath(query, input.manual, searched) : undefined;
+  const routeQuery = boardConstraint && !mentioned.length ? `${boardConstraint} ${query}` : query;
+  const official = includeDocs && exact.length <= 1 ? indexedOfficialPath(routeQuery, input.manual, searched) : undefined;
   const hits = official ? applyOfficialPath(merged, official, limit) : merged;
+  if (mentioned.length > 1 && includeDocs) {
+    const missing = mentioned.filter(board => !hits.some(hit => hit.source === "docs" &&
+      (urlLooksLikeBoard(hit.url, board) || urlLooksLikeBoard(hit.title, board))));
+    if (missing.length > 0)
+      warnings.push(`No retrieved hit is explicitly scoped to: ${missing.join(", ")}. Treat the comparison as incomplete.`);
+  }
   const groups = groupHits(hits);
   const boardGroups = groups.filter((group) => group.board !== "agnostic" && group.board !== "multiple");
   const ambiguousBoard = mentioned.length === 0 && !boardConstraint && boardGroups.length > 1;
   const quality = matchQuality(hits, searched, query);
   if (quality.noGoodMatch) {
     warnings.push(
-      "noGoodMatch: the query has no RDK-specific term in the searched manuals. Generic words such as install, login, or docker do not count. Do not invent an identifier.",
+      "No reliable topic or identifier match. Do not invent a command.",
     );
+  } else if (quality.matchQuality === "weak" && (hits[0]?.coverage ?? 1) < 0.5) {
+    warnings.push("The top page matches less than half the query concepts. Verify the topic before using it.");
   }
   if (ambiguousBoard) {
     warnings.push(
-      "No board in the query. Hits are grouped by board. Pass board=x3|x5|s100|s600. Agents on a board, including Moss, should pass the detected board.",
+      "Multiple boards matched. Pass board=x3|x5|s100|s600 if known.",
     );
   }
   return {
@@ -399,7 +479,7 @@ export async function searchDocs(
     ambiguousBoard,
     warnings,
     guidance: quality.noGoodMatch
-      ? "noGoodMatch: the query has no RDK-specific term in the searched manuals. Generic words such as install, login, or docker do not count. Read the snippets; if they do not answer, reformulate into a short query and pass board when you know it. Try 2 reformulations before concluding nothing is documented, or set source=forum."
+      ? "No reliable match. Check the exact identifier and reformulate with the board if known. Do not invent missing commands."
       : `${searchGuidance(official)} Read the top snippets and decide whether they answer the question. noGoodMatch=false is not proof of relevance. confidence is advisory. Prefer a short query (error text, command, or a few keywords) and pass board when you know it. If the snippets do not answer, reformulate and search again; try 2 reformulations before concluding nothing is documented, or set source=forum.`,
     noGoodMatch: quality.noGoodMatch,
     matchQuality: quality.matchQuality,
@@ -442,11 +522,34 @@ export async function listToc(
 }
 
 export async function getPage(input: PageInput, http: HttpGet): Promise<PageResult & ReturnType<typeof finishPage>> {
-  const url = canonicalizeDocUrl(resolveDocUrl(input.url));
+  const requested = resolveDocUrl(input.url);
+  const url = canonicalizeDocUrl(requested);
   if (new URL(url).hostname === "forum.d-robotics.cc") {
     return evidencePage(await getForumTopic(url, http), "forum", input);
   }
-  const html = await http(url);
+  const offline = http === fetchText && process.env.RDK_DOCS_OFFLINE === "1";
+  if (offline) {
+    return packagedPage(requested, input, http) ?? evidencePage({
+      title: url, url, markdown: "离线索引没有收录这一页的正文。请换用同一手册中的其他命中，或联网后查看原文。",
+    }, "unavailable", input);
+  }
+  let html: string;
+  try {
+    const pending = http(url);
+    const exact = input.full || input.offset !== undefined || input.expected_content_hash !== undefined;
+    const live = await withinBudget(pending, exact ? undefined : interactiveTimeoutMs(http));
+    if (live === undefined) {
+      const fallback = packagedPage(requested, input, http);
+      if (fallback) return fallback;
+    }
+    html = live ?? await pending;
+  } catch (error) {
+    // Do not mask a missing or access-restricted page, or a strict live check.
+    if (process.env.RDK_DOCS_FAIL_ON_STALE === "1" || (error instanceof Error && /^HTTP 4\d\d\b/.test(error.message))) throw error;
+    const fallback = packagedPage(requested, input, http);
+    if (!fallback) throw error;
+    return fallback;
+  }
   let page = htmlToMarkdown(html, url);
   let source: PageContentSource = "html";
   if (isRspressShell(html, page.markdown)) {
@@ -464,6 +567,25 @@ export async function getPage(input: PageInput, http: HttpGet): Promise<PageResu
     page = { ...page, title: page.title || url, markdown: emptyShellNotice(url) };
   }
   return evidencePage(page, source, input);
+}
+
+/** Read only the exact page from the official manual. Never treat a title as page evidence. */
+function packagedPage(requested: string, input: PageInput, http: HttpGet) {
+  if (!prebuiltEnabled(http)) return;
+  // Some snapshots still use their original path before a redirect.
+  for (const url of new Set([requested, canonicalizeDocUrl(requested)])) {
+    const path = normalizeDocPath(url);
+    const manual = listManuals().find((m) => path === m.basePath || path.startsWith(m.basePath + "/"));
+    // Sphinx stores an inverted list of identifiers, not readable prose.
+    if (!manual || manual.indexKind === "sphinx") continue;
+    const snapshot = readPrebuiltSnapshot(manual.id);
+    if (!snapshot) continue;
+    const recovered = recoverIndexedMarkdown(snapshot.docs, path);
+    if (!recovered) continue;
+    const result = evidencePage({ ...recovered, url }, "search_index", input);
+    result.evidence_notes.unshift(`Using the packaged snapshot (${snapshotBuiltAtText(snapshot.builtAt)}). Verify current details online.`);
+    return result;
+  }
 }
 
 function evidencePage(page: {title: string; url: string; markdown: string}, source: PageContentSource, input: PageInput): PageResult & ReturnType<typeof finishPage> {
@@ -589,7 +711,7 @@ async function docusaurusPageFromIndex(
 
   for (const manual of targets) {
     try {
-      const recovered = recoverDocusaurusMarkdown(await loadIndex(manual, http), path);
+      const recovered = recoverIndexedMarkdown(await loadIndex(manual, http), path);
       if (recovered) {
         return { title: recovered.title, url, markdown: recovered.markdown };
       }
@@ -600,7 +722,7 @@ async function docusaurusPageFromIndex(
   return undefined;
 }
 
-function recoverDocusaurusMarkdown(
+function recoverIndexedMarkdown(
   docs: IndexedDoc[],
   path: string,
 ): { title: string; markdown: string } | undefined {
@@ -613,7 +735,7 @@ function recoverDocusaurusMarkdown(
   const seen = new Set<string>();
   const push = (value?: string) => {
     const text = value?.trim();
-    if (!text || seen.has(text)) return;
+    if (!text || text.replace(/^#+\s*/, "") === title || seen.has(text)) return;
     seen.add(text);
     chunks.push(text);
   };
@@ -622,9 +744,19 @@ function recoverDocusaurusMarkdown(
     push(pageDoc.text);
   } else {
     for (const doc of matches) {
+      if (doc.kind === "heading") continue;
       push(doc.text);
       push(doc.snippet);
     }
+  }
+  // Docusaurus and Rspress store section bodies separately from the page intro.
+  for (const doc of matches) {
+    if (doc.kind !== "heading") continue;
+    const body = (doc.answer || doc.text || doc.snippet)?.trim();
+    if (!body || body === doc.title.trim()) continue;
+    const anchor = doc.url.split("#")[1];
+    const link = anchor ? ` [](#${anchor})` : "";
+    push(`## ${doc.title}${link}\n\n${body}`);
   }
   if (chunks.length === 0) return undefined;
 

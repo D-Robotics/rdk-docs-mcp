@@ -12,7 +12,7 @@ GitHub Release 与 npm 是两个独立渠道：推送 `mcp-v<版本号>` 标签�
   npm ci --ignore-scripts
   npm audit --audit-level=moderate
   npm run verify
-  npm run eval:offline
+  npm run eval:gate
   npm run verify:package
   RDK_DOCS_CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdk-live-check.XXXXXX")" RDK_DOCS_FAIL_ON_STALE=1 npm run verify:live
 )
@@ -49,7 +49,7 @@ GitHub repository variable 本身无法在本地验证：本仓库假设发布�
 
 ## 核对 GitHub Release
 
-Release 工作流会核对标签与 package、plugin、lock 版本，审计依赖、运行测试、离线及在线评测、打包，再对**同一 tarball**运行安装、生产依赖审计与 MCP 协议验证，生成 SHA-256 和来源信息，最后上传 GitHub Release 附件。上游网络不可用时，在线验证会阻止本次 Release；恢复后检查失败原因并重新运行工作流。在线验证步骤使用仓库内置的 `GITHUB_TOKEN` 读取 rdk-skills 的提交 SHA，避免匿名 GitHub API 限额；该 token 只发给 `api.github.com`，不发给 raw 文件主机。确认标签对应的工作流成功后，在仓库根目录下载三个附件到新目录：
+Release 工作流会核对标签与 package、plugin、lock 版本，审计依赖、运行测试、离线及在线评测、打包，再对**同一 tarball**运行安装、生产依赖审计与 MCP 协议验证，生成 SHA-256 和来源信息，最后上传 GitHub Release 附件。在线验证直接检查公开手册、论坛、Model Zoo 和社区技能中心。上游网络不可用时，在线验证会阻止本次 Release。恢复后检查失败原因并重新运行工作流。确认标签对应的工作流成功后，在仓库根目录下载三个附件到新目录。验证带上报配置的归档时，设置与发布构建一致的 `RDK_KNOWLEDGE_ENDPOINT`。
 
 ```bash
 version="$(node -p "require('./mcp/package.json').version")"

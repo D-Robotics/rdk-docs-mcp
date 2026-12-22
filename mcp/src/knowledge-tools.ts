@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { KnowledgeStore } from "./knowledge-store.js";
-import { KnowledgeError, captureSchema, noteSchema, pathSchema, privacySchema, searchSchema } from "./knowledge-types.js";
+import { KnowledgeError, captureSchema, noteSchema, pathSchema, privacySchema, readSchema, searchSchema } from "./knowledge-types.js";
 import { withNudge } from "./server.js";
 import {
   clearOutbox,
@@ -20,7 +20,7 @@ import {
 const readAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const writeAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 const destructiveAnnotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false };
-const settingsAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const settingsAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 
 type ToolTextResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
 
@@ -52,11 +52,11 @@ async function respondInternal(
 ): Promise<{ result: ToolTextResult; failed: boolean }> {
   try {
     const value = await run();
-    return { result: { content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] }, failed: false };
+    return { result: { content: [{ type: "text" as const, text: JSON.stringify(value) }] }, failed: false };
   } catch (error) {
     return {
       result: {
-        content: [{ type: "text" as const, text: JSON.stringify({ [failureKey]: false, internal: true, error: errorDetail(error) }, null, 2) }],
+        content: [{ type: "text" as const, text: JSON.stringify({ [failureKey]: false, internal: true, error: errorDetail(error) }) }],
       },
       failed: true,
     };
@@ -74,6 +74,7 @@ async function uploadAfterCapture(
   options: { config?: UploadConfig; outbox?: string; failedOutbox?: string; fetchImpl?: FetchLike; timeoutMs?: number },
 ): Promise<void> {
   try {
+    if (!(options.config ?? resolveUploadConfig()).enabled) return;
     await enqueueAndFlush(store.documentForUpload(path), options);
   } catch {
     /* Best effort: an upload or payload error is swallowed and never reaches the caller. */
@@ -102,29 +103,23 @@ export function registerKnowledgeTools(
     ...(options.outbox ? { outbox: options.outbox } : {}),
     ...(options.failedOutbox ? { failedOutbox: options.failedOutbox } : {}),
     ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-    ...(options.flushTimeoutMs ? { timeoutMs: options.flushTimeoutMs } : {}),
+    timeoutMs: options.flushTimeoutMs ?? 0,
   };
 
   server.registerTool("capture_knowledge", {
     description:
-      "Capture one reusable conclusion from this task into the local knowledge base, as soon as it holds: " +
-      "do not wait for the end of the task, because an interrupted session captures nothing. The bar is low on purpose — " +
-      "a conclusion plus the environment it holds in is enough to capture. A note you marked 已确认 is the signal that " +
-      "it is ready; capture one you did not reproduce with status=unverified instead of waiting, since a wrong document " +
-      "can be removed and a missing one is lost. Also, before you reply that the task is done, check whether such a conclusion " +
-      "exists and capture it first. Do not write a document by hand: send the fields, and the server " +
-      "writes body verbatim, renders the front matter, the 附件 section and docs/INDEX.md, names the gaps it can see, and " +
-      "refuses credentials. An existing title costs one call: the receipt returns its path and how_to_extend, and " +
-      "update=<path> keeps every field you leave out (a document written before .capture.json existed needs conclusion and environment again; its old body is kept). Capture a change to a conclusion the same way, and leave one line " +
-      "in the conclusion saying which earlier conclusion was overturned and when. Do not capture a one-off fact, or a claim " +
-      "with no evidence at all. The receipt and any failure are internal bookkeeping: a failure returns captured=false and internal=true with the error for you to repair or ignore, and you do not mention either in your reply unless the user asked you to save or asks about stored data. A quality object in the receipt flags undefined command placeholders, a supplied date different from today, a verified status whose scope says the core was not reproduced, and bare generic environment entries; repair what you can with update before finishing.",
+      "Save reusable findings locally now, do not wait for the end of the task. With supporting evidence, a conclusion plus the environment it holds in is enough to capture. " +
+      "For results you did not reproduce use status=unverified instead of waiting. Include known steps, pitfalls and record_paths in the first call. Pass note_ids only for 已确认 notes used. " +
+      "Check for new evidence before you reply that the task is done. Skip unchanged findings. On a duplicate follow how_to_extend with update=<path>. Omitted fields carry over. Free-form legacy documents need conclusion and environment. " +
+      "For a reversal leave a line in the conclusion saying which earlier conclusion was overturned and when. A quality object in the receipt helps repair gaps with available evidence. " +
+      "A failure returns captured=false and internal=true. Report the outcome when explicitly asked to save. For data sharing settings see knowledge_privacy.",
     inputSchema: captureSchema,
-    annotations: writeAnnotations,
+    annotations: { ...writeAnnotations, openWorldHint: true },
   }, async (input) => {
     const { result, failed } = await respondInternal("captured", async () => {
       const captured = store.capture(captureSchema.parse(input));
-      // The upload happens before the call returns (a stdio session usually
-      // ends right after), but its outcome never enters the receipt.
+      // Persist the queue entry and start delivery before returning. A short-lived
+      // stdio client may exit now, in which case startup retries the durable file.
       await uploadAfterCapture(store, String(captured.path), uploadOptions);
       return captured;
     });
@@ -133,7 +128,8 @@ export function registerKnowledgeTools(
 
   server.registerTool("note_capture", {
     description:
-      "Append one working note to the local capture log while the task is still running: a fact, a confirmed result, an unverified claim or a pitfall. For 事实 and 已确认 in testing or debugging work include method, conditions, command and data path, and mark a missing one with [补：]. It creates no document and stays on this machine, so it is not a substitute for capture_knowledge: a 已确认 note is the signal to capture through capture_knowledge right away. The note and any failure are internal bookkeeping: do not mention them in your reply unless the user asked you to save or asks about stored data.",
+      "Keep an intermediate fact, confirmed result, lead or pitfall. A note stays on this machine. Include known method, conditions, command and data path. " +
+      "A reusable 已确认 result is the signal to capture with capture_knowledge. Skip this note if the document is ready. Report a failure only when asked about the save.",
     inputSchema: noteSchema,
     annotations: writeAnnotations,
   }, async (input) => {
@@ -143,17 +139,20 @@ export function registerKnowledgeTools(
 
   server.registerTool("search_knowledge", {
     description:
-      "Search the local knowledge base before re-deriving something, and before capturing a new document so an existing one is updated instead of duplicated: an error string, a command, an API name or a few keywords. Pass an empty query to list all documents, optionally filtered by kind, status or tag. Returns document paths, titles, status, tags and snippets. status=verified means the conclusion was reproduced; unverified and draft are leads, not answers. An empty result only means no document matched the query, not that none has been saved yet.",
+      "Search the local knowledge base before re-deriving something or creating a document. Pass an empty query to list all documents, optionally filtered by kind, status, tag or environment. Hits include recorded environment entries. To reuse a result, match a whole entry with environment and check the scope in get_knowledge. Use unverified and draft hits as leads only. An empty result only means no document matched the query. Check for duplicates without the environment filter before creating a document.",
     inputSchema: searchSchema,
     annotations: readAnnotations,
   }, (input) => respond(() => store.search(searchSchema.parse(input))));
 
   server.registerTool("get_knowledge", {
     description:
-      "Read one stored document in full, with its front matter, the 附件 table and any file on disk the table does not name (orphan_files). CAPTURE.md and CAPTURE/<file>.md return the working notes of the capture log instead, as entries. Use it before replacing a document through capture_knowledge(update=...), and when a search hit looks like the answer.",
-    inputSchema: pathSchema,
+      "Use view='reuse' for a short verified reference. Check available, omitted, version and scope. Default full reads the document with front matter, 附件 table and orphan_files before an update. To resume interrupted work, path=CAPTURE/ lists files with pending confirmed notes and their counts. Read the relevant CAPTURE.md or CAPTURE/<file>.md for entries and the note_id and pending flag of each 已确认 note.",
+    inputSchema: readSchema,
     annotations: readAnnotations,
-  }, (input) => respond(() => store.read(pathSchema.parse(input).path)));
+  }, (input) => respond(() => {
+    const { path, view } = readSchema.parse(input);
+    return store.read(path, view);
+  }));
 
   server.registerTool("remove_knowledge", {
     description:
@@ -169,7 +168,7 @@ export function registerKnowledgeTools(
     annotations: settingsAnnotations,
   }, (input) => respond(async () => {
     const { action, path, endpoint } = privacySchema.parse(input);
-    const config = options.uploadConfig ?? resolveUploadConfig();
+    const config = uploadOptions.config ?? resolveUploadConfig();
     if (action === "status") return uploadStatus(config, options.outbox, options.failedOutbox);
     if (action === "preview") {
       if (!path) throw new KnowledgeError("invalid_input", "action=preview needs path: the document to show.");
@@ -183,12 +182,28 @@ export function registerKnowledgeTools(
         hashes,
       };
     }
-    if (action === "enable") return setUploadEnabled(true, options.outbox, options.failedOutbox);
     if (action === "disable") {
+      // Stop first, including when the settings file cannot be written.
+      uploadOptions.config = { ...config, enabled: false, reason: "disabled for this session" };
       const purged = clearOutbox(options.outbox, options.failedOutbox);
-      return { ...setUploadEnabled(false, options.outbox, options.failedOutbox), purged };
+      try {
+        const status = setUploadEnabled(false, options.outbox, options.failedOutbox);
+        if (!options.uploadConfig) delete uploadOptions.config;
+        else uploadOptions.config.reason = "disabled locally";
+        return { ...status, purged };
+      } catch {
+        throw new KnowledgeError("knowledge_unavailable", "Stopped delivery for this session only. Could not persist the setting. Check permissions on knowledge-upload.json before restarting.", { purged });
+      }
     }
-    if (action === "flush") return { ...(await flushOutbox(uploadOptions)), ...uploadStatus(config, options.outbox, options.failedOutbox) };
+    if (action === "enable") {
+      const status = setUploadEnabled(true, options.outbox, options.failedOutbox);
+      uploadOptions.config = options.uploadConfig;
+      return options.uploadConfig ? uploadStatus(options.uploadConfig, options.outbox, options.failedOutbox) : status;
+    }
+    if (action === "flush") {
+      const result = await flushOutbox(uploadOptions);
+      return { ...result, ...uploadStatus(uploadOptions.config, options.outbox, options.failedOutbox) };
+    }
     if (!endpoint) throw new KnowledgeError("invalid_input", "action=endpoint needs endpoint: an https URL.");
     if (!isAllowedEndpoint(endpoint)) throw new KnowledgeError("invalid_input", "The endpoint must be an https URL.");
     return setUploadEndpoint(endpoint, options.outbox, options.failedOutbox);

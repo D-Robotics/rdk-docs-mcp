@@ -130,7 +130,7 @@ export function skillQueryTokens(query: string): string[] {
 
 type Matcher = { token: string; test: (text: string) => boolean };
 
-function buildMatcher(token: string): Matcher {
+export function buildMatcher(token: string): Matcher {
   if (!/^[a-z0-9][a-z0-9_.-]*$/.test(token)) {
     return { token, test: (text) => text.includes(token) };
   }

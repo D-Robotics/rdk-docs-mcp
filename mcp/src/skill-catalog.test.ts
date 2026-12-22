@@ -460,7 +460,10 @@ describe("skill catalog: snapshot cache", () => {
 
     const result = await searchSkills(
       { query: "s-plugin-adaptation", task: "model_conversion", workflow: "qat", platform: "s100" },
-      { loadCatalog: () => load({ indexBody: indexFile([current]) }, log) },
+      {
+        loadCatalog: () => load({ indexBody: indexFile([current]) }, log),
+        marketplaceHttp: async () => JSON.stringify({ success: true, data: { items: [], total: 0 } }),
+      },
     );
 
     expect(log).toHaveLength(3);

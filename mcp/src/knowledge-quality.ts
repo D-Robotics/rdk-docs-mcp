@@ -153,6 +153,16 @@ function undefinedPlaceholders(content: QualityContent): string[] | undefined {
   return missing.length > 0 ? missing : undefined;
 }
 
+/** Only a direct declaration changes the stored status. Narrative caveats remain advisory. */
+export function declaresUnverifiedCore(scope: string | undefined): boolean {
+  return /^[\s>*_`~#-]*核心未验证(?=$|[\s\p{P}])/u.test(scope ?? "");
+}
+
+export function scopeConflicts(scope = ""): boolean {
+  if (/^[\s>*_`~#-]*核心已验证/u.test(scope)) return false;
+  return declaresUnverifiedCore(scope) || SCOPE_NEGATIVE.some(pattern => pattern.test(scope));
+}
+
 /**
  * Check the document a capture is about to return. The rules are deliberately
  * conservative: declared template placeholders are accepted, and "partial"
@@ -178,16 +188,10 @@ export function captureQuality(
       `只有用户明确给出日期才保留；如需纠正，update 时传 date=${options.today}。`;
   }
 
-  const scope = (content.verified_scope ?? "").trim();
-  const plainScope = scope.replace(/^[\s>*_`~#-]+/, "");
-  if (content.status === "verified" && scope) {
-    const startsVerified = /^核心已验证/.test(plainScope);
-    const startsUnverified = /^核心未验证/.test(plainScope);
-    if (!startsVerified && (startsUnverified || SCOPE_NEGATIVE.some((pattern) => pattern.test(scope)))) {
-      quality.status_scope_warning =
-        "status=verified，但 verified_scope 表明核心机制未复现或未验证；请改为 status=unverified，" +
-        "或把 verified_scope 写成「核心已验证：…」并在后面写清环境限制。";
-    }
+  if (content.status === "verified" && scopeConflicts(content.verified_scope)) {
+    quality.status_scope_warning =
+      "status=verified，但 verified_scope 表明核心机制未复现或未验证；请改为 status=unverified，" +
+      "或把 verified_scope 写成「核心已验证：…」并在后面写清环境限制。";
   }
 
   // A parenthetical with a version (e.g. "macOS (local, /bin/sh -> GNU bash 3.2.57)")

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { compactDocusaurusIndex } from "./docusaurus.js";
 import { compactSphinxIndex } from "./sphinx.js";
-import { fusePageHits, groupHits, normalizeAltQueries, rankHits } from "./search.js";
+import { fusePageHits, groupHits, matchQuality, normalizeAltQueries, rankHits } from "./search.js";
 import type { IndexedDoc, SearchHit } from "./types.js";
 
 const docusaurusFixture = [
@@ -650,6 +650,29 @@ describe("rankHits", () => {
     expect(hits[0]?.url).toContain("hrt_model_exec");
     expect(hits[0]?.matchedVia).toBe("alias");
     expect(hits[0]?.snippet).toContain("hbm_shell");
+  });
+
+  it("keeps identifiers whole even when individual fragments appear in other tools", () => {
+    const docs: IndexedDoc[] = [
+      { manualId: "oe-x5", title: "Shell 开启", url: "https://developer.d-robotics.cc/oe_x5_doc/shell", kind: "page" },
+      { manualId: "oe-x5", title: "hrt_model_exec 工具介绍", url: "https://developer.d-robotics.cc/oe_x5_doc/hrt_model_exec", kind: "page" },
+    ];
+    const query = "X5 hbm_shell 报错";
+    const hits = rankHits(docs, query, 1);
+    expect(hits[0]).toMatchObject({ title: "hrt_model_exec 工具介绍", matchedVia: "alias" });
+    expect(matchQuality(hits, [docs], query).matchQuality).toBe("weak");
+    const unknown = "X5 missing_shell";
+    expect(matchQuality(rankHits(docs, unknown, 1), [docs], unknown).noGoodMatch).toBe(true);
+  });
+
+  it("does not accept an incidental application name without the topic", () => {
+    const docs: IndexedDoc[] = [
+      { manualId: "rdk-s", title: "S100 Pinlist Excel 表里的管脚", url: "https://developer.d-robotics.cc/rdk_s_doc/FAQ", kind: "heading" },
+    ];
+    for (const [query, missing] of [["excel 数据透视表怎么做", true], ["excel 管脚表", false]] as const) {
+      const result = matchQuality(rankHits(docs, query, 1), [docs], query);
+      expect(result.noGoodMatch).toBe(missing);
+    }
   });
 
   it("prefers hardware intros over the network page for an X3 vs X5 question", () => {

@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.5.5 — 2026-12-22
+
+- Model matching keeps spaced generations such as `YOLO 11` intact. `exclude_format` removes unwanted artifacts. Retrieval skips indexed error pages, and offline page reads reject bare titles and Sphinx identifier lists.
+- Background delivery reads the effective destination and opt-out setting before each new request. An already sent request cannot be recalled. Local recall checks explicit platform exclusions even when they follow the board name.
+
+- Follow-up questions retain the task and known board through the client. Troubleshooting recognizes colloquial symptoms, separates host launch errors from board startup and prioritizes the active fault. Catalog outages no longer trigger an immediate repeat lookup.
+- Compact search combines repeated fallback warnings. Interactive page reads can recover the matching sections from a packaged index during offline use or a slow connection. The response identifies the source and evidence limits.
+- `resolve_task` selects manuals, troubleshooting, community workflows or model deployment. `diagnose_issue` returns read-only checks, expected observations and recovery branches. Neither executes commands.
+- Exact board checks distinguish S100P from S100. Model Zoo separates artifact filters, smoke tests, accuracy evidence and deployment checks. Community Skills come from the public marketplace. Read the exact version with `get_skill(skill_id, include_content=true)`. Retired GitHub catalog options are rejected.
+- Manual search handles common paraphrases and log noise, points to separate comparison sources, marks weak matches and shares pending loads per manual. Slow manuals can fall back independently during task routing.
+- `get_status` and `--doctor` identify the running code and packaged index. Both retrieval suites and task outcomes are now gated in CI and before release.
+
+### Local knowledge reuse
+
+- `knowledge_feedback` keeps up to 512 opaque local outcomes for the exact document version, task and environment. A failed or irrelevant result suppresses that match. A helpful result can break a tie. The ledger is separate from documents and their delivery queue.
+- Local matching uses domain synonyms with checks for negation, board variants and platform-specific versions. The task and diagnostic tools also return `local_matches` when applicable.
+
+- Set `RDK_DOCS_SKILL_REFRESH=codex` on a local Codex launch to refresh only existing copies in `~/.codex/skills` and `~/.agents/skills`. Other clients' own copies remain unchanged. Clients using the shared directory still see the shared copy.
+
+- Default `search_docs` can return one separate `local_matches` reference for a relevant, verified local case. Official results and confidence remain unchanged. Any explicit source, forum aliases or `RDK_KNOWLEDGE_RECALL=0` skip this lookup. Check `get_status.capabilities.knowledge_recall`. Use `get_knowledge(view="reuse")` to verify current structured fields without reading a full document. A stale or unavailable record returns `available=false`.
+
+- MCP saves now return after local processing without waiting for the collector. Startup, capture and manual flush share one sender per outbox in a process. Manual flush waits for the result. Disabling cancels the active request, discards late results and clears both queues. If the preference cannot be saved, the current session stops sending and reports the error.
+- The instructions reuse recent duplicate checks, skip redundant notes and combine corrections using evidence already available. Internal JSON receipts use compact formatting. Capture and privacy tools declare possible external effects, while notes remain local.
+
+- `search_knowledge` returns recorded environment entries and accepts an optional case-insensitive whole-entry `environment` filter for both keyword searches and listings. Unfiltered ranking is unchanged.
+- Confirmed notes now return a local `note_id`. **Behavior change** — create and update only link the `note_ids` actually supplied. Omitting the field or passing an empty list leaves pending work alone. Receipts retain `pending_notes.count` and omit cross-session excerpts. `notes.files` replaces `notes.paths` with a count. Read `CAPTURE/` with `get_knowledge` for pending files, then read a file for its entries. Existing hashes and older prefix counts remain readable. Links stay out of the rendered document and the upload payload.
+- A `verified_scope` starting with `核心未验证：` downgrades `verified` to `unverified` on save with reason `scope_conflict`. Partial caveats remain valid. Search excludes the server's raw-record list even when a gap footer follows it.
+
 ## 0.5.4 — 2026-12-16
 
 This release makes capturing a document silent to the user, makes `update` a real patch for every document (including ones written before the sidecar record existed), and closes the client/collector contract around tiers, gaps, notes and privacy disclosure. Several claims in the 0.5.3 entry below were wrong; see **Corrections to 0.5.3** at the end of this section.

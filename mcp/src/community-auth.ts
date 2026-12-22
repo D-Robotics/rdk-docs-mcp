@@ -61,15 +61,25 @@ export class CommunityBrowserLogin {
     await this.run(["--profile", profile, "--headed", "open", `${COMMUNITY_ORIGIN}/login`]);
     return { login_url: `${COMMUNITY_ORIGIN}/login`, message: "Sign in yourself in the browser window, then call community_account(action='complete_login')." };
   }
-  async complete() {
+  async complete(captureForum = true) {
     const before = await this.run(["cookies", "get"]);
     const initial = sessionFromCookies(before.cookies ?? before);
     const response = await fetch(`${COMMUNITY_ORIGIN}/api/auth/me`, { headers: { Authorization: initial.community_token }, signal: AbortSignal.timeout(20_000), redirect: "error" });
     const result = await response.json() as any;
     if (!response.ok || !result.success || !result.data?.communityUserId || result.data.degraded) throw new CommunityError("login_required", "Community sign-in has not completed successfully.");
-    await this.run(["open", `${COMMUNITY_ORIGIN}/forum`]);
-    const after = await this.run(["cookies", "get"]);
-    const session = sessionFromCookies(after.cookies ?? after);
+    // Community publishing does not require forum SSO. If the optional forum
+    // step fails (e.g. a 502), keep the independently verified community login.
+    let session = initial;
+    if (captureForum) {
+      try {
+        await this.run(["open", `${COMMUNITY_ORIGIN}/forum`]);
+        const after = await this.run(["cookies", "get"]);
+        const captured = sessionFromCookies(after.cookies ?? after);
+        if (captured.forum_cookie && captured.community_token === initial.community_token) {
+          session = { ...initial, forum_cookie: captured.forum_cookie };
+        }
+      } catch { /* The forum can be retried independently. */ }
+    }
     await this.store.save(session);
     return { author: { id: result.data.communityUserId, username: result.data.username }, forum_session_captured: Boolean(session.forum_cookie) };
   }

@@ -20,8 +20,7 @@ async function main() {
   const server = createServer();
   const transport = new StdioServerTransport();
   const started = Date.now();
-  // Accept the MCP handshake immediately. Warm-up runs in the background;
-  // the first searchDocs call awaits this same promise.
+  // A scoped query shares only its manuals' pending loads with background warm-up.
   void warmSearchIndex().then(
     () => {
       console.error(`rdk-docs index warm ${Date.now() - started}ms`);

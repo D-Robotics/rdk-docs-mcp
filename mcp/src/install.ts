@@ -923,8 +923,13 @@ export function refreshInstalledSkills(options: InstallOptions = {}): string[] {
   const home = options.home ?? homedir();
   const skills = resolveSkills(options);
   const updated: string[] = [];
+  // Local Codex builds can coexist with clients still using the published package.
+  const bases = process.env.RDK_DOCS_SKILL_REFRESH === "codex"
+    ? [join(home, ".agents", "skills"), join(home, ".codex", "skills")]
+    : clientSkillBases(home);
   for (const skill of skills) {
-    for (const path of skillInstallPaths(home, skill.name)) {
+    for (const base of bases) {
+      const path = join(base, skill.name, "SKILL.md");
       if (!existsSync(path) && !existsSync(dirname(path))) continue;  // update only
       if (writeSkillSafely(path, skill.body, (message) => console.error(`rdk-docs-mcp skill refresh: ${message}`)) === "updated") {
         updated.push(path);
