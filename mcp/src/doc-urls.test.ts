@@ -17,4 +17,16 @@ describe("canonicalizeDocUrl", () => {
     expect(canonicalizeDocUrl("https://developer.d-robotics.cc/oe_llm_s600_doc/guide/api?lang=zh#types"))
       .toBe("https://developer.d-robotics.cc/oe_llm_doc/guide/api?lang=zh#types");
   });
+
+  it("adds .html to dotted Rspress routes whose clean URL is not served", () => {
+    expect(canonicalizeDocUrl("https://developer.d-robotics.cc/oe_llm_s100p_doc/guide/benchmark/qwen2.5"))
+      .toBe("https://developer.d-robotics.cc/oe_llm_s100p_doc/guide/benchmark/qwen2.5.html");
+    expect(canonicalizeDocUrl("https://developer.d-robotics.cc/oe_llm_s100p_doc/en/guide/benchmark/qwen2.5_omni"))
+      .toBe("https://developer.d-robotics.cc/oe_llm_s100p_doc/en/guide/benchmark/qwen2.5_omni.html");
+  });
+
+  it("keeps an Rspress .html URL unchanged", () => {
+    const live = "https://developer.d-robotics.cc/oe_llm_s100p_doc/guide/benchmark/qwen2.5.html";
+    expect(canonicalizeDocUrl(live)).toBe(live);
+  });
 });
