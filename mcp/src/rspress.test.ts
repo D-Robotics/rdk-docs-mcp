@@ -258,6 +258,27 @@ describe("compactRspressIndex", () => {
     const hits = rankHits(docs, "量化", 5);
     expect(hits[0]?.url).toContain("/oe_s_doc/guide/advanced_content/hat/examples/bev");
   });
+
+  it("adds .html to dotted routes whose clean URL the gateway cannot rewrite", () => {
+    const dotted = compactRspressIndex(
+      [
+        {
+          title: "Qwen2.5 模型性能 Benchmark",
+          content: "测试条件 实测数据",
+          routePath: "/oe_llm_s100p_doc/guide/benchmark/qwen2.5",
+          lang: "zh",
+          toc: [{ text: "测试条件", id: "测试条件", depth: 2 }],
+        },
+      ],
+      "oe-llm-s100",
+    );
+    expect(dotted.find((doc) => doc.kind === "page")?.url).toBe(
+      "https://developer.d-robotics.cc/oe_llm_s100p_doc/guide/benchmark/qwen2.5.html",
+    );
+    expect(dotted.find((doc) => doc.kind === "heading")?.url).toBe(
+      "https://developer.d-robotics.cc/oe_llm_s100p_doc/guide/benchmark/qwen2.5.html#测试条件",
+    );
+  });
 });
 
 describe("dedupeLanguageCopies", () => {

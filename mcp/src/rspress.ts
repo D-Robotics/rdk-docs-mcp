@@ -1,4 +1,5 @@
 import { origin, type Manual } from "./catalog.js";
+import { rspressHtmlPath } from "./doc-urls.js";
 import type { HttpGet } from "./http.js";
 import type { IndexedDoc } from "./types.js";
 
@@ -141,7 +142,7 @@ export function compactRspressIndex(
     if (!title || !routePath) continue;
     if (options?.keep && !options.keep(routePath)) continue;
 
-    const url = resolveSiteUrl(routePath, origin());
+    const url = rspressHtmlPath(resolveSiteUrl(routePath, origin()));
     const content = item.content?.trim() ?? "";
     docs.push({
       manualId,
