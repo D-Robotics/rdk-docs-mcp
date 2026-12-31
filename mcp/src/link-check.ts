@@ -1,6 +1,8 @@
 import type { IndexedDoc } from "./types.js";
 
-const USER_AGENT = "rdk-docs-mcp/0.2 (+https://developer.d-robotics.cc/rdk_doc_center/)";
+import { PACKAGE_VERSION } from "./version.js";
+
+const USER_AGENT = `rdk-docs-mcp-linkcheck/${PACKAGE_VERSION} (+https://developer.d-robotics.cc/rdk_doc_center/)`;
 const TIMEOUT_MS = 12_000;
 const DEAD_STATUS = new Set([404, 410]);
 
