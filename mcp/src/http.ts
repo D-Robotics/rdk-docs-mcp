@@ -3,13 +3,15 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
+import { PACKAGE_VERSION } from "./version.js";
+
 export type HttpGet = (url: string) => Promise<string>;
 
 const TIMEOUT_MS = 15_000;
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 /** 搜索索引是检索结果的唯一来源，用短 TTL 换分钟级新鲜度（过期后靠 ETag 复核，命中 304 不重下）。 */
 export const INDEX_TTL_MS = 15 * 60 * 1000;
-const USER_AGENT = "rdk-docs-mcp/0.1 (+https://developer.d-robotics.cc/rdk_doc_center/)";
+const USER_AGENT = `rdk-docs-mcp/${PACKAGE_VERSION} (+https://developer.d-robotics.cc/rdk_doc_center/)`;
 const CACHE_VERSION = 2;
 
 type CacheEnvelope = {
